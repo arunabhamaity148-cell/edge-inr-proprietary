@@ -1,0 +1,20 @@
+[Unit]
+Description=NATS AutoSSH Port Forwarding Tunnel (VPS-B to VPS-A:4222)
+After=network-online.service
+Wants=network-online.service
+
+[Service]
+User=trader
+Group=trader
+EnvironmentFile=/opt/edge/.env
+ExecStart=/usr/bin/autossh -M 0 -N -q -o "ServerAliveInterval 30" -o "ServerAliveCountMax 3" -o "ExitOnForwardFailure yes" -o "StrictHostKeyChecking no" -L 4222:127.0.0.1:4222 -i /opt/edge/.ssh/id_rsa trader@${VPS_A_IP}
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nats-tunnel
+
+[Install]
+WantedBy=multi-user.target

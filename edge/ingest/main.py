@@ -45,10 +45,20 @@ async def main() -> None:
         mock_mode=(cfg.env == "test"),
     )
 
-    await asyncio.gather(
-        binance_feed.run(),
-        coindcx_feed.run(),
-    )
+    while True:
+        try:
+            await asyncio.gather(
+                binance_feed.run(),
+                coindcx_feed.run(),
+            )
+        except asyncio.CancelledError:
+            logger.info("[INGEST] Service shutdown requested.")
+            binance_feed.stop()
+            coindcx_feed.stop()
+            break
+        except Exception as exc:
+            logger.error(f"[INGEST] Unexpected error in feed ingestion loop: {exc}", exc_info=True)
+            await asyncio.sleep(3)
 
 
 if __name__ == "__main__":

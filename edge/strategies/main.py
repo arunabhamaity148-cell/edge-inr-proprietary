@@ -27,7 +27,14 @@ async def main() -> None:
 
     logger.info("[STRATEGIST] Scanners active. Publishing candidates to edge.signal.candidate.")
     while True:
-        await asyncio.sleep(10.0)
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            logger.info("[STRATEGIST] Service shutdown requested.")
+            break
+        except Exception as exc:
+            logger.error(f"[STRATEGIST] Unexpected error in main loop: {exc}", exc_info=True)
+            await asyncio.sleep(3)
 
 
 if __name__ == "__main__":

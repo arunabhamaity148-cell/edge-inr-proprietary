@@ -72,3 +72,26 @@
 - Status: VERIFIED & COMPLETE
 - Implementation: Centralized `edge/common/loop.py` (`setup_event_loop()`) and safe conditional try-except import blocks across all asynchronous service entry points (`nats_client.py`, `ingest/main.py`, `features/main.py`, `strategies/main.py`, `news/main.py`, `veto/main.py`, `tg/main.py`, `health/main.py`).
 - Behavior: Automatically utilizes high-speed `uvloop` on Linux/macOS production VPS instances, falling back gracefully to standard `asyncio` on Windows local development machines with zero runtime errors.
+
+## Post-Deployment Live Node Audit & Full Reconciliation
+- Status: COMPLETE & VERIFIED
+- Reconciled Live VPS manual hotfixes into repository:
+  - Database path permanently set to `/var/lib/edge/edge.db` with safe directory fallback for test environments.
+  - All `deploy/*.service` files corrected to use `-m edge.[module].main`.
+  - Added `deploy/nats-tunnel.service` for AutoSSH port 4222 forwarding across Oracle Cloud VPS nodes.
+  - Updated `install.sh` to install `autossh`, `nats-py`, `aiogram`, and ensure `/var/lib/edge` and `/var/log/edge` with `trader:trader` ownership.
+  - Updated `config/edge.yaml` with `/var/lib/edge/edge.db` and `telegram.enabled: true`.
+- Zero-Bug Loop Hardening:
+  - Wrapped all service main loops (`edge/veto/main.py`, `edge/strategist/main.py`, `edge/news/main.py`, `edge/features/main.py`, `edge/ingest/main.py`, `edge/health/main.py`, `edge/tg/main.py`) in robust `try/except` blocks logging with `exc_info=True` and `await asyncio.sleep(3)` to eliminate crash loops.
+- Lead Quant Math Verification (`tests/test_math.py`):
+  - Lookahead checks passed for EMA, RSI, and ATR.
+  - Robust MAD formula verified ($1.4826 \times \text{MAD}$).
+  - Quarter-Kelly sizing verified with 31.2% tax drag and strict 1% default / 2% hard caps.
+  - Zero division safety confirmed for zero MAD, zero std, zero volume, and flat price series.
+- Telegram Command Parser Overhaul (`edge/tg/bot.py`):
+  - Fixed `/calib` empty state with clear warning when insufficient trade data exists.
+  - Fixed argument parsing for `/size`, `/sl`, `/tp`, `/fill`, and `/cancel` with helpful instructional messages.
+  - Added comprehensive `/help` command guide.
+  - Supported `/veto log` and `/vetolog`.
+- Comprehensive Benglish Documentation Suite:
+  - Created `README.md`, `docs/ARCHITECTURE.md`, `docs/AGENTS_GUIDE.md`, `docs/TROUBLESHOOTING.md`, `docs/TRADING_LOGIC.md`.

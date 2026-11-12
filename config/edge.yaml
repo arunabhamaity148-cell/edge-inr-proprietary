@@ -10,7 +10,7 @@ nats:
   max_reconnect_attempts: 60
 
 db:
-  path: "data/edge.db"
+  path: "/var/lib/edge/edge.db"
   wal_mode: true
   busy_timeout_ms: 5000
   mmap_size_bytes: 134217728 # 128 MB
@@ -82,7 +82,7 @@ veto:
   dead_zone_end_ist: "04:00"
 
 telegram:
-  enabled: false
+  enabled: true
   bot_token: ""
   chat_id: ""
   admin_chat_ids: []

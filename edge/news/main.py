@@ -34,7 +34,16 @@ async def main() -> None:
         poll_interval_s=30.0,
         mock_mode=(cfg.env == "test"),
     )
-    await harvester.run()
+
+    while True:
+        try:
+            await harvester.run()
+        except asyncio.CancelledError:
+            logger.info("[NEWS] Service shutdown requested.")
+            break
+        except Exception as exc:
+            logger.error(f"[NEWS] Unexpected error in news service loop: {exc}", exc_info=True)
+            await asyncio.sleep(3)
 
 
 if __name__ == "__main__":

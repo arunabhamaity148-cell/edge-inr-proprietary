@@ -19,9 +19,14 @@ logger = logging.getLogger("edge.veto.ledger")
 class VetoLedger:
     """Synchronous & async compatible audit writer for veto gate rejections."""
 
-    def __init__(self, db_path: str | Path = "data/edge.db"):
+    def __init__(self, db_path: str | Path = "/var/lib/edge/edge.db"):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            logger.warning(f"[VETO_LEDGER] Cannot create parent directory for {self.db_path}: {e}. Falling back to data/edge.db")
+            self.db_path = Path("data/edge.db")
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
     def _init_db(self) -> None:

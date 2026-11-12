@@ -33,16 +33,23 @@ async def main() -> None:
             if decision.passed and decision.action in ("FIRE_FULL", "FIRE_HALF"):
                 await bridge.broadcast_signal(decision)
         except Exception as e:
-            logger.error(f"[TG_BRIDGE] Error handling veto decision: {e}")
+            logger.error(f"[TG_BRIDGE] Error handling veto decision: {e}", exc_info=True)
 
     await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
 
-    if bridge.bot and bridge.dp:
-        await bridge.start_polling()
-    else:
-        logger.info("[TG_BRIDGE] Bot token not provided; running in passive logger mode.")
-        while True:
-            await asyncio.sleep(60.0)
+    while True:
+        try:
+            if bridge.bot and bridge.dp:
+                await bridge.start_polling()
+            else:
+                logger.info("[TG_BRIDGE] Bot token not provided; running in passive logger mode.")
+                await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            logger.info("[TG_BRIDGE] Service shutdown requested.")
+            break
+        except Exception as exc:
+            logger.error(f"[TG_BRIDGE] Unexpected error in telegram bridge loop: {exc}", exc_info=True)
+            await asyncio.sleep(3)
 
 
 if __name__ == "__main__":

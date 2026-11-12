@@ -36,12 +36,21 @@ async def main() -> None:
             beat = decode(raw_bytes, Heartbeat)
             watchdog.record_heartbeat(beat)
         except Exception as e:
-            logger.error(f"[WATCHDOG] Heartbeat decode error: {e}")
+            logger.error(f"[WATCHDOG] Heartbeat decode error: {e}", exc_info=True)
 
     await bus.subscribe(SUBJECT_HEALTH_BEAT, on_heartbeat_msg)
     logger.info("[WATCHDOG] Subscribed to edge.health.beat.")
 
-    await watchdog.run()
+    while True:
+        try:
+            await watchdog.run()
+        except asyncio.CancelledError:
+            logger.info("[WATCHDOG] Service shutdown requested.")
+            watchdog.stop()
+            break
+        except Exception as exc:
+            logger.error(f"[WATCHDOG] Unexpected error in watchdog supervisor loop: {exc}", exc_info=True)
+            await asyncio.sleep(3)
 
 
 if __name__ == "__main__":

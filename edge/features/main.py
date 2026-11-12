@@ -27,7 +27,14 @@ async def main() -> None:
     logger.info("[FEATURES] Feature ring buffer initialized.")
 
     while True:
-        await asyncio.sleep(60.0)
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            logger.info("[FEATURES] Service shutdown requested.")
+            break
+        except Exception as exc:
+            logger.error(f"[FEATURES] Unexpected error in features service loop: {exc}", exc_info=True)
+            await asyncio.sleep(3)
 
 
 if __name__ == "__main__":

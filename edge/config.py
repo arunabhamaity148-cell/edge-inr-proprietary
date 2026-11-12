@@ -44,7 +44,7 @@ class NatsConfig:
 
 @dataclass(frozen=True)
 class DatabaseConfig:
-    path: str = "data/edge.db"
+    path: str = "/var/lib/edge/edge.db"
     wal_mode: bool = True
     busy_timeout_ms: int = 5000
     mmap_size_bytes: int = 134217728  # 128 MB (Blueprint §1.7)

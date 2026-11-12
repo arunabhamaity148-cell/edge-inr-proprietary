@@ -9,7 +9,7 @@ Group=trader
 WorkingDirectory=/opt/edge
 EnvironmentFile=/opt/edge/.env
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
-ExecStart=/opt/edge/.venv/bin/python -u -m edge.news
+ExecStart=/opt/edge/.venv/bin/python -u -m edge.news.main
 Restart=always
 RestartSec=5
 StartLimitIntervalSec=300

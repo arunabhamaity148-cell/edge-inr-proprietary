@@ -121,7 +121,8 @@ class NewsHarvester:
                 # Real RSS/API fetcher (e.g. CryptoPanic / CoinDesk RSS)
                 await self._poll_feeds()
             except Exception as e:
-                logger.warning(f"[NEWS_HARVESTER] Poll loop error: {e}")
+                logger.error(f"[NEWS_HARVESTER] Poll loop error: {e}", exc_info=True)
+                await asyncio.sleep(3)
             await asyncio.sleep(self.poll_interval_s)
 
     async def _poll_feeds(self) -> None:

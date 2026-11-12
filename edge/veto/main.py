@@ -38,13 +38,20 @@ async def main() -> None:
             await bus.publish(SUBJECT_VETO_DECISION, decision)
             logger.info(f"[VETO] Evaluated {cand.sig_id}: action={decision.action} passed={decision.passed}")
         except Exception as e:
-            logger.error(f"[VETO] Error processing candidate: {e}")
+            logger.error(f"[VETO] Error processing candidate: {e}", exc_info=True)
 
     await bus.subscribe(SUBJECT_SIGNAL_CANDIDATE, on_candidate_msg)
     logger.info("[VETO] Subscribed to edge.signal.candidate.")
 
     while True:
-        await asyncio.sleep(60.0)
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            logger.info("[VETO] Service shutdown requested.")
+            break
+        except Exception as exc:
+            logger.error(f"[VETO] Unexpected error in main loop: {exc}", exc_info=True)
+            await asyncio.sleep(3)
 
 
 if __name__ == "__main__":
