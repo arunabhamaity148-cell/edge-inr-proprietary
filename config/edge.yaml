@@ -10,7 +10,7 @@ nats:
   max_reconnect_attempts: 60
 
 db:
-  path: "data/edge.db"
+  path: "/var/lib/edge/edge.db"
   wal_mode: true
   busy_timeout_ms: 5000
   mmap_size_bytes: 134217728 # 128 MB
