@@ -1,0 +1,93 @@
+# EDGE/INR Default Configuration (Blueprint SSOT)
+env: "paper"
+node_id: "VPS-A"
+
+nats:
+  url: "nats://127.0.0.1:4222"
+  stream_name: "EDGE"
+  connect_timeout_s: 5.0
+  reconnect_delay_s: 2.0
+  max_reconnect_attempts: 60
+
+db:
+  path: "data/edge.db"
+  wal_mode: true
+  busy_timeout_ms: 5000
+  mmap_size_bytes: 134217728 # 128 MB
+  cache_size: -8000 # 8 MB
+
+binance:
+  ws_url: "wss://fstream.binance.com/ws"
+  fapi_url: "https://fapi.binance.com"
+  symbols:
+    - "BTCUSDT"
+    - "ETHUSDT"
+  timeframes:
+    - "1m"
+    - "5m"
+    - "15m"
+    - "1h"
+    - "4h"
+  depth_limit: 20
+  stale_timeout_s: 60.0
+
+coindcx:
+  ws_url: "wss://stream.coindcx.com"
+  api_url: "https://api.coindcx.com"
+  pairs:
+    - "BTCINR"
+    - "ETHINR"
+    - "USDTINR"
+    - "XRPINR"
+    - "SOLINR"
+    - "ADAINR"
+  rate_limit_hz: 1.0
+  stale_timeout_s: 60.0
+
+risk:
+  equity_inr: 500000.0 # Paper starting capital
+  default_risk_pct: 0.01 # 1%
+  max_risk_pct: 0.02 # 2% hard cap
+  quarter_kelly: true
+  tax_drag_rate: 0.312 # 30% VDA + 4% cess
+  tds_rate: 0.01 # 1% TDS
+  daily_loss_limit_pct: 0.03 # -3% daily halt
+  weekly_loss_limit_pct: 0.06 # -6% weekly halt
+  monthly_loss_limit_pct: 0.10 # -10% monthly halt
+  consecutive_loss_limit: 8
+  max_concurrent_positions: 2
+  max_signals_per_week: 8
+  min_expected_move_pct: 0.015 # 1.5%
+  max_adv_fraction: 0.05
+  max_depth_fraction: 0.10
+
+veto:
+  min_confidence_fire: 0.85
+  min_confidence_half_size: 0.80
+  min_confidence_watchlist: 0.75
+  clock_skew_max_s: 1.5
+  feed_stale_max_s: 60.0
+  heartbeat_timeout_s: 90.0
+  max_spread_bps: 35.0
+  min_depth_mult: 6.0
+  funding_abs_z_hard: 2.5
+  funding_abs_z_penalty: 2.0
+  oi_spike_z_hard: 3.0
+  rvol_pctl_hard: 0.95
+  btc_dd_4h_hard: 0.10
+  premium_z_stress: 3.2
+  usdt_inr_prem_stress: 0.02
+  macro_blackout_min: 20
+  dead_zone_start_ist: "23:00"
+  dead_zone_end_ist: "04:00"
+
+telegram:
+  enabled: false
+  bot_token: ""
+  chat_id: ""
+  admin_chat_ids: []
+
+resources:
+  memory_high_mb: 240
+  memory_max_mb: 320
+  memory_kill_ratio: 0.85

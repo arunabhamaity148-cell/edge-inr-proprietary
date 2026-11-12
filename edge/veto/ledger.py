@@ -1,0 +1,106 @@
+"""EDGE/INR Veto Audit Ledger.
+
+Blueprint §1.7, §3.7:
+- Records every gate veto and evaluation outcome to SQLite table 'veto_log'.
+- Enables monthly anti-overfit audit on blocked signals (evaluating hypothetical PnL).
+"""
+
+import logging
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any
+
+from edge.bus.schemas import VetoDecision
+
+logger = logging.getLogger("edge.veto.ledger")
+
+
+class VetoLedger:
+    """Synchronous & async compatible audit writer for veto gate rejections."""
+
+    def __init__(self, db_path: str | Path = "data/edge.db"):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _init_db(self) -> None:
+        """Ensure veto_log table exists with Blueprint §1.7 schema."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS veto_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    rule_id TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    blocked_sig TEXT NOT NULL,
+                    conf_final REAL,
+                    veto_hash TEXT
+                );
+                """
+            )
+            conn.commit()
+
+    def record(self, decision: VetoDecision) -> None:
+        """Write VetoDecision outcomes and gate rejections into veto_log."""
+        try:
+            with sqlite3.connect(self.db_path, timeout=5.0) as conn:
+                now_ts = int(time.time() * 1000)
+                if not decision.passed:
+                    for rule in decision.veto_reasons:
+                        severity = "HARD" if any(rule.startswith(g) for g in ["G0", "G1", "G2"]) else "PENALTY"
+                        conn.execute(
+                            """
+                            INSERT INTO veto_log (ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash)
+                            VALUES (?, ?, ?, ?, ?, ?, ?);
+                            """,
+                            (
+                                now_ts,
+                                rule,
+                                severity,
+                                f"Action: {decision.action}",
+                                decision.sig_id,
+                                decision.conf_final,
+                                decision.veto_hash,
+                            ),
+                        )
+                else:
+                    # Record passed signal clearance
+                    conn.execute(
+                        """
+                        INSERT INTO veto_log (ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash)
+                        VALUES (?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            now_ts,
+                            "CLEARED",
+                            "INFO",
+                            f"Action: {decision.action}, Multiplier: {decision.size_multiplier}",
+                            decision.sig_id,
+                            decision.conf_final,
+                            decision.veto_hash,
+                        ),
+                    )
+                conn.commit()
+        except Exception as e:
+            logger.error(f"[VETO_LEDGER] Error writing veto log: {e}")
+
+    def get_recent_vetoes(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Retrieve latest N veto events for /veto log Telegram command (Blueprint §4.2)."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash
+                FROM veto_log
+                ORDER BY id DESC
+                LIMIT ?;
+                """,
+                (limit,),
+            )
+            rows = cursor.fetchall()
+            return [dict(r) for r in rows]

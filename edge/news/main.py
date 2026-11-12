@@ -1,0 +1,41 @@
+"""EDGE News Harvester & Sentiment Service Main Entry Point (Process P5/P6)."""
+
+import asyncio
+import logging
+
+try:
+    import uvloop
+    uvloop.install()
+except (ImportError, RuntimeError, AttributeError):
+    pass  # Fallback to standard asyncio on Windows
+
+from edge.bus.nats_client import AsyncNatsBus
+from edge.bus.schemas import NewsEvent
+from edge.bus.subjects import SUBJECT_NEWS_EVENT
+from edge.common.logger import setup_logger
+from edge.config import load_config
+from edge.news.harvester import NewsHarvester
+
+logger = setup_logger("edge.news")
+
+
+async def main() -> None:
+    logger.info("[NEWS] Starting News Harvester & Sentiment Classifier...")
+    cfg = load_config()
+    bus = AsyncNatsBus(url=cfg.nats.url)
+    await bus.connect()
+
+    async def on_news_event(event: NewsEvent) -> None:
+        logger.info(f"[NEWS] Event: {event.asset} impact={event.impact} pol={event.pol:.2f} src={event.src}")
+        await bus.publish(SUBJECT_NEWS_EVENT, event)
+
+    harvester = NewsHarvester(
+        on_event_cb=on_news_event,
+        poll_interval_s=30.0,
+        mock_mode=(cfg.env == "test"),
+    )
+    await harvester.run()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

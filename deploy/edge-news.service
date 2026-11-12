@@ -1,0 +1,31 @@
+[Unit]
+Description=EDGE News Harvester & Sentiment Lexer (VPS-B)
+After=network-online.service
+Wants=network-online.service
+
+[Service]
+User=trader
+Group=trader
+WorkingDirectory=/opt/edge
+EnvironmentFile=/opt/edge/.env
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
+ExecStart=/opt/edge/.venv/bin/python -u -m edge.news
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=5
+Nice=10
+MemoryHigh=90M
+MemoryMax=110M
+TasksMax=64
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=/var/lib/edge /var/log/edge
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=edge-news
+
+[Install]
+WantedBy=multi-user.target

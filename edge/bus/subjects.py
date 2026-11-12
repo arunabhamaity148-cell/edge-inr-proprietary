@@ -1,0 +1,103 @@
+"""EDGE/INR NATS Subjects Map.
+
+Finalized subject topology and JetStream retention parameters.
+Single Source of Truth (SSOT) matching Blueprint §1.6.
+"""
+
+from dataclasses import dataclass
+from typing import Final
+
+# Core NATS & JetStream Subject Names
+SUBJECT_SIGNAL_CANDIDATE: Final[str] = "edge.signal.candidate"
+SUBJECT_VETO_DECISION: Final[str] = "edge.veto.decision"
+SUBJECT_NEWS_EVENT: Final[str] = "edge.news.event"
+SUBJECT_HEALTH_BEAT: Final[str] = "edge.health.beat"
+SUBJECT_HEALTH_DEGRADED: Final[str] = "edge.health.degraded"
+SUBJECT_CMD_KILLSWITCH: Final[str] = "edge.cmd.killswitch"
+SUBJECT_JOURNAL_ACK: Final[str] = "edge.journal.ack"
+
+# JetStream Configuration (Blueprint §1.6)
+JETSTREAM_STREAM_NAME: Final[str] = "EDGE"
+JETSTREAM_SUBJECTS: Final[list[str]] = ["edge.>"]
+JETSTREAM_MAX_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MB cap
+JETSTREAM_MAX_AGE_DEFAULT_S: Final[int] = 86400  # 24 hours max age default
+
+
+@dataclass(frozen=True)
+class SubjectMeta:
+    """Metadata describing NATS inter-process transport semantics."""
+
+    subject: str
+    description: str
+    publisher: str
+    subscriber: str
+    jetstream: bool
+    retention_s: int  # 0 for Core NATS; positive seconds for JetStream
+    backpressure_limit: int = 0  # 0 = unlimited / standard buffer
+
+
+# Complete Subject SSOT Map
+SUBJECT_MAP: Final[dict[str, SubjectMeta]] = {
+    SUBJECT_SIGNAL_CANDIDATE: SubjectMeta(
+        subject=SUBJECT_SIGNAL_CANDIDATE,
+        description="Candidate signals (~2 KB JSON) emitted by Strategist (P4)",
+        publisher="P4:strategist",
+        subscriber="P7:veto",
+        jetstream=True,
+        retention_s=3600,  # 1 hour
+        backpressure_limit=50,  # Queue depth > 50 triggers OVERLOAD_VETO
+    ),
+    SUBJECT_VETO_DECISION: SubjectMeta(
+        subject=SUBJECT_VETO_DECISION,
+        description="Veto clearance decision, calibrated score, and audit hash",
+        publisher="P7:veto",
+        subscriber="P8:tg.bridge, P9:watchdog",
+        jetstream=True,
+        retention_s=86400,  # 24 hours
+    ),
+    SUBJECT_NEWS_EVENT: SubjectMeta(
+        subject=SUBJECT_NEWS_EVENT,
+        description="Filtered, polarity-scored news events from sentiment engine",
+        publisher="P6:sentiment",
+        subscriber="P7:veto",
+        jetstream=True,
+        retention_s=86400,  # 24 hours
+    ),
+    SUBJECT_HEALTH_BEAT: SubjectMeta(
+        subject=SUBJECT_HEALTH_BEAT,
+        description="Process heartbeat (RSS, lag_ms, last_bar_ts) every 90s",
+        publisher="all",
+        subscriber="P9:watchdog",
+        jetstream=False,  # Core NATS (no JetStream overhead)
+        retention_s=0,
+    ),
+    SUBJECT_HEALTH_DEGRADED: SubjectMeta(
+        subject=SUBJECT_HEALTH_DEGRADED,
+        description="Degraded state / RSS warning alert (>85% MemoryMax)",
+        publisher="all",
+        subscriber="P9:watchdog",
+        jetstream=False,  # Core NATS
+        retention_s=0,
+    ),
+    SUBJECT_CMD_KILLSWITCH: SubjectMeta(
+        subject=SUBJECT_CMD_KILLSWITCH,
+        description="Emergency kill-switch broadcast (HALT or RESUME)",
+        publisher="P8:tg.bridge, P9:watchdog",
+        subscriber="P4:strategist, P7:veto",
+        jetstream=True,
+        retention_s=604800,  # 7 days
+    ),
+    SUBJECT_JOURNAL_ACK: SubjectMeta(
+        subject=SUBJECT_JOURNAL_ACK,
+        description="Human trade acks (/fill, /sl, /tp, /cancel)",
+        publisher="P8:tg.bridge",
+        subscriber="P9:watchdog",
+        jetstream=True,
+        retention_s=2592000,  # 30 days
+    ),
+}
+
+
+def get_subject_meta(subject: str) -> SubjectMeta | None:
+    """Retrieve metadata for a known NATS subject."""
+    return SUBJECT_MAP.get(subject)

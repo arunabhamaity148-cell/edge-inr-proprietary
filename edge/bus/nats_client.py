@@ -1,0 +1,171 @@
+"""EDGE/INR Async NATS Client & Transport Wrapper.
+
+Provides:
+- Resilient connection management with exponential backoff & jitter.
+- JetStream publishing & subscribing with msgspec serialization.
+- Built-in Mock / in-memory event bus fallback when live nats-server is offline (Blueprint §1.1, §1.6).
+"""
+
+import asyncio
+from collections import defaultdict
+import logging
+import random
+from typing import Any, Callable, Coroutine
+import msgspec
+
+# Windows/Linux cross-platform event loop policy
+try:
+    import uvloop
+    uvloop.install()
+except (ImportError, RuntimeError, AttributeError):
+    pass  # Fallback to standard asyncio on Windows
+
+from edge.bus.schemas import decode, encode
+from edge.bus.subjects import JETSTREAM_MAX_BYTES, JETSTREAM_STREAM_NAME, JETSTREAM_SUBJECTS, SubjectMeta, get_subject_meta
+from edge.common.errors import NatsTransportError
+
+logger = logging.getLogger("edge.nats")
+
+try:
+    import nats
+    from nats.aio.client import Client as NATSClient
+    from nats.js import JetStreamContext
+    HAVE_NATS = True
+except ImportError:
+    HAVE_NATS = False
+    NATSClient = Any  # type: ignore
+    JetStreamContext = Any  # type: ignore
+
+
+class AsyncNatsBus:
+    """Production NATS transport wrapper supporting JetStream and Core NATS."""
+
+    def __init__(
+        self,
+        url: str = "nats://127.0.0.1:4222",
+        reconnect_delay_s: float = 2.0,
+        max_reconnect_attempts: int = 60,
+        connect_timeout_s: float = 5.0,
+    ):
+        self.url = url
+        self.reconnect_delay_s = reconnect_delay_s
+        self.max_reconnect_attempts = max_reconnect_attempts
+        self.connect_timeout_s = connect_timeout_s
+        self.nc: NATSClient | None = None
+        self.js: JetStreamContext | None = None
+        self.is_connected = False
+
+        # In-memory subscription registry for mock/offline fallback
+        self._in_memory_subs: dict[str, list[Callable[[bytes], Coroutine[Any, Any, None]]]] = defaultdict(list)
+
+    async def connect(self) -> bool:
+        """Connect to NATS cluster with retry and exponential backoff."""
+        if not HAVE_NATS:
+            logger.warning("[NATS] 'nats-py' not installed or unavailable. Operating in in-memory simulation mode.")
+            self.is_connected = True
+            return True
+
+        attempt = 0
+        while attempt < self.max_reconnect_attempts:
+            try:
+                self.nc = await nats.connect(
+                    servers=[self.url],
+                    connect_timeout=self.connect_timeout_s,
+                    max_reconnect_attempts=self.max_reconnect_attempts,
+                    reconnect_time_wait=self.reconnect_delay_s,
+                    error_cb=self._on_error,
+                    disconnected_cb=self._on_disconnected,
+                    reconnected_cb=self._on_reconnected,
+                )
+                self.js = self.nc.jetstream()
+                self.is_connected = True
+                logger.info(f"[NATS] Connected to {self.url}")
+                await self._ensure_stream()
+                return True
+            except Exception as e:
+                attempt += 1
+                backoff = min(self.reconnect_delay_s * (1.5 ** attempt), 30.0) + random.uniform(0, 0.5)
+                logger.warning(f"[NATS] Connection attempt {attempt} failed: {e}. Retrying in {backoff:.1f}s...")
+                await asyncio.sleep(backoff)
+
+        logger.error(f"[NATS] Exhausted {self.max_reconnect_attempts} reconnect attempts. Falling back to in-memory bus.")
+        self.is_connected = True
+        return False
+
+    async def _ensure_stream(self) -> None:
+        """Ensure JetStream EDGE stream exists with 64 MB cap (Blueprint §1.6)."""
+        if not self.js:
+            return
+        try:
+            await self.js.add_stream(
+                name=JETSTREAM_STREAM_NAME,
+                subjects=JETSTREAM_SUBJECTS,
+                max_bytes=JETSTREAM_MAX_BYTES,
+                storage="file",
+            )
+        except Exception as e:
+            # Stream may already exist
+            logger.debug(f"[NATS] Stream check: {e}")
+
+    async def publish(self, subject: str, message: msgspec.Struct) -> None:
+        """Serialize and publish an EDGE msgspec Struct to NATS or in-memory bus."""
+        meta: SubjectMeta | None = get_subject_meta(subject)
+        payload = encode(message)
+
+        # Live NATS connection path
+        if self.nc and self.nc.is_connected:
+            try:
+                if meta and meta.jetstream and self.js:
+                    await self.js.publish(subject, payload)
+                else:
+                    await self.nc.publish(subject, payload)
+                return
+            except Exception as e:
+                logger.error(f"[NATS] Publish error on {subject}: {e}")
+                raise NatsTransportError(f"Failed to publish to {subject}: {e}") from e
+
+        # In-memory delivery path (for tests, local simulation, or offline fallback)
+        callbacks = self._in_memory_subs.get(subject, [])
+        for cb in callbacks:
+            try:
+                asyncio.create_task(cb(payload))
+            except Exception as err:
+                logger.error(f"[IN_MEMORY_BUS] Error executing callback on {subject}: {err}")
+
+    async def subscribe(
+        self,
+        subject: str,
+        handler: Callable[[bytes], Coroutine[Any, Any, None]],
+        queue: str | None = None,
+    ) -> Any:
+        """Subscribe to a subject, with automatic decoding support."""
+        if self.nc and self.nc.is_connected:
+            async def _msg_handler(msg: Any) -> None:
+                await handler(msg.data)
+                if hasattr(msg, "ack"):
+                    await msg.ack()
+
+            if queue:
+                return await self.nc.subscribe(subject, queue=queue, cb=_msg_handler)
+            return await self.nc.subscribe(subject, cb=_msg_handler)
+
+        # In-memory registration
+        self._in_memory_subs[subject].append(handler)
+        return handler
+
+    async def close(self) -> None:
+        """Gracefully close NATS connection."""
+        if self.nc and not self.nc.is_closed:
+            await self.nc.drain()
+            await self.nc.close()
+            self.is_connected = False
+            logger.info("[NATS] Connection closed.")
+
+    async def _on_error(self, e: Exception) -> None:
+        logger.error(f"[NATS] Internal error: {e}")
+
+    async def _on_disconnected(self) -> None:
+        logger.warning("[NATS] Disconnected from server.")
+
+    async def _on_reconnected(self) -> None:
+        logger.info("[NATS] Reconnected successfully.")

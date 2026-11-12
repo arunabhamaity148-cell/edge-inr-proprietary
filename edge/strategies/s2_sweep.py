@@ -1,0 +1,127 @@
+"""EDGE/INR Strategy 2: SWEEP-FAIL.
+
+Blueprint §2:
+- Hypothesis: Failed sweep of liquidity pool + displacement candle leaving Fair Value Gap (FVG).
+- Retest entry on 50% of FVG.
+- Decays in 1-6h, highly suitable for manual Telegram notification (A1).
+"""
+
+import time
+import numpy as np
+
+from edge.bus.schemas import Candidate, SubScores
+from edge.features.indicators import atr, rvol
+from edge.features.regime import RegimeState
+
+
+class SweepFailScanner:
+    """Scans for liquidity grab sweeps followed by displacement and FVG retests."""
+
+    STRAT_ID = "S2-SWEEP"
+    VERSION = "3.1"
+    MAX_HOLD_H = 36
+    TTL_S = 300  # 15m strategy horizon
+
+    @classmethod
+    def evaluate(
+        cls,
+        pair: str,
+        highs_15m: np.ndarray,
+        lows_15m: np.ndarray,
+        opens_15m: np.ndarray,
+        closes_15m: np.ndarray,
+        volumes_15m: np.ndarray,
+        regime: RegimeState,
+        funding_z: float = 0.0,
+    ) -> Candidate | None:
+        """Scan 15m candles for sweep rejection and displacement FVG."""
+        if len(closes_15m) < 30:
+            return None
+
+        # Exclude crowded funding (>2.0 same direction)
+        if abs(funding_z) > 2.0:
+            return None
+
+        atr_series = atr(highs_15m, lows_15m, closes_15m, 14)
+        atr_curr = float(atr_series[-1]) if len(atr_series) > 0 else 0.0
+        if atr_curr <= 0.0:
+            return None
+
+        # Candle [i-2] = Sweep Candle, [i-1] = Displacement Candle, [i] = Current/retest
+        sweep_h, sweep_l = float(highs_15m[-2]), float(lows_15m[-2])
+        sweep_o, sweep_c = float(opens_15m[-2]), float(closes_15m[-2])
+        sweep_range = sweep_h - sweep_l
+        if sweep_range <= 0.0:
+            return None
+
+        sweep_body = abs(sweep_c - sweep_o)
+        body_range_ratio = sweep_body / sweep_range
+
+        # Displacement Candle
+        disp_h, disp_l = float(highs_15m[-1]), float(lows_15m[-1])
+        disp_o, disp_c = float(opens_15m[-1]), float(closes_15m[-1])
+        disp_body = abs(disp_c - disp_o)
+
+        rvol_val = rvol(volumes_15m, 20)
+        now_ms = int(time.time() * 1000)
+
+        # BULLISH SWEEP (Sweep of equal lows / prior support)
+        # Condition: Body/range < 0.40, close back inside, RVOL > 1.5, displacement up
+        prior_pool_low = float(np.min(lows_15m[-20:-2]))
+        if (
+            sweep_l < prior_pool_low
+            and sweep_c > prior_pool_low
+            and body_range_ratio < 0.40
+            and rvol_val > 1.5
+            and disp_c > sweep_h
+            and disp_body > (1.5 * atr_curr)
+            and regime.trend != "TREND_DOWN"
+        ):
+            # FVG between sweep high and displacement bar low (or 2 bars back)
+            fvg_size = disp_c - sweep_h
+            if fvg_size >= 0.3 * atr_curr:
+                entry_target = sweep_h + (0.5 * fvg_size)
+                sl = sweep_l - (0.25 * atr_curr)
+                # Hard cap on SL at 1.8% adverse
+                sl = max(sl, entry_target * (1.0 - 0.018))
+
+                r_dist = entry_target - sl
+                tp1 = entry_target + (1.5 * r_dist)
+                tp2 = entry_target + (3.0 * r_dist)
+
+                sub_scores = SubScores(
+                    setup=0.94,
+                    align=0.90 if regime.trend == "TREND_UP" else 0.75,
+                    regime=0.88,
+                    rail=0.86,
+                    news=0.97,
+                )
+
+                return Candidate(
+                    sig_id=f"S2-LONG-{int(time.time())}",
+                    ts=now_ms,
+                    venue="coindcx",
+                    pair=pair,
+                    dir="LONG",
+                    strat=cls.STRAT_ID,
+                    ver=cls.VERSION,
+                    entry_lo=float(entry_target * 0.999),
+                    entry_hi=float(entry_target * 1.001),
+                    sl=float(sl),
+                    tp=[float(tp1), float(tp2), 0.0],
+                    tp_pct=[0.50, 0.30, 0.20],
+                    risk_pct=0.01,
+                    notional_inr=184000.0,
+                    conf_raw=0.887,
+                    sub_scores=sub_scores,
+                    ttl_s=cls.TTL_S,
+                    max_hold_h=cls.MAX_HOLD_H,
+                    reason=(
+                        f"15m sweep of lows failed (RVOL={rvol_val:.1f}) + displacement "
+                        f"FVG {fvg_size/atr_curr:.2f} ATR"
+                    ),
+                    inval=[f"1H close < {sl * 0.995:.0f}", "funding_z > 2.5 same dir"],
+                    feature_vector=[rvol_val, body_range_ratio, fvg_size, atr_curr],
+                )
+
+        return None

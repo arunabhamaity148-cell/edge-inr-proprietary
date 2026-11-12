@@ -1,0 +1,174 @@
+"""EDGE/INR Async SQLite Storage Engine.
+
+Blueprint §1.7:
+- aiosqlite asynchronous database access.
+- WAL mode, NORMAL synchronous, 128 MB mmap, 8 MB cache.
+- Complete schema migration for signals, fills, veto_log, news_events, metrics, calib, and config.
+"""
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+import aiosqlite
+
+logger = logging.getLogger("edge.store.db")
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA cache_size=-8000;
+PRAGMA mmap_size=134217728;
+PRAGMA busy_timeout=5000;
+
+CREATE TABLE IF NOT EXISTS signals (
+    sig_id TEXT PRIMARY KEY,
+    ts_utc INTEGER NOT NULL,
+    venue TEXT NOT NULL,
+    pair TEXT NOT NULL,
+    dir TEXT NOT NULL,
+    strat_id TEXT NOT NULL,
+    entry_lo REAL NOT NULL,
+    entry_hi REAL NOT NULL,
+    sl REAL NOT NULL,
+    tp1 REAL,
+    tp2 REAL,
+    tp3 REAL,
+    r_multiple REAL,
+    size_pct REAL,
+    conf_raw REAL,
+    conf_cal REAL,
+    conf_final REAL,
+    sub_scores TEXT,
+    veto_hash TEXT,
+    news_clearance_id TEXT,
+    ttl_s INTEGER,
+    state TEXT,
+    created_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS fills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sig_id TEXT NOT NULL,
+    side TEXT NOT NULL,
+    px REAL NOT NULL,
+    qty REAL NOT NULL,
+    fee REAL DEFAULT 0.0,
+    slip_bps REAL DEFAULT 0.0,
+    ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS veto_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    rule_id TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    blocked_sig TEXT NOT NULL,
+    conf_final REAL,
+    veto_hash TEXT
+);
+
+CREATE TABLE IF NOT EXISTS news_events (
+    id TEXT PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    src TEXT,
+    domain TEXT,
+    tier TEXT,
+    impact TEXT,
+    pol REAL,
+    vel_10m INTEGER,
+    asset TEXT,
+    ttl_min INTEGER,
+    raw TEXT
+);
+
+CREATE TABLE IF NOT EXISTS metrics (
+    ts INTEGER PRIMARY KEY,
+    rss_kb INTEGER,
+    lag_ms INTEGER,
+    feed_state TEXT,
+    n_cand INTEGER,
+    n_fired INTEGER,
+    conf_hist TEXT
+);
+
+CREATE TABLE IF NOT EXISTS calib (
+    bin_lo REAL,
+    bin_hi REAL,
+    n INTEGER,
+    hit INTEGER,
+    calibrated_p REAL,
+    PRIMARY KEY (bin_lo, bin_hi)
+);
+
+CREATE TABLE IF NOT EXISTS config (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL,
+    updated_at INTEGER
+);
+"""
+
+
+class Database:
+    """Asynchronous SQLite manager for VPS-B state and telemetry persistence."""
+
+    def __init__(self, db_path: str | Path = "data/edge.db"):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    async def init_schema(self) -> None:
+        """Initialize SQLite tables and performance PRAGMAs."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.executescript(SCHEMA_SQL)
+            await db.commit()
+            logger.info(f"[DB] Initialized schema at {self.db_path}")
+
+    async def insert_signal(self, sig: dict[str, Any]) -> None:
+        """Insert or replace candidate/fired signal."""
+        sql = """
+        INSERT OR REPLACE INTO signals (
+            sig_id, ts_utc, venue, pair, dir, strat_id, entry_lo, entry_hi, sl,
+            tp1, tp2, tp3, r_multiple, size_pct, conf_raw, conf_cal, conf_final,
+            sub_scores, veto_hash, news_clearance_id, ttl_s, state, created_at
+        ) VALUES (
+            :sig_id, :ts_utc, :venue, :pair, :dir, :strat_id, :entry_lo, :entry_hi, :sl,
+            :tp1, :tp2, :tp3, :r_multiple, :size_pct, :conf_raw, :conf_cal, :conf_final,
+            :sub_scores, :veto_hash, :news_clearance_id, :ttl_s, :state, :created_at
+        );
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(sql, sig)
+            await db.commit()
+
+    async def insert_fill(
+        self,
+        sig_id: str,
+        side: str,
+        px: float,
+        qty: float,
+        fee: float = 0.0,
+        slip_bps: float = 0.0,
+        ts: int = 0,
+    ) -> None:
+        """Insert execution fill record."""
+        sql = "INSERT INTO fills (sig_id, side, px, qty, fee, slip_bps, ts) VALUES (?, ?, ?, ?, ?, ?, ?);"
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(sql, (sig_id, side, px, qty, fee, slip_bps, ts))
+            await db.commit()
+
+    async def insert_metric(
+        self,
+        ts: int,
+        rss_kb: int,
+        lag_ms: int,
+        feed_state: str,
+        n_cand: int = 0,
+        n_fired: int = 0,
+        conf_hist: list[float] | None = None,
+    ) -> None:
+        """Insert system health metric snapshot."""
+        sql = "INSERT INTO metrics (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, conf_hist) VALUES (?, ?, ?, ?, ?, ?, ?);"
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(sql, (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, json.dumps(conf_hist or [])))
+            await db.commit()

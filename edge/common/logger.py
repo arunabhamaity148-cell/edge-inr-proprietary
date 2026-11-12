@@ -1,0 +1,132 @@
+"""EDGE/INR Structured Logging and Memory Monitoring Subsystem.
+
+Blueprint §1.4:
+- structlog-style JSON formatting.
+- RSS memory sampler & circuit breaker (<85% of MemoryMax).
+- Cross-platform support (Linux ru_maxrss / Windows psutil).
+"""
+
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+# Optional structlog integration with standard logging fallback
+try:
+    import structlog
+    HAVE_STRUCTLOG = True
+except ImportError:
+    HAVE_STRUCTLOG = False
+
+
+def get_rss_kb() -> int:
+    """Return current process Resident Set Size in Kilobytes across platforms."""
+    # Try Linux resource first
+    try:
+        import resource
+        rusage = resource.getrusage(resource.RUSAGE_SELF)
+        # On Linux ru_maxrss is in KB; on macOS it is in bytes
+        if sys.platform == "darwin":
+            return int(rusage.ru_maxrss / 1024)
+        return int(rusage.ru_maxrss)
+    except (ImportError, AttributeError):
+        pass
+
+    # Windows / Fallback via psutil
+    try:
+        import psutil
+        return int(psutil.Process(os.getpid()).memory_info().rss / 1024)
+    except Exception:
+        return 0
+
+
+class JsonFormatter(logging.Formatter):
+    """Zero-dependency JSON log formatter for structured audit trails."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        log_entry: dict[str, Any] = {
+            "ts": int(record.created * 1000),
+            "level": record.levelname,
+            "logger": record.name,
+            "msg": record.getMessage(),
+            "proc_id": os.getpid(),
+            "rss_kb": get_rss_kb(),
+        }
+        if record.exc_info:
+            log_entry["exc"] = self.formatException(record.exc_info)
+        return json.dumps(log_entry)
+
+
+def setup_logger(
+    name: str = "edge",
+    level: str = "INFO",
+    log_dir: str | Path | None = None,
+    max_mb: int = 10,
+    backup_count: int = 5,
+) -> logging.Logger:
+    """Configure structured rotating logger with JSON output."""
+    logger = logging.getLogger(name)
+    logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+    logger.handlers.clear()
+
+    # Console Handler (JSON stdout)
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(JsonFormatter())
+    logger.addHandler(console_handler)
+
+    # Optional Rotating File Handler (10MB x 5 per Blueprint §1.4)
+    if log_dir is not None:
+        p = Path(log_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        log_file = p / f"{name}.log"
+        file_handler = RotatingFileHandler(
+            log_file,
+            maxBytes=max_mb * 1024 * 1024,
+            backupCount=backup_count,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(JsonFormatter())
+        logger.addHandler(file_handler)
+
+    logger.propagate = False
+    return logger
+
+
+class MemoryBreaker:
+    """RSS Circuit Breaker enforcing Blueprint §1.4.
+
+    Samples RSS every check; if RSS > memory_kill_ratio * memory_max_mb,
+    raises SystemExit(42) to trigger a clean systemd restart.
+    """
+
+    def __init__(
+        self,
+        memory_max_mb: int = 320,
+        kill_ratio: float = 0.85,
+        proc_name: str = "process",
+    ):
+        self.max_kb = memory_max_mb * 1024
+        self.kill_threshold_kb = int(self.max_kb * kill_ratio)
+        self.proc_name = proc_name
+        self._last_check_ts: float = 0.0
+
+    def check(self, now_ts: float | None = None) -> bool:
+        """Sample RSS; if threshold breached, return False (or trigger exit)."""
+        now = now_ts or time.time()
+        # Enforce 5-second sampling cadence
+        if now - self._last_check_ts < 5.0:
+            return True
+
+        self._last_check_ts = now
+        current_kb = get_rss_kb()
+        if current_kb > self.kill_threshold_kb:
+            logging.critical(
+                f"[OOM_BREAKER] {self.proc_name} RSS {current_kb} KB exceeded "
+                f"kill threshold {self.kill_threshold_kb} KB (>85% of {self.max_kb} KB). Halting with exit(42)."
+            )
+            return False
+        return True

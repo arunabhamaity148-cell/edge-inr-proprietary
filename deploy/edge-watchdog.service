@@ -1,0 +1,31 @@
+[Unit]
+Description=EDGE Independent Watchdog & OOM Sentinel (VPS-B)
+After=network-online.service
+Wants=network-online.service
+
+[Service]
+User=trader
+Group=trader
+WorkingDirectory=/opt/edge
+EnvironmentFile=/opt/edge/.env
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
+ExecStart=/opt/edge/.venv/bin/python -u -m edge.health
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=300
+StartLimitBurst=5
+Nice=-5
+MemoryHigh=30M
+MemoryMax=40M
+TasksMax=32
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=/var/lib/edge /var/log/edge
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=edge-watchdog
+
+[Install]
+WantedBy=multi-user.target

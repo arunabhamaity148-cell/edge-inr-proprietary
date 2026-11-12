@@ -1,0 +1,188 @@
+"""EDGE/INR Bus Schemas.
+
+Strict, high-performance serialization contracts using msgspec.
+Covers Bar, Tick, Candidate, VetoDecision, NewsEvent, Heartbeat, Kill, JournalAck.
+Frozen structs enforce immutability across processes.
+"""
+
+from typing import Final, TypeVar
+import msgspec
+
+SCHEMA_VERSION: Final[str] = "1.0.0"
+
+T = TypeVar("T", bound=msgspec.Struct)
+
+
+class Bar(msgspec.Struct, frozen=True):
+    """OHLCV Bar data contract for Binance and CoinDCX feeds."""
+
+    venue: str  # "binance" | "coindcx"
+    symbol: str  # "BTCUSDT" | "BTCINR" | "USDTINR"
+    timeframe: str  # "1m" | "5m" | "15m" | "1h" | "4h"
+    open_ts: int  # UTC ms timestamp at bar open
+    close_ts: int  # UTC ms timestamp at bar close
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    quote_volume: float = 0.0
+    trades: int = 0
+    is_closed: bool = True
+    stale: bool = False  # Stale data mask (Blueprint §1.5, never interpolate)
+    version: str = SCHEMA_VERSION
+
+
+class Tick(msgspec.Struct, frozen=True):
+    """Real-time trade / tick event contract."""
+
+    venue: str  # "binance" | "coindcx"
+    symbol: str  # e.g. "BTCINR", "BTCUSDT"
+    ts: int  # UTC ms timestamp
+    price: float
+    size: float
+    side: str  # "buy" | "sell"
+    is_buyer_maker: bool = False
+    version: str = SCHEMA_VERSION
+
+
+class SubScores(msgspec.Struct, frozen=True):
+    """Sub-scores contributing to raw composite confidence C_raw (Blueprint §3.6)."""
+
+    setup: float = 0.0  # S_setup: geometry quality (sweep depth, FVG/ATR, compression)
+    align: float = 0.0  # S_align: HTF EMA stack + slope + VWAP
+    regime: float = 0.0  # S_regime: vol state, trend strength, BTC-beta breadth
+    rail: float = 0.0  # S_rail: depth, spread, session, premium executability
+    news: float = 0.0  # S_news: 1 - (structural + velocity + freshness penalties)
+
+
+class Candidate(msgspec.Struct, frozen=True):
+    """Signal candidate emitted by Strategist (P4) to Veto Engine (P7).
+
+    Carries ~2 KB payload with meta and 64-float feature vector (Blueprint §1.2, §4.3).
+    """
+
+    sig_id: str  # e.g. "2026-0147"
+    ts: int  # UTC ms creation timestamp
+    venue: str  # "coindcx"
+    pair: str  # "BTC/INR", "ETH/INR"
+    dir: str  # "LONG" | "SHORT"
+    strat: str  # "S1-BASIS" | "S2-SWEEP" | "S3-COIL" | "S4-POSN"
+    ver: str  # Strategy version, e.g. "3.1"
+    entry_lo: float  # Limit entry zone lower bound
+    entry_hi: float  # Limit entry zone upper bound
+    sl: float  # Initial hard stop loss
+    tp: list[float]  # [tp1, tp2, tp3] target prices
+    tp_pct: list[float]  # [0.5, 0.3, 0.2] size allocation per target
+    risk_pct: float  # Proposed risk % of equity (e.g. 0.01)
+    notional_inr: float  # Proposed INR notional size
+    conf_raw: float  # C_raw composite score before isotonic calibration
+    sub_scores: SubScores  # Individual component sub-scores
+    ttl_s: int  # Signal time-to-live seconds (300s @15m, 900s @1h)
+    max_hold_h: int  # Maximum holding time before time-stop exit
+    reason: str  # Rationale summary
+    inval: list[str] = msgspec.field(default_factory=list)  # Invalidation rules
+    feature_vector: list[float] = msgspec.field(default_factory=list)  # 64-float vector
+    version: str = SCHEMA_VERSION
+
+
+class VetoDecision(msgspec.Struct, frozen=True):
+    """Veto Engine (P7) decision published to Telegram Bridge (P8) and Watchdog (P9).
+
+    Blueprint §1.6, §3.1, §3.6.
+    """
+
+    sig_id: str  # Associated candidate sig_id
+    ts: int  # UTC ms timestamp of evaluation
+    passed: bool  # True if all hard gates clear and conf_final >= 0.80
+    action: str  # "FIRE_FULL" (>=0.85), "FIRE_HALF" (0.80-0.85), "WATCHLIST" (0.75-0.80), "VETO" (<0.75 or hard gate)
+    conf_raw: float  # Uncalibrated composite score
+    conf_cal: float  # Calibrated probability via isotonic regression
+    conf_final: float  # C_final = C_cal * product(1 - penalty_i)
+    sub_scores: SubScores  # Final evaluated sub-scores
+    penalties: dict[str, float] = msgspec.field(default_factory=dict)  # Gate penalties (G3..G6)
+    veto_reasons: list[str] = msgspec.field(default_factory=list)  # Triggered gate rule IDs
+    veto_hash: str = ""  # Merkle hash of all gate states for auditability
+    news_clearance_id: str = ""  # News clearance reference or "BLOCKED"
+    candidate: Candidate | None = None  # Candidate payload if passed or evaluated
+    size_multiplier: float = 0.0  # 1.0 (full), 0.5 (half), 0.0 (vetoed)
+    version: str = SCHEMA_VERSION
+
+
+class NewsEvent(msgspec.Struct, frozen=True):
+    """Sentiment classifier (P6) event published to Veto Engine (P7).
+
+    Blueprint §1.6, §1.7, §3.4.
+    """
+
+    id: str  # Unique event hash/id
+    ts: int  # UTC ms harvest timestamp
+    src: str  # Source identifier (e.g. "binance_announcements", "coindesk")
+    domain: str  # Source domain for velocity tracking & dedupe
+    tier: str  # "T1" (official), "T2" (RSS/aggregators), "T3" (social/on-chain)
+    impact: str  # "structural_adverse" | "structural_favorable" | "directional" | "noise"
+    pol: float  # Polarity in [-1.0, +1.0]
+    vel_10m: int  # Velocity: unique domains reporting on asset in last 600s
+    asset: str  # "BTC", "ETH", "USDT", "USDC", "BNB", "GLOBAL"
+    ttl_min: int  # TTL in minutes
+    title: str = ""  # Headline / title
+    raw: str = ""  # Raw text snippet for ledger audit
+    version: str = SCHEMA_VERSION
+
+
+class Heartbeat(msgspec.Struct, frozen=True):
+    """Heartbeat emitted by every process to Watchdog (P9) over Core NATS.
+
+    Blueprint §1.4, §1.6. Watchdog halts system if heartbeat gap > 90s.
+    """
+
+    proc: str  # Process identifier e.g. "ingest.binance", "strategist", "veto"
+    ts: int  # UTC ms heartbeat timestamp
+    rss_kb: int  # Resident Set Size in kilobytes
+    lag_ms: int  # Process lag in ms
+    last_bar_ts: int  # UTC ms timestamp of last bar/tick processed
+    status: str = "OK"  # "OK" | "DEGRADED" | "OOM_WARNING"
+    version: str = SCHEMA_VERSION
+
+
+class Kill(msgspec.Struct, frozen=True):
+    """Emergency kill-switch command published to Strategist (P4) and Veto (P7).
+
+    Blueprint §1.6, §4.2. Persisted in JetStream for 7 days.
+    """
+
+    state: bool  # True = KILL_SWITCH_ACTIVE (halt all trading), False = RESUME
+    reason: str  # e.g. "manual_telegram", "daily_loss_3pct", "feed_stale_60s"
+    actor: str  # "human", "watchdog", "memmon", "gate_g0"
+    ts: int  # UTC ms timestamp of command
+    version: str = SCHEMA_VERSION
+
+
+class JournalAck(msgspec.Struct, frozen=True):
+    """Human execution acknowledgment from Telegram Bridge (P8) to Journal DB.
+
+    Blueprint §1.6, §4.2, §4.3.
+    """
+
+    sig_id: str  # Target signal id
+    action: str  # "FILL" | "SL" | "TP" | "CANCEL"
+    price: float = 0.0  # Execution price reported by human
+    qty: float = 0.0  # Quantity filled
+    tp_stage: int = 0  # 1, 2, 3 for TP stages
+    actor: str = "human"
+    ts: int = 0  # UTC ms timestamp of acknowledgment
+    version: str = SCHEMA_VERSION
+
+
+# High-performance encoding and decoding helpers using msgspec.json
+_encoder = msgspec.json.Encoder()
+
+
+def encode(obj: msgspec.Struct) -> bytes:
+    """Serialize any EDGE msgspec Struct to JSON bytes."""
+    return _encoder.encode(obj)
+
+
+def decode(data: bytes | str, type_: type[T]) -> T:
+    """Strictly deserialize JSON bytes to the specified EDGE msgspec Struct."""
+    return msgspec.json.decode(data, type=type_)

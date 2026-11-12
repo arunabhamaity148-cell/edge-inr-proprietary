@@ -1,0 +1,31 @@
+[Unit]
+Description=EDGE Strategist (S1-S4 Scanners)
+After=network-online.service edge-features.service
+Wants=network-online.service
+
+[Service]
+User=trader
+Group=trader
+WorkingDirectory=/opt/edge
+EnvironmentFile=/opt/edge/.env
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2 PL_MAX_THREADS=2
+ExecStart=/opt/edge/.venv/bin/python -u -m edge.strategies
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=5
+Nice=10
+MemoryHigh=240M
+MemoryMax=320M
+TasksMax=128
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=/var/lib/edge /var/log/edge
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=edge-strategist
+
+[Install]
+WantedBy=multi-user.target
