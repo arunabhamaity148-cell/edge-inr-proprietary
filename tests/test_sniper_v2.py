@@ -778,3 +778,68 @@ def test_cost_modeler_institutional_hurdles():
     model = CostModeler()
     assert model.min_ev_hurdle_bps == 15.0
     assert model.min_spot_hurdle_bps == 150.0
+
+
+@pytest.mark.asyncio
+async def test_nats_msg_handler_safe_ack_core_vs_jetstream():
+    """Verify AsyncNatsBus._msg_handler only acks JetStream messages and suppresses NotJSMessageError."""
+    from unittest.mock import AsyncMock, MagicMock
+    from edge.bus.nats_client import AsyncNatsBus
+    from edge.bus.subjects import get_subject_meta
+
+    # Test Subject Dynamic Metadata resolution
+    oi_meta = get_subject_meta("v2.oi.BTC/USDT")
+    assert oi_meta is not None
+    assert oi_meta.jetstream is True
+
+    tick_meta = get_subject_meta("v2.tick.BTC/USDT")
+    assert tick_meta is not None
+    assert tick_meta.jetstream is False
+
+    bus = AsyncNatsBus()
+    bus.nc = MagicMock()
+    bus.nc.is_connected = True
+
+    # Capture the internal _msg_handler callback
+    registered_cb = None
+
+    async def fake_subscribe(subject, cb=None, queue=None):
+        nonlocal registered_cb
+        registered_cb = cb
+
+    bus.nc.subscribe = fake_subscribe
+
+    received_data = []
+
+    async def my_handler(data: bytes):
+        received_data.append(data)
+
+    await bus.subscribe("v2.tick.>", my_handler)
+    assert registered_cb is not None
+
+    # Scenario 1: Core NATS message (reply is empty or None)
+    # Calling ack() would raise NotJSMessageError in nats-py.
+    core_msg = MagicMock()
+    core_msg.data = b"core_tick"
+    core_msg.reply = ""
+    core_msg.ack = AsyncMock()
+
+    await registered_cb(core_msg)
+    assert received_data[-1] == b"core_tick"
+    core_msg.ack.assert_not_called()  # Safe: never acks non-JetStream message
+
+    # Scenario 2: JetStream message (reply starts with $JS.ACK.)
+    js_msg = MagicMock()
+    js_msg.data = b"js_event"
+    js_msg.reply = "$JS.ACK.EDGE.consumer.1.1.1.1.0"
+    js_msg.ack = AsyncMock()
+
+    await registered_cb(js_msg)
+    assert received_data[-1] == b"js_event"
+    js_msg.ack.assert_awaited_once()  # Safely acknowledged
+
+    # Scenario 3: _on_error suppresses NotJSMessageError
+    from nats.errors import NotJSMessageError
+    # Should not raise exception
+    await bus._on_error(NotJSMessageError())
+

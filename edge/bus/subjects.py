@@ -172,4 +172,27 @@ SUBJECT_MAP: Final[dict[str, SubjectMeta]] = {
 
 def get_subject_meta(subject: str) -> SubjectMeta | None:
     """Retrieve metadata for a known NATS subject."""
-    return SUBJECT_MAP.get(subject)
+    meta = SUBJECT_MAP.get(subject)
+    if meta is not None:
+        return meta
+
+    # Match dynamic v2 stream prefixes
+    if subject.startswith((SUBJECT_V2_FUNDING_PREFIX, SUBJECT_V2_OI_PREFIX, SUBJECT_V2_LIQ_PREFIX)):
+        return SubjectMeta(
+            subject=subject,
+            description="Dynamic v2 Futures Stream",
+            publisher="ingest/strategist",
+            subscriber="veto/tracker",
+            jetstream=True,
+            retention_s=86400,
+        )
+    if subject.startswith((SUBJECT_V2_TICK_PREFIX, SUBJECT_V2_MARK_PREFIX, SUBJECT_V2_DEPTH_PREFIX, SUBJECT_V2_FEATURE_PREFIX, "v2.bar.", "edge.bar.")):
+        return SubjectMeta(
+            subject=subject,
+            description="High-frequency market data",
+            publisher="ingest/features",
+            subscriber="features/strategist/veto",
+            jetstream=False,
+            retention_s=0,
+        )
+    return None

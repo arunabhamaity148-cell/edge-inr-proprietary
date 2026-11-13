@@ -30,11 +30,14 @@ try:
     import nats
     from nats.aio.client import Client as NATSClient
     from nats.js import JetStreamContext
+    from nats.errors import MsgAlreadyAckdError, NotJSMessageError
     HAVE_NATS = True
 except ImportError:
     HAVE_NATS = False
     NATSClient = Any  # type: ignore
     JetStreamContext = Any  # type: ignore
+    NotJSMessageError = Exception  # type: ignore
+    MsgAlreadyAckdError = Exception  # type: ignore
 
 
 def nats_subject_matches(pattern: str, subject: str) -> bool:
@@ -167,8 +170,18 @@ class AsyncNatsBus:
         if self.nc and self.nc.is_connected:
             async def _msg_handler(msg: Any) -> None:
                 await handler(msg.data)
-                if hasattr(msg, "ack"):
-                    await msg.ack()
+                # Safely acknowledge JetStream messages that support ACK.
+                # In nats-py, Msg.ack() is present on all messages, but calling it on standard
+                # Core NATS messages raises NotJSMessageError ('nats: not a JetStream message').
+                # JetStream ACK reply subjects start with '$JS.ACK.'.
+                reply = getattr(msg, "reply", "") or ""
+                if hasattr(msg, "ack") and isinstance(reply, str) and reply.startswith("$JS.ACK."):
+                    try:
+                        await msg.ack()
+                    except (NotJSMessageError, MsgAlreadyAckdError):
+                        pass
+                    except Exception as err:
+                        logger.debug(f"[NATS] JetStream ack failed on {getattr(msg, 'subject', subject)}: {err}")
 
             if queue:
                 return await self.nc.subscribe(subject, queue=queue, cb=_msg_handler)
@@ -187,6 +200,9 @@ class AsyncNatsBus:
             logger.info("[NATS] Connection closed.")
 
     async def _on_error(self, e: Exception) -> None:
+        if isinstance(e, NotJSMessageError) or "not a jetstream message" in str(e).lower():
+            logger.debug(f"[NATS] Suppressed non-JetStream ack error: {e}")
+            return
         logger.error(f"[NATS] Internal error: {e}")
 
     async def _on_disconnected(self) -> None:
