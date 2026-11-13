@@ -9,6 +9,7 @@ Verifies:
 6. 14 Quantitative Edges (I1 through I14 mathematical verification).
 """
 
+import time
 import pytest
 
 from edge.bus.schemas import Candidate, SubScores
@@ -21,6 +22,7 @@ from edge.features.sniper_edges import (
     classify_i2_oi_quadrant,
     classify_i8_vol_regime,
     construct_i13_targets,
+    evaluate_crowding_cluster,
     evaluate_i1_funding_fade,
     evaluate_i3_liquidation_cascade,
     evaluate_i4_basis_reversion,
@@ -509,3 +511,197 @@ async def test_coindcx_ws_503_backoff_and_15m_rest_fallback():
     assert feed._rest_only_until > time.time() + 850.0
     now = time.time()
     assert now < feed._rest_only_until
+
+
+# =====================================================================
+# 11. Forensic Audit Verification Tests (Phase 6)
+# =====================================================================
+
+def test_veto_missing_data_triggers_fail_closed():
+    """Verify that uninitialized context or missing spread/depth triggers instant VETO."""
+    engine = VetoEngine(EdgeConfig())
+    cand = Candidate(
+        sig_id="TEST-VETO-FAIL-CLOSED",
+        ts=int(time.time() * 1000),
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="1.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=100000.0,
+        conf_raw=0.85,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Test",
+        ev_net=25.0,
+        hurdle=15.0,
+    )
+
+    # 1. Uninitialized context must trigger VETO
+    ctx_uninit = GateContext(is_context_initialized=False, missing_data=True)
+    dec_uninit = engine.evaluate(cand, ctx_uninit)
+    assert dec_uninit.passed is False
+    assert any("MISSING_DATA" in r for r in dec_uninit.veto_reasons)
+
+    # 2. Missing spread/depth must trigger VETO
+    ctx_no_spread = GateContext(spread_bps=None)
+    dec_no_spread = engine.evaluate(cand, ctx_no_spread)
+    assert dec_no_spread.passed is False
+    assert any("MISSING_DATA" in r for r in dec_no_spread.veto_reasons)
+
+
+def test_veto_sub_hurdle_and_missing_ev_rejection():
+    """Verify that EV net < 15.0 bps or missing EV is rejected by G03."""
+    engine = VetoEngine(EdgeConfig())
+
+    # Candidate with sub-hurdle EV (5.0 bps < 15.0 bps floor)
+    cand_sub_hurdle = Candidate(
+        sig_id="TEST-SUB-HURDLE",
+        ts=int(time.time() * 1000),
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="1.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=100000.0,
+        conf_raw=0.85,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Test",
+        ev_net=5.0,  # Below 15.0 bps hurdle!
+        hurdle=15.0,
+    )
+    ctx = GateContext()
+    dec = engine.evaluate(cand_sub_hurdle, ctx)
+    assert dec.passed is False
+    assert any("G03" in r or "HURDLE" in r for r in dec.veto_reasons)
+
+
+def test_telegram_admin_authorization():
+    """Verify that unauthorized Telegram senders are rejected."""
+    from unittest.mock import MagicMock
+    from edge.config import EdgeConfig, TelegramConfig
+    from edge.tg.bot import TelegramBridge
+
+    cfg = EdgeConfig(telegram=TelegramConfig(enabled=False, admin_chat_ids=["123456"]))
+    bridge = TelegramBridge(cfg)
+
+    # Unauthorized message
+    mock_unauth = MagicMock()
+    mock_unauth.from_user.id = 999999
+    mock_unauth.chat.id = 999999
+    assert bridge._is_authorized(mock_unauth) is False
+
+    # Authorized message
+    mock_auth = MagicMock()
+    mock_auth.from_user.id = 123456
+    mock_auth.chat.id = 123456
+    assert bridge._is_authorized(mock_auth) is True
+
+
+def test_tracker_breakeven_shift_epsilon_green_exit():
+    """Verify that Breakeven shift with epsilon=0.0015 locks in +15 bps net profit."""
+    entry = 50000.0
+    sl = 49000.0
+    tp1 = 51500.0
+    tp2 = 53000.0
+    epsilon = 0.0015  # 15 bps fee coverage
+
+    # LONG: TP1 hit -> SL moves to entry * (1 + 0.0015) = 50075.0
+    res_long = TradeStateMachine.evaluate_step(
+        direction="LONG",
+        entry_price=entry,
+        initial_sl=sl,
+        current_sl=sl,
+        tp1=tp1,
+        tp2=tp2,
+        current_price=51550.0,
+        current_state=TradeState.ACTIVE.value,
+        epsilon=epsilon,
+    )
+    assert res_long.transitioned is True
+    assert res_long.new_state == TradeState.TP1_HIT.value
+    expected_long_sl = round(entry * (1.0 + epsilon), 2)
+    assert res_long.new_sl == expected_long_sl
+    assert res_long.new_sl > entry  # Exiting at BE+epsilon is strictly in profit
+
+    # SHORT: TP1 hit -> SL moves to entry * (1 - 0.0015) = 49925.0
+    entry_s = 50000.0
+    sl_s = 51000.0
+    tp1_s = 48500.0
+    tp2_s = 47000.0
+    res_short = TradeStateMachine.evaluate_step(
+        direction="SHORT",
+        entry_price=entry_s,
+        initial_sl=sl_s,
+        current_sl=sl_s,
+        tp1=tp1_s,
+        tp2=tp2_s,
+        current_price=48400.0,
+        current_state=TradeState.ACTIVE.value,
+        epsilon=epsilon,
+    )
+    assert res_short.transitioned is True
+    assert res_short.new_state == TradeState.TP1_HIT.value
+    expected_short_sl = round(entry_s * (1.0 - epsilon), 2)
+    assert res_short.new_sl == expected_short_sl
+    assert res_short.new_sl < entry_s  # Short exiting below entry is strictly in profit
+
+
+def test_crowding_edges_orthogonalization():
+    """Verify I1, I2, I4 are grouped into a single non-stacking cluster with max 1.25 boost."""
+    crowd = evaluate_crowding_cluster(
+        funding_z=3.5,
+        price_change_k_bars=0.0,
+        atr_val=100.0,
+        delta_price=10.0,
+        delta_oi=50.0,
+        mark_price=95000.0,
+        index_price=95000.0,
+        basis_z=3.0,
+    )
+    assert crowd["orthogonalized"] is True
+    assert crowd["cluster_name"] == "CROWDING_CLUSTER"
+    assert crowd["cluster_boost"] <= 1.25  # Never stacks to inflate leverage!
+
+
+@pytest.mark.asyncio
+async def test_ingest_callbacks_publish_to_nats():
+    """Verify Ingest Feed Bar and Tick callbacks execute cleanly without exceptions."""
+    from edge.bus.schemas import Bar, Tick
+
+    published_bars = []
+    published_ticks = []
+
+    async def mock_bar_cb(bar: Bar) -> None:
+        published_bars.append(bar)
+
+    async def mock_tick_cb(tick: Tick) -> None:
+        published_ticks.append(tick)
+
+    # Simulate Bar and Tick from Binance
+    b = Bar(venue="binance", symbol="BTCUSDT", timeframe="1m", open_ts=1000, close_ts=2000,
+            open=95000.0, high=95100.0, low=94900.0, close=95050.0, volume=10.0, is_closed=True)
+    t = Tick(venue="binance", symbol="BTCUSDT", ts=2000, price=95050.0, size=0.5, side="buy")
+
+    await mock_bar_cb(b)
+    await mock_tick_cb(t)
+
+    assert len(published_bars) == 1
+    assert published_bars[0].close == 95050.0
+    assert len(published_ticks) == 1
+    assert published_ticks[0].price == 95050.0

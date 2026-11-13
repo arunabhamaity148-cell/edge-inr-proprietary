@@ -1,7 +1,7 @@
 [Unit]
 Description=EDGE Telegram Bridge Bot (VPS-B)
-After=network-online.service edge-veto.service
-Wants=network-online.service
+After=network-online.target edge-veto.service
+Wants=network-online.target
 
 [Service]
 User=trader
@@ -15,8 +15,8 @@ RestartSec=5
 StartLimitIntervalSec=300
 StartLimitBurst=5
 Nice=10
-MemoryHigh=75M
-MemoryMax=90M
+MemoryHigh=200M
+MemoryMax=250M
 TasksMax=64
 LimitNOFILE=65536
 NoNewPrivileges=true

@@ -1,7 +1,7 @@
 [Unit]
 Description=EDGE News Harvester & Sentiment Lexer (VPS-B)
-After=network-online.service
-Wants=network-online.service
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 User=trader

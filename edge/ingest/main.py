@@ -1,7 +1,11 @@
 """EDGE Ingest Service Main Entry Point (Process P1/P2)."""
 
+from __future__ import annotations
+
 import asyncio
+import gc
 import logging
+import time
 
 try:
     import uvloop
@@ -10,9 +14,15 @@ except (ImportError, RuntimeError, AttributeError):
     pass  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import Bar, Tick
-from edge.bus.subjects import SUBJECT_HEALTH_BEAT
-from edge.common.logger import setup_logger
+from edge.bus.schemas import Bar, FundingEvent, Heartbeat, LiquidationEvent, MarkPriceEvent, Tick
+from edge.bus.subjects import (
+    SUBJECT_HEALTH_BEAT,
+    SUBJECT_V2_FUNDING_PREFIX,
+    SUBJECT_V2_LIQ_PREFIX,
+    SUBJECT_V2_MARK_PREFIX,
+    SUBJECT_V2_TICK_PREFIX,
+)
+from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.ingest.binance import BinanceFeed
 from edge.ingest.coindcx import CoinDCXFeed
@@ -20,45 +30,129 @@ from edge.ingest.coindcx import CoinDCXFeed
 logger = setup_logger("edge.ingest")
 
 
+def _norm_sym(sym: str) -> str:
+    s = sym.upper().replace("/", "").replace("-", "")
+    if ":" in s:
+        s = s.split(":")[0]
+    return s.lower()
+
+
 async def main() -> None:
-    logger.info("[INGEST] Starting Ingest Service...")
+    logger.info("[INGEST] Starting Ingest Service (Institutional Pipeline)...")
+    gc.set_threshold(1000, 12, 12)
+
     cfg = load_config()
     bus = AsyncNatsBus(url=cfg.nats.url)
     await bus.connect()
 
+    last_event_ts = time.time()
+
     async def on_bar(bar: Bar) -> None:
-        logger.debug(f"[BAR] {bar.venue} {bar.symbol} {bar.timeframe} close={bar.close}")
+        nonlocal last_event_ts
+        last_event_ts = time.time()
+        norm = _norm_sym(bar.symbol)
+        v2_subject = f"v2.bar.{bar.venue}.{norm}.{bar.timeframe}"
+        edge_subject = f"edge.bar.{bar.venue}.{norm}.{bar.timeframe}"
+        try:
+            await bus.publish(v2_subject, bar)
+            await bus.publish(edge_subject, bar)
+        except Exception as exc:
+            logger.debug(f"[INGEST] Failed to publish bar {v2_subject}: {exc}")
 
     async def on_tick(tick: Tick) -> None:
-        logger.debug(f"[TICK] {tick.venue} {tick.symbol} px={tick.price}")
-
-    binance_feed = BinanceFeed(
-        symbol="BTCUSDT",
-        on_bar_cb=on_bar,
-        on_tick_cb=on_tick,
-        mock_mode=(cfg.env == "test"),
-    )
-    coindcx_feed = CoinDCXFeed(
-        pairs=cfg.coindcx.pairs,
-        on_bar_cb=on_bar,
-        on_tick_cb=on_tick,
-        mock_mode=(cfg.env == "test"),
-    )
-
-    while True:
+        nonlocal last_event_ts
+        last_event_ts = time.time()
+        norm = _norm_sym(tick.symbol)
+        v2_subject = f"{SUBJECT_V2_TICK_PREFIX}{tick.venue}.{norm}"
         try:
-            await asyncio.gather(
-                binance_feed.run(),
-                coindcx_feed.run(),
-            )
-        except asyncio.CancelledError:
-            logger.info("[INGEST] Service shutdown requested.")
-            binance_feed.stop()
-            coindcx_feed.stop()
-            break
+            await bus.publish(v2_subject, tick)
         except Exception as exc:
-            logger.error(f"[INGEST] Unexpected error in feed ingestion loop: {exc}", exc_info=True)
-            await asyncio.sleep(3)
+            logger.debug(f"[INGEST] Failed to publish tick {v2_subject}: {exc}")
+
+    async def on_mark(mark: MarkPriceEvent) -> None:
+        nonlocal last_event_ts
+        last_event_ts = time.time()
+        norm = _norm_sym(mark.symbol)
+        subject = f"{SUBJECT_V2_MARK_PREFIX}{mark.venue}.{norm}"
+        try:
+            await bus.publish(subject, mark)
+        except Exception as exc:
+            logger.debug(f"[INGEST] Failed to publish mark {subject}: {exc}")
+
+    async def on_funding(fund: FundingEvent) -> None:
+        nonlocal last_event_ts
+        last_event_ts = time.time()
+        norm = _norm_sym(fund.symbol)
+        subject = f"{SUBJECT_V2_FUNDING_PREFIX}{fund.venue}.{norm}"
+        try:
+            await bus.publish(subject, fund)
+        except Exception as exc:
+            logger.debug(f"[INGEST] Failed to publish funding {subject}: {exc}")
+
+    async def on_liq(liq: LiquidationEvent) -> None:
+        nonlocal last_event_ts
+        last_event_ts = time.time()
+        norm = _norm_sym(liq.symbol)
+        subject = f"{SUBJECT_V2_LIQ_PREFIX}{liq.venue}.{norm}"
+        try:
+            await bus.publish(subject, liq)
+        except Exception as exc:
+            logger.debug(f"[INGEST] Failed to publish liquidation {subject}: {exc}")
+
+    binance_symbols = cfg.binance.symbols if hasattr(cfg.binance, "symbols") and cfg.binance.symbols else ["BTCUSDT", "ETHUSDT"]
+    binance_feed = BinanceFeed(
+        symbols=binance_symbols,
+        timeframes=cfg.binance.timeframes,
+        on_bar_cb=on_bar,
+        on_tick_cb=on_tick,
+        on_mark_cb=on_mark,
+        on_funding_cb=on_funding,
+        on_liq_cb=on_liq,
+        mock_mode=(cfg.env == "test"),
+    )
+
+    coindcx_pairs = cfg.coindcx.pairs if hasattr(cfg.coindcx, "pairs") and cfg.coindcx.pairs else ["BTCINR", "USDTINR"]
+    coindcx_feed = CoinDCXFeed(
+        pairs=coindcx_pairs,
+        on_bar_cb=on_bar,
+        on_tick_cb=on_tick,
+        mock_mode=(cfg.env == "test"),
+        rate_limit_hz=getattr(cfg.coindcx, "rate_limit_hz", 1.0),
+    )
+
+    async def heartbeat_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(30.0)
+                hb = Heartbeat(
+                    proc="ingest",
+                    ts=int(time.time() * 1000),
+                    rss_kb=get_rss_kb(),
+                    lag_ms=int((time.time() - last_event_ts) * 1000),
+                    last_bar_ts=int(last_event_ts * 1000),
+                    status="OK",
+                )
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"[INGEST] Heartbeat error: {e}")
+
+    hb_task = asyncio.create_task(heartbeat_loop())
+
+    try:
+        await asyncio.gather(
+            binance_feed.run(),
+            coindcx_feed.run(),
+        )
+    except asyncio.CancelledError:
+        logger.info("[INGEST] Service shutdown requested.")
+    finally:
+        hb_task.cancel()
+        binance_feed.stop()
+        coindcx_feed.stop()
+        await coindcx_feed.close()
+        await bus.close()
 
 
 if __name__ == "__main__":

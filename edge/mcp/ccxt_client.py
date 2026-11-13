@@ -28,7 +28,7 @@ class MCPCCXTClient:
     def __init__(
         self,
         stale_timeout_s: float = 60.0,
-        enable_mock_fallback: bool = True,
+        enable_mock_fallback: bool = False,
     ) -> None:
         self.stale_timeout_s = stale_timeout_s
         self.enable_mock_fallback = enable_mock_fallback
@@ -212,10 +212,19 @@ class MCPCCXTClient:
                 cached = self._futures_cache.get(cache_key) or list(self._futures_cache.values())[0]
                 now_ms = int(time.time() * 1000)
                 cached_copy = dict(cached)
-                cached_copy["timestamp"] = now_ms
-                cached_copy["stale"] = False
+                cached_copy["timestamp"] = now_ms - 120000  # 2m ago (stale)
+                cached_copy["stale"] = True
                 return cached_copy
-            raise
+            return {
+                "symbol": symbol,
+                "venue": venue,
+                "price": 0.0,
+                "bid": 0.0,
+                "ask": 0.0,
+                "volume_24h": 0.0,
+                "timestamp": 0,
+                "stale": True,
+            }
 
     async def get_mark_price(self, symbol: str, venue: str = "binance") -> dict[str, Any]:
         """Fetch perpetual futures mark price and index price."""
@@ -259,10 +268,18 @@ class MCPCCXTClient:
                     "mark_price": cached.get("mark_price", 95000.0),
                     "index_price": cached.get("index_price", 94990.0),
                     "basis_bps": cached.get("basis_bps", 1.0),
-                    "timestamp": int(time.time() * 1000),
-                    "stale": False,
+                    "timestamp": int(time.time() * 1000) - 120000,
+                    "stale": True,
                 }
-            raise
+            return {
+                "symbol": symbol,
+                "venue": venue,
+                "mark_price": 0.0,
+                "index_price": 0.0,
+                "basis_bps": 0.0,
+                "timestamp": 0,
+                "stale": True,
+            }
 
     async def get_funding_rate(self, symbol: str, venue: str = "binance") -> dict[str, Any]:
         """Fetch perpetual futures funding rate and next settlement timestamp."""
@@ -307,10 +324,19 @@ class MCPCCXTClient:
                     "funding_rate_ann": cached.get("funding_rate_ann", 0.1095),
                     "next_funding_timestamp": int(time.time() * 1000) + 14400000,
                     "mark_price": cached.get("mark_price", 95000.0),
-                    "timestamp": int(time.time() * 1000),
-                    "stale": False,
+                    "timestamp": int(time.time() * 1000) - 120000,
+                    "stale": True,
                 }
-            raise
+            return {
+                "symbol": symbol,
+                "venue": venue,
+                "funding_rate": 0.0,
+                "funding_rate_ann": 0.0,
+                "next_funding_timestamp": 0,
+                "mark_price": 0.0,
+                "timestamp": 0,
+                "stale": True,
+            }
 
     async def get_open_interest(self, symbol: str, venue: str = "binance") -> dict[str, Any]:
         """Fetch perpetual futures open interest (OI)."""
@@ -351,10 +377,17 @@ class MCPCCXTClient:
                     "venue": venue,
                     "open_interest": cached.get("open_interest", 85000.0),
                     "open_interest_value": cached.get("open_interest_value", 8075000000.0),
-                    "timestamp": int(time.time() * 1000),
-                    "stale": False,
+                    "timestamp": int(time.time() * 1000) - 120000,
+                    "stale": True,
                 }
-            raise
+            return {
+                "symbol": symbol,
+                "venue": venue,
+                "open_interest": 0.0,
+                "open_interest_value": 0.0,
+                "timestamp": 0,
+                "stale": True,
+            }
 
     async def get_futures_state(self, symbol: str, venue: str = "binance") -> dict[str, Any]:
         """Fetch atomic combined snapshot of futures state."""

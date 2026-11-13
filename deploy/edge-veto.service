@@ -1,7 +1,7 @@
 [Unit]
 Description=EDGE Veto Engine & Ledger (G0-G6 Short-Circuit)
-After=network-online.service edge-news.service
-Wants=network-online.service
+After=network-online.target edge-news.service
+Wants=network-online.target
 
 [Service]
 User=trader

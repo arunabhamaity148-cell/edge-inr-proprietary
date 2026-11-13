@@ -57,8 +57,9 @@ class BasisSnapScanner:
         atr_series = atr(highs_1h, lows_1h, closes_1h, 14)
         atr_1h = float(atr_series[-1]) if len(atr_series) > 0 else (inr_mid * 0.015)
 
-        sig_id = f"S1-{int(time.time())}"
         now_ms = int(time.time() * 1000)
+        norm_pair = pair.replace("/", "").replace(":", "_")
+        sig_id = f"S1-{norm_pair}-{now_ms}"
 
         # LONG TRIGGER: CoinDCX discount beyond -2.0 sigma + TREND_UP
         if premium_z <= -2.0 and regime.trend == "TREND_UP":

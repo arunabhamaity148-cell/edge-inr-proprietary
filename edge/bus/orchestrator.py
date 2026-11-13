@@ -13,7 +13,7 @@ import time
 from typing import Any
 import structlog
 
-from edge.bus.nats_client import NatsClient
+from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Heartbeat, Kill, decode, encode
 from edge.bus.subjects import (
     SUBJECT_CMD_KILLSWITCH,
@@ -50,7 +50,7 @@ class CognitiveOrchestrator:
         "A9": {"name": "Eval Curator & TG Dispatcher", "node": "VPS-B", "critical": True},
     }
 
-    def __init__(self, nats_client: NatsClient, heartbeat_timeout_s: float = 90.0) -> None:
+    def __init__(self, nats_client: AsyncNatsBus, heartbeat_timeout_s: float = 90.0) -> None:
         self.nats = nats_client
         self.heartbeat_timeout_s = heartbeat_timeout_s
         self._running = False

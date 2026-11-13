@@ -1,7 +1,7 @@
 [Unit]
 Description=NATS AutoSSH Port Forwarding Tunnel (VPS-B to VPS-A:4222)
-After=network-online.service
-Wants=network-online.service
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 User=trader

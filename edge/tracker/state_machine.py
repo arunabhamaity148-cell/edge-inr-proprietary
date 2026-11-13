@@ -43,6 +43,8 @@ class TransitionResult:
 class TradeStateMachine:
     """Deterministic trade state transition evaluator for Futures."""
 
+    DEFAULT_BE_EPSILON: float = 0.0015  # 15 bps breakeven buffer covering taker fees & carry
+
     @staticmethod
     def calculate_r_multiple(
         direction: str,
@@ -123,8 +125,9 @@ class TradeStateMachine:
                     )
                 # 2. Take profit 1 check
                 if current_price >= tp1:
-                    # Move SL to Breakeven + epsilon
-                    new_sl = entry_price + epsilon
+                    # Move SL to Breakeven + epsilon (15 bps if fractional)
+                    be_buffer = (entry_price * epsilon) if (0.0 < epsilon < 1.0) else epsilon
+                    new_sl = entry_price + be_buffer
                     return TransitionResult(
                         transitioned=True,
                         prev_state=cur_st,
@@ -205,8 +208,9 @@ class TradeStateMachine:
                     )
                 # 2. Take profit 1 check (Short TP is strictly BELOW entry)
                 if current_price <= tp1:
-                    # Move SL to Breakeven - epsilon
-                    new_sl = entry_price - epsilon
+                    # Move SL to Breakeven - epsilon (15 bps if fractional)
+                    be_buffer = (entry_price * epsilon) if (0.0 < epsilon < 1.0) else epsilon
+                    new_sl = entry_price - be_buffer
                     return TransitionResult(
                         transitioned=True,
                         prev_state=cur_st,

@@ -16,7 +16,7 @@ import time
 from typing import Any, Callable, Coroutine
 import structlog
 
-from edge.bus.nats_client import NatsClient
+from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import TrackerEvent, encode
 from edge.bus.subjects import SUBJECT_TRACKER_EVENT
 from edge.mcp.ccxt_client import MCPCCXTClient
@@ -32,9 +32,9 @@ class TradeTracker:
     def __init__(
         self,
         db: Database,
-        nats_client: NatsClient | None = None,
+        nats_client: AsyncNatsBus | None = None,
         ccxt_client: MCPCCXTClient | None = None,
-        poll_interval_s: float = 2.0,
+        poll_interval_s: float = 0.5,
         alert_callback: Callable[[TrackerEvent], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         self.db = db
@@ -93,6 +93,23 @@ class TradeTracker:
                 if current_price <= 0:
                     continue
 
+                bid = float(ticker.get("bid") or current_price)
+                ask = float(ticker.get("ask") or current_price)
+                # Catch interval wicks for SL/TP evaluation
+                eval_px = current_price
+                if direction.upper() == "LONG":
+                    # Check worst-case low wick against stop first
+                    if bid < current_sl:
+                        eval_px = bid
+                    elif ask > tp1:
+                        eval_px = ask
+                else:
+                    # Short: check worst-case high wick against stop first
+                    if ask > current_sl:
+                        eval_px = ask
+                    elif bid < tp1:
+                        eval_px = bid
+
                 res = TradeStateMachine.evaluate_step(
                     direction=direction,
                     entry_price=entry_px,
@@ -100,8 +117,9 @@ class TradeTracker:
                     current_sl=current_sl,
                     tp1=tp1,
                     tp2=tp2,
-                    current_price=current_price,
+                    current_price=eval_px,
                     current_state=cur_state,
+                    epsilon=TradeStateMachine.DEFAULT_BE_EPSILON,
                 )
 
                 if res.transitioned:

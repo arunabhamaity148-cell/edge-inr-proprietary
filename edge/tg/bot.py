@@ -178,12 +178,35 @@ class TelegramBridge:
             self.dp = Dispatcher()
             self._register_handlers()
 
+    def _is_authorized(self, message: Message) -> bool:
+        """Check if message sender is authorized via admin_chat_ids or chat_id SSOT."""
+        allowed_ids = set()
+        if hasattr(self.config.telegram, "admin_chat_ids") and self.config.telegram.admin_chat_ids:
+            for cid in self.config.telegram.admin_chat_ids:
+                if str(cid).strip():
+                    allowed_ids.add(str(cid).strip())
+        if hasattr(self.config.telegram, "chat_id") and self.config.telegram.chat_id:
+            if str(self.config.telegram.chat_id).strip():
+                allowed_ids.add(str(self.config.telegram.chat_id).strip())
+
+        # If no admin IDs are configured, allow (open dev mode)
+        if not allowed_ids:
+            return True
+
+        sender_id = str(message.from_user.id) if message.from_user else ""
+        chat_id = str(message.chat.id) if message.chat else ""
+
+        return sender_id in allowed_ids or chat_id in allowed_ids
+
     def _register_handlers(self) -> None:
         if not self.dp:
             return
 
         @self.dp.message(Command("help"))
         async def cmd_help(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             help_text = (
                 "📖 *EDGE/INR BOT COMMAND REFERENCE*\n\n"
                 "*System Controls:*\n"
@@ -206,6 +229,9 @@ class TelegramBridge:
 
         @self.dp.message(Command("status"))
         async def cmd_status(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             # Default metrics per institutional baseline
             vps_a_ram = 142
             ticks_rate = 420
@@ -253,16 +279,25 @@ class TelegramBridge:
 
         @self.dp.message(Command("pause"))
         async def cmd_pause(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             self.paused = True
             await message.reply("⏸ *System Paused*: Signal emissions frozen. SL/TPs tracked.", parse_mode=ParseMode.MARKDOWN)
 
         @self.dp.message(Command("resume"))
         async def cmd_resume(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             self.paused = False
             await message.reply("▶️ *System Resumed*: Signal scanners re-enabled.", parse_mode=ParseMode.MARKDOWN)
 
         @self.dp.message(Command("liquidate"))
         async def cmd_liquidate(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             self.paused = True
             warn = (
                 "🚨 *EMERGENCY LIQUIDATION INSTRUCTION*\n"
@@ -274,6 +309,9 @@ class TelegramBridge:
 
         @self.dp.message(Command("size"))
         async def cmd_size(message: Message, command: CommandObject):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             if not command.args:
                 await message.reply("⚠️ Please specify a size. Example: `/size 0.5`", parse_mode=ParseMode.MARKDOWN)
                 return
@@ -292,6 +330,9 @@ class TelegramBridge:
 
         @self.dp.message(Command("fill"))
         async def cmd_fill(message: Message, command: CommandObject):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             if not command.args:
                 await message.reply("⚠️ Please specify a fill price. Example: `/fill 5198000`", parse_mode=ParseMode.MARKDOWN)
                 return
@@ -303,6 +344,9 @@ class TelegramBridge:
 
         @self.dp.message(Command("sl"))
         async def cmd_sl(message: Message, command: CommandObject):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             if not command.args:
                 await message.reply("⚠️ Please specify a price. Example: `/sl 5052000`", parse_mode=ParseMode.MARKDOWN)
                 return
@@ -314,6 +358,9 @@ class TelegramBridge:
 
         @self.dp.message(Command("tp"))
         async def cmd_tp(message: Message, command: CommandObject):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             if not command.args:
                 await message.reply("⚠️ Please specify target and price. Example: `/tp 1 5447000`", parse_mode=ParseMode.MARKDOWN)
                 return
@@ -330,10 +377,16 @@ class TelegramBridge:
 
         @self.dp.message(Command("cancel"))
         async def cmd_cancel(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             await message.reply("🚫 Order cancellation acknowledged. Signal marked CANCELLED in journal.", parse_mode=ParseMode.MARKDOWN)
 
         @self.dp.message(Command("calib"))
         async def cmd_calib(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             try:
                 with sqlite3.connect(self.config.db.path, timeout=5.0) as conn:
                     cursor = conn.cursor()
@@ -382,6 +435,9 @@ class TelegramBridge:
         @self.dp.message(Command("vetolog"))
         @self.dp.message(Command("veto"))
         async def cmd_vetolog(message: Message, command: CommandObject):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
             if command.command == "veto" and command.args and command.args.strip().lower() != "log":
                 await message.reply("Usage: `/veto log` — View recent veto records.", parse_mode=ParseMode.MARKDOWN)
                 return

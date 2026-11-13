@@ -1,7 +1,7 @@
 [Unit]
 Description=EDGE Strategist (S1-S4 Scanners)
-After=network-online.service edge-features.service
-Wants=network-online.service
+After=network-online.target edge-features.service
+Wants=network-online.target
 
 [Service]
 User=trader

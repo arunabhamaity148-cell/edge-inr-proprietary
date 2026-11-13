@@ -128,6 +128,42 @@ def evaluate_i4_basis_reversion(
     }
 
 
+def evaluate_crowding_cluster(
+    funding_z: float,
+    price_change_k_bars: float,
+    atr_val: float,
+    delta_price: float,
+    delta_oi: float,
+    mark_price: float,
+    index_price: float,
+    basis_z: float,
+) -> dict[str, Any]:
+    """Orthogonalize Crowding Edges (I1, I2, I4) into a single non-stacking cluster.
+
+    Blueprint Forensic Upgrade: Group I1, I2, I4 together.
+    Prevents positioning sizing inflation from correlated derivatives crowding metrics.
+    """
+    i1_trig, i1_bias, i1_boost = evaluate_i1_funding_fade(funding_z, price_change_k_bars, atr_val)
+    i2_data = classify_i2_oi_quadrant(delta_price, delta_oi)
+    i4_data = evaluate_i4_basis_reversion(mark_price, index_price, basis_z)
+
+    # Do NOT stack or multiply boosts: use single capped cluster boost
+    i2_mult = i2_data.get("confidence_mult", 1.0)
+    has_trigger = i1_trig or i2_data.get("is_exhaustion", False) or i4_data.get("fade_trigger", False)
+    raw_boost = max(i1_boost, i2_mult, 1.0) if has_trigger else 1.0
+    # Hard cap at 1.25 to prevent leverage inflation
+    cluster_boost = min(1.25, raw_boost)
+
+    return {
+        "cluster_name": "CROWDING_CLUSTER",
+        "i1_triggered": i1_trig,
+        "i2_quadrant": i2_data.get("quadrant"),
+        "i4_fade_trigger": i4_data.get("fade_trigger"),
+        "cluster_boost": round(cluster_boost, 3),
+        "orthogonalized": True,
+    }
+
+
 def calculate_i9_fragility(
     elr_z: float,
     delta_oi_z: float,
@@ -135,10 +171,14 @@ def calculate_i9_fragility(
 ) -> tuple[float, float]:
     """I9: Estimated Leverage Ratio (ELR) & Fragility Index.
 
-    FRAG = z(ELR) * z(ΔOI) * z(FR_ann)
-    High FRAG indicates a fragile book prone to liquidation cascades.
+    FRAG = z(ELR) * z(ΔOI) * z(FR_ann).
+    Fragility accrues only when leverage metrics are concordantly elevated (>0).
+    Negative z-scores cannot multiply to create artificial fragility.
     Returns (fragility_index, size_scaler).
     """
+    if elr_z <= 0.0 or delta_oi_z <= 0.0 or fr_ann_z <= 0.0:
+        return 0.0, 1.0
+
     frag_index = max(0.0, elr_z * delta_oi_z * fr_ann_z)
     # Continuous position-size governor: size *= 1 / (1 + 0.35 * max(0, FRAG - 1.5))
     excess = max(0.0, frag_index - 1.5)

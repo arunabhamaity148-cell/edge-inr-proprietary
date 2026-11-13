@@ -59,8 +59,9 @@ class PositioningFadeScanner:
                 news=0.95,
             )
 
+            norm_pair = pair.replace("/", "").replace(":", "_")
             return Candidate(
-                sig_id=f"S4-SHORT-{int(time.time())}",
+                sig_id=f"S4-SHORT-{norm_pair}-{now_ms}",
                 ts=now_ms,
                 venue="coindcx",
                 pair=pair,
@@ -103,8 +104,9 @@ class PositioningFadeScanner:
                 news=0.95,
             )
 
+            norm_pair = pair.replace("/", "").replace(":", "_")
             return Candidate(
-                sig_id=f"S4-LONG-{int(time.time())}",
+                sig_id=f"S4-LONG-{norm_pair}-{now_ms}",
                 ts=now_ms,
                 venue="coindcx",
                 pair=pair,

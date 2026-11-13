@@ -169,3 +169,7 @@ class AsyncNatsBus:
 
     async def _on_reconnected(self) -> None:
         logger.info("[NATS] Reconnected successfully.")
+
+
+# Backward-compatibility alias
+NatsClient = AsyncNatsBus

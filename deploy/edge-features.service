@@ -1,7 +1,7 @@
 [Unit]
 Description=EDGE Feature Store & Normalization Engine
-After=network-online.service edge-ingest.service
-Wants=network-online.service
+After=network-online.target edge-ingest.service
+Wants=network-online.target
 
 [Service]
 User=trader

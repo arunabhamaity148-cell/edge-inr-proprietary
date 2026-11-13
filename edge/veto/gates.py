@@ -47,8 +47,10 @@ from edge.config import EdgeConfig
 class GateContext:
     """Complete futures market, risk ledger, and system state snapshot."""
 
+    is_context_initialized: bool = True
+    missing_data: bool = False
     kill_switch_active: bool = False
-    feed_age_s: float = 0.0
+    feed_age_s: float | None = 0.0
     clock_skew_s: float = 0.0
     db_writable: bool = True
     loss_limit_breached: bool = False
@@ -60,8 +62,8 @@ class GateContext:
     funding_flipped_recently: bool = False
 
     # G03 EV Hurdle
-    ev_net_bps: float = 2.5
-    min_ev_hurdle_bps: float = 1.5
+    ev_net_bps: float = 25.0
+    min_ev_hurdle_bps: float = 15.0
 
     # G04-G05 Open Interest
     oi_delta_15m_z: float = 0.0
@@ -81,8 +83,8 @@ class GateContext:
     mark_index_dislocation_bps: float = 2.0
 
     # G11-G13 Liquidity & Costs
-    spread_bps: float = 15.0
-    depth_mult_05pct: float = 10.0
+    spread_bps: float | None = 15.0
+    depth_mult_05pct: float | None = 10.0
     adv_participation_ratio: float = 0.005  # Notional / 20d ADV (must be <= 0.01)
     gross_edge_bps: float = 25.0
     total_friction_bps: float = 8.0
@@ -123,6 +125,30 @@ class VetoEngine:
         direction = candidate.dir.upper()
 
         # ====================================================
+        # CANDIDATE SANITY & GEOMETRY VERIFICATION (Fail-Closed)
+        # ====================================================
+        if candidate.entry_lo <= 0.0 or candidate.entry_hi <= 0.0 or candidate.sl <= 0.0:
+            reasons.append("VETO_INVALID_PRICE_ZERO")
+        if candidate.risk_pct <= 0.0 or candidate.risk_pct > 0.05:
+            reasons.append(f"VETO_RISK_PCT_OUT_OF_BOUNDS_{candidate.risk_pct*100:.1f}PCT")
+        if direction == "LONG" and candidate.sl >= candidate.entry_lo:
+            reasons.append("VETO_INVALID_GEOMETRY_LONG_SL_ABOVE_ENTRY")
+        elif direction == "SHORT" and candidate.sl <= candidate.entry_hi:
+            reasons.append("VETO_INVALID_GEOMETRY_SHORT_SL_BELOW_ENTRY")
+
+        # ====================================================
+        # FAIL-CLOSED MISSING DATA GATES
+        # ====================================================
+        if not ctx.is_context_initialized or ctx.missing_data:
+            reasons.append("VETO_MISSING_DATA_UNINITIALIZED_CONTEXT")
+        if ctx.feed_age_s is None or ctx.feed_age_s > self.config.veto.feed_stale_max_s:
+            reasons.append(f"G19_FEED_STALE_{ctx.feed_age_s if ctx.feed_age_s is not None else 'MISSING'}")
+        if ctx.spread_bps is None:
+            reasons.append("G11_MISSING_DATA_SPREAD")
+        if ctx.depth_mult_05pct is None:
+            reasons.append("G11_MISSING_DATA_DEPTH")
+
+        # ====================================================
         # 20 HARD GATES (Instant Short-Circuit REJECT)
         # ====================================================
 
@@ -136,10 +162,15 @@ class VetoEngine:
         if ctx.funding_flipped_recently:
             reasons.append("G02_FUNDING_FLIP_RISK")
 
-        # G03: EV Hurdle
-        eff_ev = candidate.ev_net if candidate.ev_net > 0 else ctx.ev_net_bps
+        # G03: EV Hurdle (Institutional: >= 15.0 bps futures / >= 150.0 bps spot)
         eff_hurdle = candidate.hurdle if candidate.hurdle > 0 else ctx.min_ev_hurdle_bps
-        if eff_ev < eff_hurdle:
+        hurdle_floor = 15.0 if candidate.is_futures else 150.0
+        eff_hurdle = max(hurdle_floor, eff_hurdle)
+
+        eff_ev = candidate.ev_net if candidate.ev_net > 0 else (ctx.ev_net_bps if ctx.ev_net_bps is not None else 0.0)
+        if eff_ev <= 0.0:
+            reasons.append("G03_SUB_HURDLE_EV_MISSING")
+        elif eff_ev < eff_hurdle:
             reasons.append(f"G03_EV_HURDLE_FAILED_{eff_ev:.1f}_LT_{eff_hurdle:.1f}BPS")
 
         # G04: OI Collapse
@@ -174,9 +205,9 @@ class VetoEngine:
             reasons.append(f"G10_MARK_INDEX_DISLOCATION_{ctx.mark_index_dislocation_bps:.1f}BPS")
 
         # G11: Spread / Depth
-        if ctx.spread_bps > self.config.veto.max_spread_bps:
+        if ctx.spread_bps is not None and ctx.spread_bps > self.config.veto.max_spread_bps:
             reasons.append(f"G11_WIDE_SPREAD_{ctx.spread_bps:.1f}BPS")
-        if ctx.depth_mult_05pct < self.config.veto.min_depth_mult:
+        if ctx.depth_mult_05pct is not None and ctx.depth_mult_05pct < self.config.veto.min_depth_mult:
             reasons.append(f"G11_THIN_DEPTH_{ctx.depth_mult_05pct:.1f}X")
 
         # G12: ADV Participation
@@ -208,8 +239,9 @@ class VetoEngine:
             reasons.append("G18_LOSS_LIMIT_OR_KILLSWITCH_ACTIVE")
 
         # G19: Data Staleness & Agent Health
-        if ctx.feed_age_s > self.config.veto.feed_stale_max_s:
-            reasons.append(f"G19_FEED_STALE_{ctx.feed_age_s:.1f}S")
+        if ctx.feed_age_s is not None and ctx.feed_age_s > self.config.veto.feed_stale_max_s:
+            if not any("G19_FEED_STALE" in r for r in reasons):
+                reasons.append(f"G19_FEED_STALE_{ctx.feed_age_s:.1f}S")
         if ctx.agent_heartbeat_dead or ctx.dead_agents:
             dead_str = ",".join(ctx.dead_agents) if ctx.dead_agents else "UNKNOWN"
             reasons.append(f"G19_AGENT_HEARTBEAT_DEAD_{dead_str}")

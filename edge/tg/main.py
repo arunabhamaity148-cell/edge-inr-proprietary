@@ -12,7 +12,7 @@ except (ImportError, RuntimeError, AttributeError):
     pass  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import VetoDecision, decode
+from edge.bus.schemas import PASSING_VETO_ACTIONS, VetoDecision, decode
 from edge.bus.subjects import SUBJECT_VETO_DECISION
 from edge.common.logger import setup_logger
 from edge.config import load_config
@@ -32,7 +32,7 @@ async def main() -> None:
     async def on_veto_decision_msg(raw_bytes: bytes) -> None:
         try:
             decision = decode(raw_bytes, VetoDecision)
-            if decision.passed and decision.action in ("FIRE_FULL", "FIRE_HALF"):
+            if decision.passed and decision.action in PASSING_VETO_ACTIONS:
                 await bridge.broadcast_signal(decision)
         except Exception as e:
             logger.error(f"[TG_BRIDGE] Error handling veto decision: {e}", exc_info=True)

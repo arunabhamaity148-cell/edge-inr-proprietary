@@ -5,12 +5,32 @@ Covers Bar, Tick, Candidate, VetoDecision, NewsEvent, Heartbeat, Kill, JournalAc
 Frozen structs enforce immutability across processes.
 """
 
+from enum import Enum
 from typing import Final, TypeVar
 import msgspec
 
 SCHEMA_VERSION: Final[str] = "2.0.0"
 
 T = TypeVar("T", bound=msgspec.Struct)
+
+
+class VetoAction(str, Enum):
+    FIRE_T1 = "FIRE_T1"
+    FIRE_T2 = "FIRE_T2"
+    FIRE_T3 = "FIRE_T3"
+    FIRE_FULL = "FIRE_FULL"
+    FIRE_HALF = "FIRE_HALF"
+    WATCHLIST = "WATCHLIST"
+    VETO = "VETO"
+
+
+PASSING_VETO_ACTIONS: Final[set[str]] = {
+    "FIRE_T1",
+    "FIRE_T2",
+    "FIRE_T3",
+    "FIRE_FULL",
+    "FIRE_HALF",
+}
 
 
 class Bar(msgspec.Struct, frozen=True):
@@ -112,6 +132,24 @@ class Tick(msgspec.Struct, frozen=True):
     size: float
     side: str  # "buy" | "sell"
     is_buyer_maker: bool = False
+    version: str = SCHEMA_VERSION
+
+
+class FeatureEvent(msgspec.Struct, frozen=True):
+    """Calculated technical features and regime state emitted by Features (P3)."""
+
+    venue: str
+    symbol: str
+    timeframe: str
+    ts: int
+    close: float
+    atr_14: float
+    rvol_20: float
+    rsi_14: float
+    ema_50: float
+    ema_200: float
+    trend_state: str  # "TREND_UP" | "TREND_DOWN" | "CHOP"
+    vol_state: str  # "VOL_LOW" | "VOL_MED" | "VOL_HIGH"
     version: str = SCHEMA_VERSION
 
 

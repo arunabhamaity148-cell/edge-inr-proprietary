@@ -1,11 +1,15 @@
-"""EDGE/INR Binance Ingestion Engine.
+"""EDGE/INR Binance Futures Ingestion Engine.
 
-Blueprint §1.5:
-- Combined WS streams: klines (1m, 5m, 15m, 1h, 4h), depth20@100ms, markPrice@1s, !forceOrder@500ms.
-- Sequence gap detection on update IDs (u / lastUpdateId).
+Blueprint §1.5 & Institutional Forensic Upgrade:
+- Split WS streams: /public (depth20@100ms) and /market (klines, markPrice@1s, !forceOrder@arr).
+- Multi-symbol ingestion for institutional portfolio coverage.
+- Sequence gap detection on update IDs (u / lastUpdateId / pu) with 60s cooldown lock.
 - Axiom A3: Stale mask on any sequence break (never forward-fill or interpolate).
+- Real funding rate (r), index price (i), and mark price (p) extraction.
 - Mock playback mode for offline/sandboxed execution.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
@@ -14,59 +18,105 @@ import time
 from typing import Any, Callable, Coroutine
 import websockets
 
-from edge.bus.schemas import Bar, Tick
+from edge.bus.schemas import Bar, FundingEvent, LiquidationEvent, MarkPriceEvent, Tick
 from edge.common.errors import fail_closed
 
 logger = logging.getLogger("edge.ingest.binance")
 
 
 class BinanceFeed:
-    """Manages Binance USD-M Perps and Spot WebSockets with integrity verification."""
+    """Manages Binance USD-M Perps WebSockets with strict integrity verification."""
 
-    COMBINED_WS_URL = "wss://fstream.binance.com/ws"
+    BASE_PUBLIC_WS_URL = "wss://fstream.binance.com/public/stream"
+    BASE_MARKET_WS_URL = "wss://fstream.binance.com/market/stream"
+    BASE_COMBINED_WS_URL = "wss://fstream.binance.com/stream"
 
     def __init__(
         self,
-        symbol: str = "BTCUSDT",
+        symbols: list[str] | str = "BTCUSDT",
         timeframes: list[str] | None = None,
         on_bar_cb: Callable[[Bar], Coroutine[Any, Any, None]] | None = None,
         on_tick_cb: Callable[[Tick], Coroutine[Any, Any, None]] | None = None,
+        on_mark_cb: Callable[[MarkPriceEvent], Coroutine[Any, Any, None]] | None = None,
+        on_funding_cb: Callable[[FundingEvent], Coroutine[Any, Any, None]] | None = None,
+        on_liq_cb: Callable[[LiquidationEvent], Coroutine[Any, Any, None]] | None = None,
         mock_mode: bool = False,
     ):
-        self.symbol = symbol.lower()
+        raw_symbols = [symbols] if isinstance(symbols, str) else symbols
+        self.symbols = [self._normalize_symbol(s) for s in raw_symbols if s]
+        if not self.symbols:
+            self.symbols = ["btcusdt"]
+
         self.timeframes = timeframes or ["1m", "5m", "15m", "1h", "4h"]
         self.on_bar_cb = on_bar_cb
         self.on_tick_cb = on_tick_cb
+        self.on_mark_cb = on_mark_cb
+        self.on_funding_cb = on_funding_cb
+        self.on_liq_cb = on_liq_cb
         self.mock_mode = mock_mode
 
-        # Sequence gap detection
+        # Sequence gap detection and cooldown
         self._last_u: dict[str, int] = {}
-        self._is_stale: bool = False
+        self._stale_until: float = 0.0
         self._running: bool = False
 
-    def build_stream_url(self) -> str:
-        """Construct multi-stream subscription endpoint."""
-        streams = [f"{self.symbol}@kline_{tf}" for tf in self.timeframes]
-        streams.append(f"{self.symbol}@depth20@100ms")
-        streams.append(f"{self.symbol}@markPrice@1s")
-        streams.append("!forceOrder@500ms")
-        return f"{self.COMBINED_WS_URL}/{'/'.join(streams)}"
+    @staticmethod
+    def _normalize_symbol(sym: str) -> str:
+        """Convert 'BTC/USDT:USDT' or 'BTCUSDT' into 'btcusdt'."""
+        s = sym.upper().replace("/", "").replace("-", "")
+        if ":" in s:
+            s = s.split(":")[0]
+        return s.lower()
+
+    @property
+    def is_stale(self) -> bool:
+        return time.time() < self._stale_until
+
+    def build_public_stream_url(self) -> str:
+        """Streams for /public: depth20@100ms for each symbol."""
+        streams = [f"{sym}@depth20@100ms" for sym in self.symbols]
+        return f"{self.BASE_PUBLIC_WS_URL}?streams={'/'.join(streams)}"
+
+    def build_market_stream_url(self) -> str:
+        """Streams for /market: klines, markPrice@1s, and !forceOrder@arr."""
+        streams: list[str] = []
+        for sym in self.symbols:
+            for tf in self.timeframes:
+                streams.append(f"{sym}@kline_{tf}")
+            streams.append(f"{sym}@markPrice@1s")
+        streams.append("!forceOrder@arr")
+        return f"{self.BASE_MARKET_WS_URL}?streams={'/'.join(streams)}"
+
+    def build_combined_stream_url(self) -> str:
+        """Single fallback combined stream."""
+        streams: list[str] = []
+        for sym in self.symbols:
+            for tf in self.timeframes:
+                streams.append(f"{sym}@kline_{tf}")
+            streams.append(f"{sym}@depth20@100ms")
+            streams.append(f"{sym}@markPrice@1s")
+        streams.append("!forceOrder@arr")
+        return f"{self.BASE_COMBINED_WS_URL}?streams={'/'.join(streams)}"
 
     @fail_closed(default_return=None)
     async def process_message(self, raw_msg: str) -> None:
         """Parse incoming WebSocket message, check sequence IDs, and dispatch events."""
-        data = json.loads(raw_msg)
+        envelope = json.loads(raw_msg)
+        data = envelope.get("data", envelope) if isinstance(envelope, dict) else envelope
+        if not isinstance(data, dict):
+            return
+
         event_type = data.get("e")
 
         # 1. Kline Event
         if event_type == "kline":
             k = data.get("k", {})
-            symbol = data.get("s", self.symbol).upper()
-            tf = k.get("t")
+            symbol = data.get("s", "BTCUSDT").upper()
+            tf = str(k.get("i", "1m"))
             bar = Bar(
                 venue="binance",
                 symbol=symbol,
-                timeframe=k.get("i", "1m"),
+                timeframe=tf,
                 open_ts=int(k.get("t", 0)),
                 close_ts=int(k.get("T", 0)),
                 open=float(k.get("o", 0.0)),
@@ -77,14 +127,15 @@ class BinanceFeed:
                 quote_volume=float(k.get("q", 0.0)),
                 trades=int(k.get("n", 0)),
                 is_closed=bool(k.get("x", False)),
-                stale=self._is_stale,
+                stale=self.is_stale,
             )
             if self.on_bar_cb:
                 await self.on_bar_cb(bar)
 
-        # 2. Depth Update Event (Sequence Gap Check)
+        # 2. Depth Update Event (Sequence Gap Check with 60s Cooldown)
         elif event_type == "depthUpdate":
-            stream_key = f"{data.get('s')}_depth"
+            sym = str(data.get("s", "")).upper()
+            stream_key = f"{sym}_depth"
             u = int(data.get("u", 0))  # Final update ID in event
             pu = int(data.get("pu", 0))  # Previous final update ID
 
@@ -92,71 +143,134 @@ class BinanceFeed:
             if last_u is not None and pu != last_u:
                 logger.warning(
                     f"[BINANCE_GAP] Sequence break detected on {stream_key}: "
-                    f"expected pu={last_u}, got {pu}. Flagging feed as stale."
+                    f"expected pu={last_u}, got {pu}. Enforcing 60s stale cooldown."
                 )
-                self._is_stale = True
-            else:
-                self._is_stale = False
+                self._stale_until = time.time() + 60.0
+
             self._last_u[stream_key] = u
 
-        # 3. Mark Price Event
+        # 3. Mark Price Event (Extract mark price, index price, funding rate)
         elif event_type == "markPriceUpdate":
-            symbol = data.get("s", self.symbol).upper()
+            sym = str(data.get("s", "BTCUSDT")).upper()
             ts = int(data.get("E", time.time() * 1000))
-            price = float(data.get("p", 0.0))
+            mark_price = float(data.get("p", 0.0))
+            index_price = float(data.get("i", mark_price))
+            funding_rate = float(data.get("r", 0.0))
+            next_funding_ts = int(data.get("T", ts + 28800000))
+
             if self.on_tick_cb:
                 tick = Tick(
                     venue="binance",
-                    symbol=symbol,
+                    symbol=sym,
                     ts=ts,
-                    price=price,
+                    price=mark_price,
                     size=0.0,
                     side="mark",
                 )
                 await self.on_tick_cb(tick)
 
+            if self.on_mark_cb and index_price > 0:
+                basis_bps = ((mark_price - index_price) / index_price) * 10000.0
+                mark_event = MarkPriceEvent(
+                    venue="binance",
+                    symbol=sym,
+                    mark_price=mark_price,
+                    index_price=index_price,
+                    basis_bps=round(basis_bps, 2),
+                    ts=ts,
+                )
+                await self.on_mark_cb(mark_event)
+
+            if self.on_funding_cb and funding_rate != 0.0:
+                ann_rate = funding_rate * 3.0 * 365.0
+                fund_event = FundingEvent(
+                    venue="binance",
+                    symbol=sym,
+                    funding_rate=funding_rate,
+                    funding_timestamp=ts,
+                    next_funding_timestamp=next_funding_ts,
+                    funding_rate_ann=round(ann_rate, 4),
+                    mark_price=mark_price,
+                    ts=ts,
+                )
+                await self.on_funding_cb(fund_event)
+
+        # 4. Liquidation Order Event (!forceOrder@arr)
+        elif event_type == "forceOrder":
+            o = data.get("o", {})
+            sym = str(o.get("s", "BTCUSDT")).upper()
+            side = str(o.get("S", "BUY")).lower()
+            px = float(o.get("p", 0.0))
+            qty = float(o.get("q", 0.0))
+            ts = int(data.get("E", time.time() * 1000))
+
+            if self.on_liq_cb:
+                liq_event = LiquidationEvent(
+                    venue="binance",
+                    symbol=sym,
+                    side=side,
+                    price=px,
+                    qty=qty,
+                    cascade_intensity=0.0,
+                    ts=ts,
+                )
+                await self.on_liq_cb(liq_event)
+
+    async def _stream_loop(self, url: str, name: str) -> None:
+        """Resilient connection loop for a specific WebSocket stream endpoint."""
+        while self._running:
+            try:
+                logger.info(f"[BINANCE_FEED:{name}] Connecting to {url}...")
+                async with websockets.connect(url, ping_interval=20, ping_timeout=10) as ws:
+                    logger.info(f"[BINANCE_FEED:{name}] WebSocket connected.")
+                    async for message in ws:
+                        if not self._running:
+                            break
+                        await self.process_message(str(message))
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning(f"[BINANCE_FEED:{name}] Connection error: {e}. Reconnecting in 5s...")
+                self._stale_until = time.time() + 60.0
+                await asyncio.sleep(5.0)
+
     async def run(self) -> None:
-        """Main connection and reconnection loop."""
+        """Main connection runner running market and public streams in parallel."""
         self._running = True
 
         if self.mock_mode:
             logger.info("[BINANCE_FEED] Running in mock simulation mode.")
             while self._running:
                 now_ms = int(time.time() * 1000)
-                mock_bar = Bar(
-                    venue="binance",
-                    symbol=self.symbol.upper(),
-                    timeframe="1m",
-                    open_ts=now_ms - 60000,
-                    close_ts=now_ms,
-                    open=65000.0,
-                    high=65200.0,
-                    low=64900.0,
-                    close=65100.0,
-                    volume=12.5,
-                    is_closed=True,
-                    stale=False,
-                )
-                if self.on_bar_cb:
-                    await self.on_bar_cb(mock_bar)
+                for sym in self.symbols:
+                    mock_bar = Bar(
+                        venue="binance",
+                        symbol=sym.upper(),
+                        timeframe="1m",
+                        open_ts=now_ms - 60000,
+                        close_ts=now_ms,
+                        open=65000.0,
+                        high=65200.0,
+                        low=64900.0,
+                        close=65100.0,
+                        volume=12.5,
+                        is_closed=True,
+                        stale=False,
+                    )
+                    if self.on_bar_cb:
+                        await self.on_bar_cb(mock_bar)
                 await asyncio.sleep(1.0)
             return
 
-        url = self.build_stream_url()
-        while self._running:
-            try:
-                logger.info(f"[BINANCE_FEED] Connecting to {url}...")
-                async with websockets.connect(url, ping_interval=20, ping_timeout=10) as ws:
-                    logger.info("[BINANCE_FEED] WebSocket connected.")
-                    self._is_stale = False
-                    async for message in ws:
-                        if not self._running:
-                            break
-                        await self.process_message(str(message))
-            except Exception as e:
-                logger.warning(f"[BINANCE_FEED] Connection error: {e}. Reconnecting in 5s...")
-                self._is_stale = True
-                await asyncio.sleep(5.0)
+        public_url = self.build_public_stream_url()
+        market_url = self.build_market_stream_url()
+
+        # Gather public and market stream listeners concurrently
+        await asyncio.gather(
+            self._stream_loop(public_url, "public"),
+            self._stream_loop(market_url, "market"),
+            return_exceptions=True,
+        )
 
     def stop(self) -> None:
         self._running = False
