@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import signal
+import sys
 
 try:
     import uvloop
@@ -37,19 +39,69 @@ async def main() -> None:
 
     await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
 
-    while True:
-        try:
-            if bridge.bot and bridge.dp:
+    # Shutdown coordination event
+    stop_event = asyncio.Event()
+
+    def _on_shutdown_signal(sig_name: str) -> None:
+        logger.info(f"[TG_BRIDGE] Received {sig_name}. Initiating clean shutdown within 3s...")
+        stop_event.set()
+
+    loop = asyncio.get_running_loop()
+
+    # Register POSIX signal handlers (systemd SIGTERM & SIGINT)
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                loop.add_signal_handler(sig, lambda s=sig_name: _on_shutdown_signal(s))
+            except (NotImplementedError, RuntimeError):
+                # Fallback for Windows or non-main thread
+                try:
+                    signal.signal(sig, lambda s, f, n=sig_name: _on_shutdown_signal(n))
+                except Exception:
+                    pass
+
+    polling_task = None
+    if bridge.bot and bridge.dp:
+        async def _poll_runner():
+            try:
+                logger.info("[TG_BRIDGE] Starting Aiogram bot polling task...")
                 await bridge.start_polling()
-            else:
-                logger.info("[TG_BRIDGE] Bot token not provided; running in passive logger mode.")
-                await asyncio.sleep(60.0)
-        except asyncio.CancelledError:
-            logger.info("[TG_BRIDGE] Service shutdown requested.")
-            break
-        except Exception as exc:
-            logger.error(f"[TG_BRIDGE] Unexpected error in telegram bridge loop: {exc}", exc_info=True)
-            await asyncio.sleep(3)
+            except asyncio.CancelledError:
+                logger.info("[TG_BRIDGE] Polling task cancelled.")
+            except Exception as e:
+                logger.error(f"[TG_BRIDGE] Polling task error: {e}", exc_info=True)
+
+        polling_task = asyncio.create_task(_poll_runner())
+    else:
+        logger.info("[TG_BRIDGE] Bot token not provided; running in passive logger mode.")
+
+    # Wait for shutdown signal or task termination
+    try:
+        await stop_event.wait()
+    except asyncio.CancelledError:
+        logger.info("[TG_BRIDGE] Main task cancelled.")
+
+    # Clean shutdown within 3 seconds
+    logger.info("[TG_BRIDGE] Cleaning up resources...")
+    if polling_task and not polling_task.done():
+        polling_task.cancel()
+        try:
+            await asyncio.wait_for(polling_task, timeout=1.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
+    try:
+        await asyncio.wait_for(bridge.stop(), timeout=1.5)
+    except Exception as e:
+        logger.debug(f"[TG_BRIDGE] Error during bridge.stop: {e}")
+
+    try:
+        await asyncio.wait_for(bus.close(), timeout=1.0)
+    except Exception as e:
+        logger.debug(f"[TG_BRIDGE] Error closing NATS bus: {e}")
+
+    logger.info("[TG_BRIDGE] Graceful shutdown completed cleanly within 3s. Exiting.")
 
 
 if __name__ == "__main__":

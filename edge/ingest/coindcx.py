@@ -42,6 +42,9 @@ class CoinDCXFeed:
         self.mock_mode = mock_mode
         self._running: bool = False
         self._last_event_ts: float = time.time()
+        self._ws_consecutive_failures: int = 0
+        self._rest_only_until: float = 0.0
+        self._rest_fallback_interval: float = 15.0
 
     @fail_closed(default_return=None)
     async def process_trade(self, trade_data: dict[str, Any]) -> None:
@@ -114,10 +117,22 @@ class CoinDCXFeed:
             return
 
         while self._running:
+            now = time.time()
+            # If 3 consecutive WS failures occurred, operate in REST-only mode for 15 minutes
+            if now < self._rest_only_until:
+                try:
+                    for p in self.pairs:
+                        await self.poll_rest_candles(p, "1m")
+                except Exception as rest_err:
+                    logger.debug(f"[COINDCX_FEED] REST polling error during backoff: {rest_err}")
+                await asyncio.sleep(self._rest_fallback_interval)
+                continue
+
             try:
                 logger.info(f"[COINDCX_FEED] Connecting to {self.WS_URL}...")
                 async with websockets.connect(self.WS_URL, ping_interval=20, ping_timeout=10) as ws:
-                    # Subscribe to trade channels
+                    # Successful connection: reset consecutive failure counters
+                    self._ws_consecutive_failures = 0
                     sub_payload = {"event": "join", "channels": [f"{p.lower()}@trades" for p in self.pairs]}
                     await ws.send(json.dumps(sub_payload))
 
@@ -128,13 +143,38 @@ class CoinDCXFeed:
                         if data.get("event") == "trade":
                             await self.process_trade(data.get("data", {}))
             except Exception as e:
-                logger.warning(f"[COINDCX_FEED] WS connection dropped: {e}. Initiating REST fallback...")
+                self._ws_consecutive_failures += 1
+                err_str = str(e)
+                is_503 = "503" in err_str or "server rejected WebSocket connection" in err_str or "503 Service Unavailable" in err_str
+
+                # Reduce log level from WARNING to DEBUG on HTTP 503 or repeated drop to save disk space
+                if is_503 or self._ws_consecutive_failures > 1:
+                    logger.debug(
+                        f"[COINDCX_FEED] WS connection failed ({self._ws_consecutive_failures}/3): {e}. "
+                        "Initiating REST fallback..."
+                    )
+                else:
+                    logger.warning(f"[COINDCX_FEED] WS connection dropped: {e}. Initiating REST fallback...")
+
+                # Immediate REST polling fallback
                 try:
                     for p in self.pairs:
                         await self.poll_rest_candles(p, "1m")
                 except Exception as rest_err:
-                    logger.error(f"[COINDCX_FEED] REST fallback error: {rest_err}")
-                await asyncio.sleep(5.0)
+                    logger.debug(f"[COINDCX_FEED] REST fallback error: {rest_err}")
+
+                # If failed 3 consecutive times, enter 15-minute REST-only mode
+                if self._ws_consecutive_failures >= 3:
+                    self._rest_only_until = time.time() + 900.0  # 15 minutes REST only
+                    logger.info(
+                        f"[COINDCX_FEED] CoinDCX WS failed {self._ws_consecutive_failures} consecutive times (HTTP 503/blocked). "
+                        "Switching to REST API polling ONLY for next 15 minutes to stop connection spam."
+                    )
+                    await asyncio.sleep(self._rest_fallback_interval)
+                else:
+                    # Exponential backoff: 5s, 10s, 20s... (capped at 60s)
+                    backoff_delay = min(60.0, 5.0 * (2 ** (self._ws_consecutive_failures - 1)))
+                    await asyncio.sleep(backoff_delay)
 
     def stop(self) -> None:
         self._running = False

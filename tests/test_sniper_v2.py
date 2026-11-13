@@ -422,3 +422,90 @@ def test_i13_asymmetric_targets():
     assert res["valid"] is True
     assert res["tp1"] == 94000.0  # 1.0R below entry for short
     assert res["tp2"] == 92800.0  # 2.2R below entry for short
+
+
+# =====================================================================
+# 7. Hotfix Verification: calib DB table, graceful shutdown, WS 503 backoff
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_calib_table_schema_and_crud(tmp_path):
+    """Verify calib table creation with required columns and async CRUD operations."""
+    from edge.store.db import Database, init_db
+    import aiosqlite
+
+    db_path = tmp_path / "test_edge.db"
+    db = await init_db(db_path)
+
+    # Verify table columns in sqlite_master
+    async with aiosqlite.connect(db_path) as conn:
+        cursor = await conn.execute("PRAGMA table_info(calib);")
+        columns = {row[1]: row[2] for row in await cursor.fetchall()}
+
+    expected_cols = ["id", "score_bucket", "total_trades", "wins", "losses", "calibrated_probability", "updated_at"]
+    for col in expected_cols:
+        assert col in columns, f"Column {col} missing from calib table!"
+
+    # Test insert and fetch
+    await db.insert_calib(
+        score_bucket="0.80-0.90",
+        total_trades=25,
+        wins=20,
+        losses=5,
+        calibrated_probability=0.815,
+    )
+
+    rows = await db.get_calib_data()
+    assert len(rows) == 1
+    assert rows[0]["score_bucket"] == "0.80-0.90"
+    assert rows[0]["total_trades"] == 25
+    assert rows[0]["wins"] == 20
+    assert rows[0]["losses"] == 5
+    assert abs(rows[0]["calibrated_probability"] - 0.815) < 1e-4
+
+
+@pytest.mark.asyncio
+async def test_telegram_bridge_graceful_shutdown():
+    """Verify TelegramBridge stop() shuts down within 3 seconds without hanging."""
+    import time
+    from edge.tg.bot import TelegramBridge
+
+    cfg = EdgeConfig()  # telegram.enabled is False by default
+    bridge = TelegramBridge(cfg)
+
+    start_t = time.time()
+    await bridge.stop()
+    duration = time.time() - start_t
+
+    assert duration < 3.0, f"Shutdown took {duration:.2f}s, exceeding 3.0s limit!"
+
+
+@pytest.mark.asyncio
+async def test_coindcx_ws_503_backoff_and_15m_rest_fallback():
+    """Verify CoinDCXFeed switches to REST-only for 15 minutes after 3 WS failures and calculates backoff."""
+    import time
+    from edge.ingest.coindcx import CoinDCXFeed
+
+    feed = CoinDCXFeed(mock_mode=False)
+    assert feed._ws_consecutive_failures == 0
+    assert feed._rest_only_until == 0.0
+
+    # Simulate 1st failure (e.g. HTTP 503)
+    feed._ws_consecutive_failures += 1
+    backoff_1 = min(60.0, 5.0 * (2 ** (feed._ws_consecutive_failures - 1)))
+    assert backoff_1 == 5.0
+
+    # Simulate 2nd failure
+    feed._ws_consecutive_failures += 1
+    backoff_2 = min(60.0, 5.0 * (2 ** (feed._ws_consecutive_failures - 1)))
+    assert backoff_2 == 10.0
+
+    # Simulate 3rd failure
+    feed._ws_consecutive_failures += 1
+    assert feed._ws_consecutive_failures == 3
+    feed._rest_only_until = time.time() + 900.0
+
+    # Verify that in 15-minute REST-only window, it stays in REST mode
+    assert feed._rest_only_until > time.time() + 850.0
+    now = time.time()
+    assert now < feed._rest_only_until

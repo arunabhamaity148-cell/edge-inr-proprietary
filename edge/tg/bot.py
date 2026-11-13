@@ -305,26 +305,44 @@ class TelegramBridge:
             try:
                 with sqlite3.connect(self.config.db.path, timeout=5.0) as conn:
                     cursor = conn.cursor()
-                    cursor.execute("SELECT COUNT(*) FROM calib")
-                    count = cursor.fetchone()[0]
-                    if count == 0:
-                        # Also check if any fills exist
-                        cursor.execute("SELECT COUNT(*) FROM fills")
-                        fills_count = cursor.fetchone()[0]
-                        if fills_count < 10:
-                            await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
-                            return
-
-                    cursor.execute("SELECT bin_lo, bin_hi, n, hit, calibrated_p FROM calib ORDER BY bin_lo ASC")
-                    rows = cursor.fetchall()
-                    if not rows:
+                    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='calib'")
+                    if not cursor.fetchone():
                         await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
                         return
 
-                    lines = ["📊 *Isotonic Calibration Table:*"]
-                    for r in rows:
-                        lines.append(f"• Bin [{r[0]:.2f} - {r[1]:.2f}]: N={r[2]}, Hits={r[3]}, Calibrated P={r[4]:.3f}")
-                    await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+                    cursor.execute("SELECT COUNT(*) FROM calib")
+                    count_row = cursor.fetchone()
+                    if not count_row or count_row[0] == 0:
+                        await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
+                        return
+
+                    # Try modern schema: score_bucket, total_trades, wins, losses, calibrated_probability
+                    try:
+                        cursor.execute("SELECT score_bucket, total_trades, wins, losses, calibrated_probability FROM calib ORDER BY id ASC")
+                        rows = cursor.fetchall()
+                        if rows:
+                            lines = ["📊 *Isotonic Calibration Table:*"]
+                            for r in rows:
+                                lines.append(f"• Bucket [{r[0]}]: Trades={r[1]}, Wins={r[2]}, Losses={r[3]}, Calibrated P={float(r[4]):.3f}")
+                            await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+                            return
+                    except sqlite3.OperationalError:
+                        pass
+
+                    # Fallback to legacy columns if present
+                    try:
+                        cursor.execute("SELECT bin_lo, bin_hi, n, hit, calibrated_p FROM calib ORDER BY bin_lo ASC")
+                        rows = cursor.fetchall()
+                        if rows:
+                            lines = ["📊 *Isotonic Calibration Table:*"]
+                            for r in rows:
+                                lines.append(f"• Bin [{r[0]:.2f} - {r[1]:.2f}]: N={r[2]}, Hits={r[3]}, Calibrated P={float(r[4]):.3f}")
+                            await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+                            return
+                    except sqlite3.OperationalError:
+                        pass
+
+                    await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
             except Exception as e:
                 logger.error(f"[TG_BRIDGE] /calib query error: {e}")
                 await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
@@ -428,8 +446,24 @@ class TelegramBridge:
             logger.error(f"[TG_BRIDGE] Error sending tracker alert: {e}", exc_info=True)
             return False
 
+    async def stop(self) -> None:
+        """Gracefully stop polling and close bot session within 3 seconds."""
+        logger.info("[TG_BRIDGE] Initiating graceful shutdown of Telegram Bridge...")
+        try:
+            if self.dp:
+                await asyncio.wait_for(self.dp.stop_polling(), timeout=1.5)
+        except Exception as e:
+            logger.debug(f"[TG_BRIDGE] Dispatcher stop_polling notice: {e}")
+
+        try:
+            if self.bot and self.bot.session:
+                await asyncio.wait_for(self.bot.session.close(), timeout=1.5)
+        except Exception as e:
+            logger.debug(f"[TG_BRIDGE] Bot session close notice: {e}")
+        logger.info("[TG_BRIDGE] Telegram Bridge shutdown complete.")
+
     async def start_polling(self) -> None:
-        """Start long-polling for human operator commands."""
+        """Start long-polling for human operator commands with handle_signals=False."""
         if self.bot and self.dp:
             logger.info("[TG_BRIDGE] Starting Aiogram bot polling...")
-            await self.dp.start_polling(self.bot)
+            await self.dp.start_polling(self.bot, handle_signals=False)

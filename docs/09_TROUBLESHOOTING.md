@@ -81,6 +81,16 @@ nc -zv 127.0.0.1 4222
 
 ---
 
+### Scenario C1: CoinDCX WebSocket HTTP 503 & Automatic 15-Minute REST Fallback
+- **Lokhon:** CoinDCX WebSocket server-side HTTP 503 error dicche.
+- **Auto-Mitigation Mechanism:**
+  1. **Exponential Backoff:** WS failure hole bot 5s, 10s, 20s... exponential backoff kore connection attempt slow kore dey.
+  2. **15-Minute REST-Only Mode:** Jodi WS ektana 3-bar fail kore, bot automatic **15 minute-er jonno WebSocket connection bondho kore strictly REST API polling mode-e switch kore** (`_rest_only_until`).
+  3. **Disk Space Saving:** Repeated 503 errors `WARNING` theke `DEBUG` log level-e transfer kora hoyeche, fole VPS disk journalctl fill hoy na.
+  4. Manual kono intervention lagbe na; bot 15 minute por automatic WS punoray probe korbe.
+
+---
+
 ### Scenario D: SQLite Database "database is locked"
 - **Lokhon:** Trade Tracker ba Gate engine-e `sqlite3.OperationalError: database is locked`.
 - **Karon:** Multiple process ekoi sathe `/var/lib/edge/edge.db`-te write korar cheshta korche.
@@ -108,6 +118,7 @@ nc -zv 127.0.0.1 4222
   # Restart koro:
   sudo systemctl restart edge-telegram
   ```
+- **Graceful SIGTERM Handling:** Systemd `SIGTERM` ba `SIGINT` pathale Telegram Bridge instant polling cancel kore 3-second-er moddhe clean shutdown hoy. 90-second timeout ba SIGKILL crash completely eliminated!
 
 ---
 

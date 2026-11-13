@@ -9,6 +9,7 @@ Blueprint §1.7:
 import json
 import logging
 from pathlib import Path
+import time
 from typing import Any
 import aiosqlite
 
@@ -94,12 +95,13 @@ CREATE TABLE IF NOT EXISTS metrics (
 );
 
 CREATE TABLE IF NOT EXISTS calib (
-    bin_lo REAL,
-    bin_hi REAL,
-    n INTEGER,
-    hit INTEGER,
-    calibrated_p REAL,
-    PRIMARY KEY (bin_lo, bin_hi)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    score_bucket TEXT NOT NULL,
+    total_trades INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    losses INTEGER NOT NULL DEFAULT 0,
+    calibrated_probability REAL NOT NULL DEFAULT 0.0,
+    updated_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS config (
@@ -140,6 +142,10 @@ class Database:
             await db.executescript(SCHEMA_SQL)
             await db.commit()
             logger.info(f"[DB] Initialized schema at {self.db_path}")
+
+    async def init_db(self) -> None:
+        """Alias for init_schema to ensure all tables including calib exist."""
+        await self.init_schema()
 
     async def insert_signal(self, sig: dict[str, Any]) -> None:
         """Insert or replace candidate/fired signal."""
@@ -251,3 +257,38 @@ class Database:
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(sql, (sig_id, prev_state, new_state, price, sl, r_multiple, message, ts))
             await db.commit()
+
+    async def insert_calib(
+        self,
+        score_bucket: str,
+        total_trades: int,
+        wins: int,
+        losses: int,
+        calibrated_probability: float,
+        updated_at: int | None = None,
+    ) -> None:
+        """Insert a probability calibration record."""
+        ts = updated_at if updated_at is not None else int(time.time() * 1000)
+        sql = """
+        INSERT INTO calib (score_bucket, total_trades, wins, losses, calibrated_probability, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?);
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(sql, (score_bucket, total_trades, wins, losses, calibrated_probability, ts))
+            await db.commit()
+
+    async def get_calib_data(self) -> list[dict[str, Any]]:
+        """Fetch all calibration bucket rows."""
+        sql = "SELECT id, score_bucket, total_trades, wins, losses, calibrated_probability, updated_at FROM calib ORDER BY id ASC;"
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(sql) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+
+
+async def init_db(db_path: str | Path = "/var/lib/edge/edge.db") -> Database:
+    """Convenience function to instantiate and initialize the SQLite database with full schema."""
+    db = Database(db_path)
+    await db.init_db()
+    return db
