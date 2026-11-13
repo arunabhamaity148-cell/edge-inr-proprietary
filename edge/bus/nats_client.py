@@ -191,6 +191,21 @@ class AsyncNatsBus:
         self._in_memory_subs[subject].append(handler)
         return handler
 
+    async def ping(self) -> float:
+        """Measure round-trip time (latency in ms) to NATS server via PING/PONG."""
+        if self.nc and self.nc.is_connected:
+            try:
+                rtt_s = await self.nc.rtt(timeout=2.0)
+                return round(rtt_s * 1000.0, 2)
+            except Exception:
+                try:
+                    t0 = asyncio.get_running_loop().time()
+                    await self.nc.flush(timeout=2.0)
+                    return round((asyncio.get_running_loop().time() - t0) * 1000.0, 2)
+                except Exception:
+                    return 0.0
+        return 0.0
+
     async def close(self) -> None:
         """Gracefully close NATS connection."""
         if self.nc and not self.nc.is_closed:

@@ -843,3 +843,100 @@ async def test_nats_msg_handler_safe_ack_core_vs_jetstream():
     # Should not raise exception
     await bus._on_error(NotJSMessageError())
 
+
+@pytest.mark.asyncio
+async def test_watchdog_telemetry_sampling_and_db_persistence(tmp_path):
+    """Verify Watchdog samples real Process RSS, NATS latency, tick rate, and persists to DB."""
+    from unittest.mock import AsyncMock
+    from edge.health.watchdog import Watchdog
+    from edge.store.db import Database
+    import sqlite3
+
+    db_path = tmp_path / "test_telemetry.db"
+    db = Database(db_path=db_path)
+    await db.init_db()
+
+    mock_bus = AsyncMock()
+    mock_bus.ping.return_value = 2.4
+
+    watchdog = Watchdog(
+        bus=mock_bus,
+        db=db,
+        telemetry_interval_s=5.0,
+    )
+
+    for _ in range(50):
+        watchdog.record_tick()
+
+    metrics = await watchdog.sample_telemetry()
+    assert metrics["ts"] > 0
+    assert metrics["vps_a_rss_kb"] > 0
+    assert metrics["vps_b_rss_kb"] > 0
+    assert metrics["nats_latency_ms"] == 2.4
+    assert metrics["tick_rate"] > 0.0
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1")
+        row = cursor.fetchone()
+        assert row is not None
+        assert row["rss_kb"] == metrics["vps_a_rss_kb"]
+        assert row["lag_ms"] == 2
+        assert row["tick_rate"] == metrics["tick_rate"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_status_command_real_metrics_and_empty_db_fallback(tmp_path):
+    """Verify Telegram /status outputs real values from SQLite and falls back gracefully when DB is empty."""
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+    from edge.config import EdgeConfig, TelegramConfig, DatabaseConfig
+    from edge.tg.bot import TelegramBridge
+    from edge.store.db import Database
+
+    db_path = tmp_path / "status_test.db"
+    db = Database(db_path=db_path)
+    await db.init_db()
+
+    cfg = EdgeConfig(
+        telegram=TelegramConfig(enabled=True, bot_token="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", admin_chat_ids=[99999]),
+        db=DatabaseConfig(path=str(db_path)),
+    )
+    bridge = TelegramBridge(cfg)
+    cmd_status = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_status"][0]
+
+    # 1. Empty DB: fallback message
+    msg = MagicMock()
+    msg.from_user.id = 99999
+    msg.chat.id = 99999
+    msg.reply = AsyncMock()
+
+    await cmd_status(msg)
+    reply_empty = msg.reply.call_args[0][0]
+    assert "Telemetry data unavailable. Waiting for Watchdog..." in reply_empty
+
+    # 2. Insert real metrics row
+    await db.insert_metric(
+        ts=1700000000000,
+        rss_kb=150 * 1024,
+        lag_ms=2.1,
+        feed_state=json.dumps({"vps_a_ram_mb": 150, "vps_b_ram_mb": 180, "ticks_per_s": 75.5, "nats_latency_ms": 2.1}),
+        tick_rate=75.5,
+    )
+
+    msg.reply.reset_mock()
+    await cmd_status(msg)
+    reply_real = msg.reply.call_args[0][0]
+
+    # Verify real metrics are displayed
+    assert "RAM 150MB / 1000MB" in reply_real
+    assert "Ticks: 75.5/s" in reply_real
+    assert "RAM 180MB / 1000MB" in reply_real
+    assert "Latency: 2.1ms" in reply_real
+    # Verify fake hardcoded constants are NOT present
+    assert "RAM 142MB" not in reply_real
+    assert "Ticks: 420/s" not in reply_real
+    assert "1.4ms" not in reply_real
+
+

@@ -10,6 +10,7 @@ Blueprint §4.2, §4.3:
 import asyncio
 import json
 import logging
+from pathlib import Path
 import sqlite3
 import time
 from typing import Any
@@ -232,44 +233,73 @@ class TelegramBridge:
             if not self._is_authorized(message):
                 await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
                 return
-            # Default metrics per institutional baseline
-            vps_a_ram = 142
-            ticks_rate = 420
-            gc_pause = 0.12
-            nats_latency = 1.4
-            vps_b_ram = 186
 
-            # Measure live VPS B (Gate) process RSS if available
-            try:
-                from edge.common.logger import get_rss_kb
-                current_rss_kb = get_rss_kb()
-                if current_rss_kb > 0:
-                    vps_b_ram = max(120, int(current_rss_kb / 1024))
-            except Exception:
-                pass
+            db_file = self.config.db.path
+            if not Path(db_file).exists() and Path("data/edge.db").exists():
+                db_file = "data/edge.db"
 
-            # Query live VPS A metrics and NATS latency from metrics table if available
-            try:
-                with sqlite3.connect(self.config.db.path, timeout=3.0) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='metrics'")
-                    if cursor.fetchone():
-                        cursor.execute("SELECT rss_kb, lag_ms FROM metrics ORDER BY ts DESC LIMIT 1")
-                        row = cursor.fetchone()
-                        if row:
-                            if row[0] and row[0] > 0:
-                                vps_a_ram = max(80, int(row[0] / 1024))
-                            if row[1] and row[1] > 0:
-                                nats_latency = round(float(row[1]), 1)
-            except Exception as e:
-                logger.debug(f"[TG_BRIDGE] /status metrics query notice: {e}")
+            row = None
+            if Path(db_file).exists():
+                try:
+                    with sqlite3.connect(db_file, timeout=3.0) as conn:
+                        conn.row_factory = sqlite3.Row
+                        cursor = conn.cursor()
+                        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='metrics'")
+                        if cursor.fetchone():
+                            cursor.execute("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1")
+                            row = cursor.fetchone()
+                except Exception as e:
+                    logger.debug(f"[TG_BRIDGE] /status metrics query error: {e}")
+
+            if not row:
+                await message.reply("Telemetry data unavailable. Waiting for Watchdog...", parse_mode=ParseMode.MARKDOWN)
+                return
+
+            # Extract real telemetry values from SQLite metrics row
+            # 1. VPS A RAM
+            rss_kb = row["rss_kb"] if "rss_kb" in row.keys() and row["rss_kb"] is not None else 0
+            vps_a_ram = max(1, int(rss_kb / 1024)) if rss_kb > 0 else 0
+
+            # 2. NATS Latency
+            lag_val = row["lag_ms"] if "lag_ms" in row.keys() and row["lag_ms"] is not None else 0.0
+            nats_latency = round(float(lag_val), 1)
+
+            # 3. Tick rate
+            ticks_rate = 0.0
+            if "tick_rate" in row.keys() and row["tick_rate"] is not None:
+                ticks_rate = round(float(row["tick_rate"]), 1)
+
+            # 4. Parse feed_state JSON if available for extra telemetry (VPS B RAM, etc.)
+            vps_b_ram = 0
+            feed_state_raw = row["feed_state"] if "feed_state" in row.keys() else ""
+            if feed_state_raw:
+                try:
+                    feed_data = json.loads(feed_state_raw)
+                    if isinstance(feed_data, dict):
+                        if "vps_b_ram_mb" in feed_data:
+                            vps_b_ram = int(feed_data["vps_b_ram_mb"])
+                        if "ticks_per_s" in feed_data and ticks_rate == 0.0:
+                            ticks_rate = round(float(feed_data["ticks_per_s"]), 1)
+                        if "vps_a_ram_mb" in feed_data and vps_a_ram == 0:
+                            vps_a_ram = int(feed_data["vps_a_ram_mb"])
+                except Exception:
+                    pass
+
+            if vps_b_ram <= 0:
+                try:
+                    from edge.common.logger import get_rss_kb
+                    current_rss_kb = get_rss_kb()
+                    if current_rss_kb > 0:
+                        vps_b_ram = max(1, int(current_rss_kb / 1024))
+                except Exception:
+                    vps_b_ram = 0
 
             veto_status = "PAUSED (Emissions Frozen)" if self.paused else "ACTIVE (20 Hard Gates Armed)"
             overall_status = "⏸ PAUSED" if self.paused else "🟢 OPERATIONAL"
 
             status_msg = (
                 f"🖥️ *SYSTEM HEALTH REPORT*\n"
-                f"• VPS A (Core): RAM {vps_a_ram}MB / 1000MB | GC Pauses: {gc_pause:.2f}ms | Ticks: {ticks_rate}/s\n"
+                f"• VPS A (Core): RAM {vps_a_ram}MB / 1000MB | Ticks: {ticks_rate}/s\n"
                 f"• VPS B (Gate): RAM {vps_b_ram}MB / 1000MB | Heartbeats: ALL OK (9/9)\n"
                 f"• NATS Tunnel: Connected (Latency: {nats_latency:.1f}ms)\n"
                 f"• Veto Engine: {veto_status}\n"

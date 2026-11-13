@@ -91,7 +91,8 @@ CREATE TABLE IF NOT EXISTS metrics (
     feed_state TEXT,
     n_cand INTEGER,
     n_fired INTEGER,
-    conf_hist TEXT
+    conf_hist TEXT,
+    tick_rate REAL DEFAULT 0.0
 );
 
 CREATE TABLE IF NOT EXISTS calib (
@@ -140,6 +141,11 @@ class Database:
         """Initialize SQLite tables and performance PRAGMAs."""
         async with aiosqlite.connect(self.db_path) as db:
             await db.executescript(SCHEMA_SQL)
+            # Automatic schema migration for existing databases
+            try:
+                await db.execute("ALTER TABLE metrics ADD COLUMN tick_rate REAL DEFAULT 0.0;")
+            except Exception:
+                pass
             await db.commit()
             logger.info(f"[DB] Initialized schema at {self.db_path}")
 
@@ -189,12 +195,28 @@ class Database:
         n_cand: int = 0,
         n_fired: int = 0,
         conf_hist: list[float] | None = None,
+        tick_rate: float = 0.0,
     ) -> None:
         """Insert system health metric snapshot."""
-        sql = "INSERT INTO metrics (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, conf_hist) VALUES (?, ?, ?, ?, ?, ?, ?);"
+        sql = """
+        INSERT OR REPLACE INTO metrics (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, conf_hist, tick_rate)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """
         async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(sql, (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, json.dumps(conf_hist or [])))
+            try:
+                await db.execute(
+                    sql,
+                    (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, json.dumps(conf_hist or []), tick_rate),
+                )
+            except Exception:
+                fallback_sql = "INSERT OR REPLACE INTO metrics (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, conf_hist) VALUES (?, ?, ?, ?, ?, ?, ?);"
+                await db.execute(
+                    fallback_sql,
+                    (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, json.dumps(conf_hist or [])),
+                )
             await db.commit()
+
+    record_metrics = insert_metric
 
     async def update_signal_state(
         self,

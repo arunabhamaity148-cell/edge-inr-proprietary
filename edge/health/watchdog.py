@@ -8,7 +8,9 @@ Blueprint §1.1, §1.4, §1.6, §4.2:
 """
 
 import asyncio
+import json
 import logging
+import os
 import time
 from typing import Any, Callable, Coroutine
 
@@ -17,6 +19,30 @@ from edge.bus.subjects import SUBJECT_CMD_KILLSWITCH, SUBJECT_HEALTH_BEAT, SUBJE
 from edge.common.logger import get_rss_kb
 
 logger = logging.getLogger("edge.health.watchdog")
+
+
+def get_process_rss_kb() -> int:
+    """Return actual process RSS in Kilobytes across Linux (/proc/self/status) and Windows (psutil)."""
+    # 1. Linux /proc/self/status (most accurate on Oracle ARM VPS)
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1])
+    except Exception:
+        pass
+
+    # 2. psutil cross-platform
+    try:
+        import psutil
+        return int(psutil.Process(os.getpid()).memory_info().rss / 1024)
+    except Exception:
+        pass
+
+    # 3. Fallback to resource/logger rusage
+    return get_rss_kb()
 
 
 class Watchdog:
@@ -37,17 +63,31 @@ class Watchdog:
         self,
         emit_kill_cb: Callable[[Kill], Coroutine[Any, Any, None]] | None = None,
         check_interval_s: float = 10.0,
+        bus: Any | None = None,
+        db: Any | None = None,
+        telemetry_interval_s: float = 5.0,
     ):
         self.emit_kill_cb = emit_kill_cb
         self.check_interval_s = check_interval_s
+        self.bus = bus
+        self.db = db
+        self.telemetry_interval_s = telemetry_interval_s
         self._last_heartbeat: dict[str, float] = {}
+        self._proc_rss: dict[str, int] = {}
         self._kill_active: bool = False
         self._running: bool = False
+        self._ticks_since_sample: int = 0
+        self._last_tick_sample_time: float = time.time()
+
+    def record_tick(self) -> None:
+        """Increment incoming tick counter for real-time throughput metrics."""
+        self._ticks_since_sample += 1
 
     def record_heartbeat(self, beat: Heartbeat) -> None:
         """Record received heartbeat timestamp and check process memory."""
         now = time.time()
         self._last_heartbeat[beat.proc] = now
+        self._proc_rss[beat.proc] = beat.rss_kb
 
         if beat.rss_kb > self.MEMORY_CRITICAL_KB:
             logger.critical(
@@ -55,6 +95,67 @@ class Watchdog:
                 f"breached 800 MB ceiling. Activating killswitch."
             )
             asyncio.create_task(self._trigger_kill(f"OOM_BREACH_{beat.proc}_{beat.rss_kb}KB"))
+
+    async def sample_telemetry(self) -> dict[str, Any]:
+        """Sample real system metrics: Process RSS, NATS latency, and tick rate, persisting to SQLite."""
+        now = time.time()
+
+        # 1. Process RSS (Measure local VPS B Watchdog RSS and active VPS A processes)
+        local_rss_kb = get_process_rss_kb()
+        vps_a_procs = ["P1:ingest.binance", "P2:ingest.coindcx", "P3:features", "P4:strategist"]
+        active_vps_a_rss = [
+            self._proc_rss[p]
+            for p in vps_a_procs
+            if p in self._proc_rss and (now - self._last_heartbeat.get(p, 0)) < 120
+        ]
+        vps_a_rss_kb = sum(active_vps_a_rss) if active_vps_a_rss else local_rss_kb
+
+        # 2. NATS Latency via Ping/RTT
+        nats_latency_ms = 0.0
+        if self.bus and hasattr(self.bus, "ping"):
+            try:
+                nats_latency_ms = await self.bus.ping()
+            except Exception as e:
+                logger.debug(f"[WATCHDOG] NATS ping latency error: {e}")
+
+        # 3. Total incoming tick rate (messages / sec)
+        dt = max(0.001, now - self._last_tick_sample_time)
+        tick_rate = round(self._ticks_since_sample / dt, 1)
+        self._ticks_since_sample = 0
+        self._last_tick_sample_time = now
+
+        ts_ms = int(now * 1000)
+        metrics = {
+            "ts": ts_ms,
+            "vps_a_rss_kb": vps_a_rss_kb,
+            "vps_b_rss_kb": local_rss_kb,
+            "nats_latency_ms": nats_latency_ms,
+            "tick_rate": tick_rate,
+        }
+
+        # 4. Write to SQLite metrics table
+        if self.db:
+            try:
+                feed_meta = json.dumps({
+                    "vps_a_ram_mb": max(1, int(vps_a_rss_kb / 1024)),
+                    "vps_b_ram_mb": max(1, int(local_rss_kb / 1024)),
+                    "ticks_per_s": tick_rate,
+                    "nats_latency_ms": nats_latency_ms,
+                    "status": "OPERATIONAL",
+                })
+                insert_fn = getattr(self.db, "insert_metric", getattr(self.db, "record_metrics", None))
+                if insert_fn:
+                    await insert_fn(
+                        ts=ts_ms,
+                        rss_kb=vps_a_rss_kb,
+                        lag_ms=int(nats_latency_ms),
+                        feed_state=feed_meta,
+                        tick_rate=tick_rate,
+                    )
+            except Exception as e:
+                logger.error(f"[WATCHDOG] Failed to persist telemetry metrics: {e}")
+
+        return metrics
 
     async def _trigger_kill(self, reason: str) -> None:
         """Emit emergency kill-switch command."""
@@ -69,17 +170,15 @@ class Watchdog:
         if self.emit_kill_cb:
             await self.emit_kill_cb(kill)
 
-    async def run(self) -> None:
+    async def _supervisor_loop(self) -> None:
         """Periodic supervisor loop checking heartbeat timeouts and local RSS."""
-        self._running = True
         logger.info("[WATCHDOG] Supervisor loop started.")
-
         while self._running:
             await asyncio.sleep(self.check_interval_s)
             now = time.time()
 
             # 1. Local watchdog memory check
-            local_rss = get_rss_kb()
+            local_rss = get_process_rss_kb()
             if local_rss > self.MEMORY_CRITICAL_KB:
                 await self._trigger_kill(f"WATCHDOG_LOCAL_OOM_{local_rss}KB")
 
@@ -93,5 +192,25 @@ class Watchdog:
                     )
                     await self._trigger_kill(f"HEARTBEAT_GAP_{proc}_{gap:.1f}S")
 
+    async def _telemetry_loop(self) -> None:
+        """Periodic loop actively sampling real system telemetry every 5 seconds."""
+        logger.info(f"[WATCHDOG] Telemetry sampler loop started (interval={self.telemetry_interval_s}s).")
+        while self._running:
+            try:
+                await self.sample_telemetry()
+            except Exception as e:
+                logger.error(f"[WATCHDOG] Error in telemetry sampling loop: {e}")
+            await asyncio.sleep(self.telemetry_interval_s)
+
+    async def run(self) -> None:
+        """Periodic supervisor and telemetry sampling loops."""
+        self._running = True
+        logger.info("[WATCHDOG] Supervisor & Telemetry loops running.")
+        await asyncio.gather(
+            self._supervisor_loop(),
+            self._telemetry_loop(),
+        )
+
     def stop(self) -> None:
         self._running = False
+
