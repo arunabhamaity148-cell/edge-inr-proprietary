@@ -43,7 +43,7 @@ class TransitionResult:
 class TradeStateMachine:
     """Deterministic trade state transition evaluator for Futures."""
 
-    DEFAULT_BE_EPSILON: float = 0.0015  # 15 bps breakeven buffer covering taker fees & carry
+    DEFAULT_BE_EPSILON: float = 0.0055  # 55 bps breakeven buffer covering CoinDCX spot fees & carry
 
     @staticmethod
     def calculate_r_multiple(

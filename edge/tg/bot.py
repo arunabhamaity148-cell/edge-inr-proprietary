@@ -189,9 +189,9 @@ class TelegramBridge:
             if str(self.config.telegram.chat_id).strip():
                 allowed_ids.add(str(self.config.telegram.chat_id).strip())
 
-        # If no admin IDs are configured, allow (open dev mode)
+        # If no admin IDs are configured, fail-closed (reject all commands)
         if not allowed_ids:
-            return True
+            return False
 
         sender_id = str(message.from_user.id) if message.from_user else ""
         chat_id = str(message.chat.id) if message.chat else ""

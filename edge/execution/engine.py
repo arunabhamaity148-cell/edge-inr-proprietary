@@ -151,83 +151,14 @@ class LiveExecutionEngine(BaseExecutionEngine):
     def __init__(self, config: EdgeConfig, ccxt_client: MCPCCXTClient | None = None) -> None:
         self.config = config
         self.ccxt = ccxt_client or MCPCCXTClient()
-        self.starting_equity = config.risk.equity_inr
+        self.starting_equity = config.risk.equity_inr or 500000.0
         self.daily_pnl = 0.0
         self.daily_loss_limit_inr = self.starting_equity * config.risk.daily_loss_limit_pct
 
     async def execute_order(self, order: OrderRequest) -> OrderFill:
         """Submit live order to exchange via CCXT."""
-        now_ms = int(time.time() * 1000)
-
-        # Enforce execution mode guard
-        if self.config.execution_mode != "live":
-            raise RuntimeError(
-                f"LiveExecutionEngine is disabled (execution_mode='{self.config.execution_mode}'). "
-                "Set execution_mode: 'live' in config/edge.yaml to enable real money execution."
-            )
-
-        # Rule 1: Strictly NO market orders
-        if order.order_type.lower() == "market":
-            raise MarketOrderProhibitedError("Market orders are strictly prohibited. Limit or IOC only.")
-
-        # Rule 2: Check daily loss limit killswitch
-        if self.daily_pnl <= -self.daily_loss_limit_inr:
-            raise DailyLossHaltError(f"Daily loss limit breached ({self.daily_pnl:.2f} INR). Orders rejected.")
-
-        logger.info(
-            "submitting_live_order",
-            order_id=order.order_id,
-            symbol=order.symbol,
-            side=order.side,
-            price=order.price,
-            qty=order.qty,
-        )
-
-        try:
-            exchange = await self.ccxt._get_exchange(order.venue)
-            ccxt_sym = self.ccxt._normalize_symbol(order.symbol, order.venue)
-
-            # Limit IOC parameter
-            params = {"timeInForce": "IOC"}
-            raw_res = await exchange.create_order(
-                symbol=ccxt_sym,
-                type="limit",
-                side=order.side.lower(),
-                amount=order.qty,
-                price=order.price,
-                params=params,
-            )
-
-            fill_px = float(raw_res.get("price") or order.price)
-            fill_qty = float(raw_res.get("filled") or order.qty)
-            status = "FILLED" if raw_res.get("status") in ("closed", "filled") else "PARTIAL"
-
-            return OrderFill(
-                order_id=order.order_id,
-                sig_id=order.sig_id,
-                symbol=order.symbol,
-                venue=order.venue,
-                fill_price=fill_px,
-                fill_qty=fill_qty,
-                fee_inr=0.0,
-                status=status,
-                reason="Live exchange fill",
-                ts=now_ms,
-            )
-
-        except Exception as exc:
-            logger.error("live_order_execution_failed", order_id=order.order_id, error=str(exc))
-            return OrderFill(
-                order_id=order.order_id,
-                sig_id=order.sig_id,
-                symbol=order.symbol,
-                venue=order.venue,
-                fill_price=0.0,
-                fill_qty=0.0,
-                status="REJECTED",
-                reason=str(exc),
-                ts=now_ms,
-            )
+        # Enforce Axiom A1: No direct programmatic order placement allowed in production
+        raise NotImplementedError("Direct API execution is permanently disabled by Axiom A1. Manual execution only.")
 
     async def cancel_order(self, order_id: str) -> bool:
         logger.info("cancelling_live_order", order_id=order_id)

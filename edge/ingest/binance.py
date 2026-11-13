@@ -18,7 +18,7 @@ import time
 from typing import Any, Callable, Coroutine
 import websockets
 
-from edge.bus.schemas import Bar, FundingEvent, LiquidationEvent, MarkPriceEvent, Tick
+from edge.bus.schemas import Bar, FundingEvent, LiquidationEvent, MarkPriceEvent, OpenInterestEvent, Tick
 from edge.common.errors import fail_closed
 
 logger = logging.getLogger("edge.ingest.binance")
@@ -40,6 +40,7 @@ class BinanceFeed:
         on_mark_cb: Callable[[MarkPriceEvent], Coroutine[Any, Any, None]] | None = None,
         on_funding_cb: Callable[[FundingEvent], Coroutine[Any, Any, None]] | None = None,
         on_liq_cb: Callable[[LiquidationEvent], Coroutine[Any, Any, None]] | None = None,
+        on_oi_cb: Callable[[OpenInterestEvent], Coroutine[Any, Any, None]] | None = None,
         mock_mode: bool = False,
     ):
         raw_symbols = [symbols] if isinstance(symbols, str) else symbols
@@ -53,6 +54,7 @@ class BinanceFeed:
         self.on_mark_cb = on_mark_cb
         self.on_funding_cb = on_funding_cb
         self.on_liq_cb = on_liq_cb
+        self.on_oi_cb = on_oi_cb
         self.mock_mode = mock_mode
 
         # Sequence gap detection and cooldown
@@ -234,41 +236,94 @@ class BinanceFeed:
                 self._stale_until = time.time() + 60.0
                 await asyncio.sleep(5.0)
 
+    async def _poll_open_interest_loop(self) -> None:
+        """Poll Binance Futures REST open interest (/fapi/v1/openInterest) every 60s."""
+        import aiohttp
+        while self._running:
+            now_ms = int(time.time() * 1000)
+            if self.mock_mode:
+                for sym in self.symbols:
+                    if self.on_oi_cb:
+                        evt = OpenInterestEvent(
+                            venue="binance",
+                            symbol=sym.upper(),
+                            open_interest=85000.0,
+                            open_interest_value=85000.0 * 65000.0,
+                            ts=now_ms,
+                        )
+                        await self.on_oi_cb(evt)
+                await asyncio.sleep(60.0)
+                continue
+
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0)) as session:
+                    for sym in self.symbols:
+                        if not self._running:
+                            break
+                        raw_sym = sym.upper()
+                        url = f"https://fapi.binance.com/fapi/v1/openInterest?symbol={raw_sym}"
+                        try:
+                            async with session.get(url) as resp:
+                                if resp.status == 200:
+                                    data = await resp.json()
+                                    oi_val = float(data.get("openInterest", 0.0))
+                                    oi_ts = int(data.get("time", now_ms))
+                                    if self.on_oi_cb and oi_val > 0:
+                                        evt = OpenInterestEvent(
+                                            venue="binance",
+                                            symbol=raw_sym,
+                                            open_interest=oi_val,
+                                            open_interest_value=oi_val * 65000.0,
+                                            ts=oi_ts,
+                                        )
+                                        await self.on_oi_cb(evt)
+                        except Exception as e:
+                            logger.debug(f"[BINANCE_OI] Query error for {raw_sym}: {e}")
+            except Exception as loop_e:
+                logger.debug(f"[BINANCE_OI] Session error: {loop_e}")
+
+            await asyncio.sleep(60.0)
+
     async def run(self) -> None:
         """Main connection runner running market and public streams in parallel."""
         self._running = True
 
         if self.mock_mode:
             logger.info("[BINANCE_FEED] Running in mock simulation mode.")
-            while self._running:
-                now_ms = int(time.time() * 1000)
-                for sym in self.symbols:
-                    mock_bar = Bar(
-                        venue="binance",
-                        symbol=sym.upper(),
-                        timeframe="1m",
-                        open_ts=now_ms - 60000,
-                        close_ts=now_ms,
-                        open=65000.0,
-                        high=65200.0,
-                        low=64900.0,
-                        close=65100.0,
-                        volume=12.5,
-                        is_closed=True,
-                        stale=False,
-                    )
-                    if self.on_bar_cb:
-                        await self.on_bar_cb(mock_bar)
-                await asyncio.sleep(1.0)
+            oi_task = asyncio.create_task(self._poll_open_interest_loop())
+            try:
+                while self._running:
+                    now_ms = int(time.time() * 1000)
+                    for sym in self.symbols:
+                        mock_bar = Bar(
+                            venue="binance",
+                            symbol=sym.upper(),
+                            timeframe="1m",
+                            open_ts=now_ms - 60000,
+                            close_ts=now_ms,
+                            open=65000.0,
+                            high=65200.0,
+                            low=64900.0,
+                            close=65100.0,
+                            volume=12.5,
+                            is_closed=True,
+                            stale=False,
+                        )
+                        if self.on_bar_cb:
+                            await self.on_bar_cb(mock_bar)
+                    await asyncio.sleep(1.0)
+            finally:
+                oi_task.cancel()
             return
 
         public_url = self.build_public_stream_url()
         market_url = self.build_market_stream_url()
 
-        # Gather public and market stream listeners concurrently
+        # Gather public, market stream listeners, and OI poller concurrently
         await asyncio.gather(
             self._stream_loop(public_url, "public"),
             self._stream_loop(market_url, "market"),
+            self._poll_open_interest_loop(),
             return_exceptions=True,
         )
 

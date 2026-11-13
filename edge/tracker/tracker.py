@@ -44,6 +44,7 @@ class TradeTracker:
         self.alert_callback = alert_callback
         self._running = False
         self._active_trades: dict[str, dict[str, Any]] = {}
+        self._tick_cache: dict[str, dict[str, float]] = {}
 
     async def register_signal(self, sig: dict[str, Any]) -> None:
         """Register a new fired signal for real-time tracking."""
@@ -88,13 +89,20 @@ class TradeTracker:
             cur_state = trade.get("state", TradeState.ACTIVE.value)
 
             try:
-                ticker = await self.ccxt.get_ticker(symbol, venue)
-                current_price = float(ticker.get("price", 0.0))
-                if current_price <= 0:
-                    continue
+                clean_sym = symbol.upper().replace("/", "").replace(":", "").replace("-", "")
+                cached_tick = self._tick_cache.get(clean_sym)
+                if cached_tick and (now_ms - cached_tick.get("ts", 0)) < 15000:
+                    current_price = float(cached_tick["price"])
+                    bid = float(cached_tick.get("bid", current_price))
+                    ask = float(cached_tick.get("ask", current_price))
+                else:
+                    ticker = await self.ccxt.get_ticker(symbol, venue)
+                    current_price = float(ticker.get("price", 0.0))
+                    if current_price <= 0:
+                        continue
+                    bid = float(ticker.get("bid") or current_price)
+                    ask = float(ticker.get("ask") or current_price)
 
-                bid = float(ticker.get("bid") or current_price)
-                ask = float(ticker.get("ask") or current_price)
                 # Catch interval wicks for SL/TP evaluation
                 eval_px = current_price
                 if direction.upper() == "LONG":
@@ -189,10 +197,31 @@ class TradeTracker:
         return events
 
     async def run(self) -> None:
-        """Continuous polling loop for trade monitoring."""
+        """Continuous polling loop for trade monitoring with live NATS tick stream subscription."""
         self._running = True
         logger.info("trade_tracker_started")
         await self.sync_from_db()
+
+        if self.nats is not None:
+            async def _on_tick(raw_bytes: bytes) -> None:
+                try:
+                    from edge.bus.schemas import Tick, decode
+                    tick = decode(raw_bytes, Tick)
+                    sym_norm = tick.symbol.upper().replace("/", "").replace(":", "").replace("-", "")
+                    self._tick_cache[sym_norm] = {
+                        "price": tick.price,
+                        "bid": tick.price,
+                        "ask": tick.price,
+                        "ts": tick.ts,
+                    }
+                except Exception:
+                    pass
+
+            try:
+                await self.nats.subscribe("v2.tick.>", _on_tick)
+                logger.info("trade_tracker_subscribed_to_ticks")
+            except Exception as e:
+                logger.warning("trade_tracker_nats_sub_failed", error=str(e))
 
         while self._running:
             try:

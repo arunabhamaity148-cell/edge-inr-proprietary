@@ -705,3 +705,76 @@ async def test_ingest_callbacks_publish_to_nats():
     assert published_bars[0].close == 95050.0
     assert len(published_ticks) == 1
     assert published_ticks[0].price == 95050.0
+
+
+@pytest.mark.asyncio
+async def test_nats_in_memory_wildcard_matching():
+    """Verify that in-memory NATS bus handles '>' and '*' wildcards properly."""
+    from edge.bus.nats_client import AsyncNatsBus, nats_subject_matches
+    from edge.bus.schemas import Tick
+
+    assert nats_subject_matches("v2.bar.>", "v2.bar.binance.btcusdt.1m") is True
+    assert nats_subject_matches("v2.*.btcusdt", "v2.tick.btcusdt") is True
+    assert nats_subject_matches("v2.bar.>", "v2.feature.binance.btcusdt") is False
+
+    bus = AsyncNatsBus()
+    received = []
+
+    async def handler(payload: bytes):
+        received.append(payload)
+
+    await bus.subscribe("v2.tick.>", handler)
+    t = Tick(venue="binance", symbol="BTCUSDT", ts=1000, price=95000.0, size=1.0, side="buy")
+    await bus.publish("v2.tick.binance.btcusdt", t)
+
+    import asyncio
+    await asyncio.sleep(0.05)
+    assert len(received) == 1
+
+
+def test_telegram_fail_closed_when_empty_admin_list():
+    """Verify that empty admin_chat_ids enforces fail-closed (rejects all commands)."""
+    from unittest.mock import MagicMock
+    from edge.config import EdgeConfig, TelegramConfig
+    from edge.tg.bot import TelegramBridge
+
+    cfg = EdgeConfig(telegram=TelegramConfig(enabled=False, admin_chat_ids=[]))
+    bridge = TelegramBridge(cfg)
+
+    msg = MagicMock()
+    msg.from_user.id = 12345
+    msg.chat.id = 12345
+    assert bridge._is_authorized(msg) is False
+
+
+@pytest.mark.asyncio
+async def test_live_execution_engine_axiom_a1_disabled():
+    """Verify that LiveExecutionEngine raises NotImplementedError per Axiom A1."""
+    from edge.config import EdgeConfig
+    from edge.execution.engine import LiveExecutionEngine
+    from edge.bus.schemas import OrderRequest
+
+    cfg = EdgeConfig(execution_mode="live")
+    engine = LiveExecutionEngine(cfg)
+
+    order = OrderRequest(
+        order_id="ORD-001",
+        sig_id="SIG-001",
+        venue="binance",
+        symbol="BTCUSDT",
+        side="buy",
+        order_type="limit",
+        price=95000.0,
+        qty=0.1,
+    )
+    with pytest.raises(NotImplementedError, match="Axiom A1"):
+        await engine.execute_order(order)
+
+
+def test_cost_modeler_institutional_hurdles():
+    """Verify default institutional EV hurdles: 15.0 bps for futures, 150.0 bps for spot."""
+    from edge.execution.cost_model import CostModeler
+
+    model = CostModeler()
+    assert model.min_ev_hurdle_bps == 15.0
+    assert model.min_spot_hurdle_bps == 150.0

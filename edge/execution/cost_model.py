@@ -52,9 +52,10 @@ class CostModeler:
         futures_maker_fee_bps: float = 2.0,  # Futures 0.02% = 2 bps per leg
         tds_rate_pct: float = 0.010,  # 1.0% TDS (spot)
         vda_tax_rate_pct: float = 0.312,  # 30% flat tax + 4% cess
-        min_expected_move_pct: float = 0.015,  # 1.5% minimum expected move
+        min_expected_move_pct: float = 0.015,  # 1.5% minimum expected move (150 bps spot hurdle)
         impact_coefficient: float = 0.01,  # gamma for sqrt market impact
-        min_ev_hurdle_bps: float = 1.5,  # Section 2.6: h_min >= 1.5 bps
+        min_ev_hurdle_bps: float = 15.0,  # Institutional Futures hurdle: h_min >= 15.0 bps
+        min_spot_hurdle_bps: float = 150.0,  # Institutional Spot hurdle: h_min >= 150.0 bps
     ) -> None:
         self.default_taker_fee_pct = default_taker_fee_pct
         self.futures_taker_fee_bps = futures_taker_fee_bps
@@ -64,6 +65,7 @@ class CostModeler:
         self.min_expected_move_pct = min_expected_move_pct
         self.impact_coefficient = impact_coefficient
         self.min_ev_hurdle_bps = min_ev_hurdle_bps
+        self.min_spot_hurdle_bps = min_spot_hurdle_bps
 
     def evaluate_cost(
         self,

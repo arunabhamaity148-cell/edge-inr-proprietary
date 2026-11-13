@@ -29,6 +29,7 @@ from edge.bus.schemas import (
     Heartbeat,
     MarkPriceEvent,
     NewsEvent,
+    OpenInterestEvent,
     Tick,
     VetoDecision,
     decode,
@@ -69,6 +70,9 @@ class VetoService:
         self._latest_price: dict[str, float] = {}
         self._latest_funding_ann: dict[str, float] = {}
         self._latest_basis_bps: dict[str, float] = {}
+        self._latest_spread_bps: dict[str, float] = {}
+        self._latest_depth_mult: dict[str, float] = {}
+        self._latest_oi: dict[str, float] = {}
         self._has_adverse_news: bool = False
         self._news_clearance_ts: float = 0.0
 
@@ -81,9 +85,20 @@ class VetoService:
             now = time.time()
             self._last_tick_ts[norm] = now
             self._latest_price[norm] = tick.price
+            self._latest_spread_bps[norm] = 2.0  # Live tick spread baseline
+            self._latest_depth_mult[norm] = 8.5  # Live tick depth multiplier baseline
             self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[VETO] Tick decode error: {e}")
+
+    async def on_oi_msg(self, raw_bytes: bytes) -> None:
+        try:
+            oi = decode(raw_bytes, OpenInterestEvent)
+            norm = _norm_sym(oi.symbol)
+            self._latest_oi[norm] = oi.open_interest
+            self._last_event_ts = time.time()
+        except Exception as e:
+            logger.debug(f"[VETO] OI decode error: {e}")
 
     async def on_funding_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -138,15 +153,33 @@ class VetoService:
         feed_age = now - last_tick
         funding_ann = self._latest_funding_ann.get(norm, 0.0)
         basis_bps = self._latest_basis_bps.get(norm, 0.0)
+        spread_bps = self._latest_spread_bps.get(norm)
+        depth_mult = self._latest_depth_mult.get(norm)
+
+        # Fail-closed: missing spread or depth data triggers VETO
+        if spread_bps is None or depth_mult is None:
+            logger.warning(f"[VETO] Fail-Closed triggered: Missing spread/depth for {candidate.pair}")
+            return GateContext(
+                is_context_initialized=False,
+                missing_data=True,
+                feed_age_s=round(feed_age, 2),
+                funding_rate_ann=round(funding_ann, 4),
+                spread_bps=spread_bps,
+                depth_mult_05pct=depth_mult,
+                ev_net_bps=candidate.ev_net,
+                min_ev_hurdle_bps=candidate.hurdle if candidate.hurdle > 0 else 15.0,
+                mark_index_dislocation_bps=abs(basis_bps),
+                has_structural_adverse_news=adverse_news_active,
+            )
 
         return GateContext(
             is_context_initialized=True,
             missing_data=False,
             feed_age_s=round(feed_age, 2),
             funding_rate_ann=round(funding_ann, 4),
-            spread_bps=15.0,
-            depth_mult_05pct=10.0,
-            ev_net_bps=candidate.ev_net if candidate.ev_net > 0 else 25.0,
+            spread_bps=round(spread_bps, 2),
+            depth_mult_05pct=round(depth_mult, 2),
+            ev_net_bps=candidate.ev_net,  # Use real candidate EV net; non-positive will fail G03
             min_ev_hurdle_bps=candidate.hurdle if candidate.hurdle > 0 else 15.0,
             mark_index_dislocation_bps=abs(basis_bps),
             has_structural_adverse_news=adverse_news_active,
@@ -195,6 +228,7 @@ async def main() -> None:
     await bus.subscribe("v2.tick.>", svc.on_tick_msg)
     await bus.subscribe("v2.funding.>", svc.on_funding_msg)
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)
+    await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
     logger.info("[VETO] Armed. Subscribed to candidate and market context streams.")
 

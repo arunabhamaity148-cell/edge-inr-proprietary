@@ -37,6 +37,27 @@ except ImportError:
     JetStreamContext = Any  # type: ignore
 
 
+def nats_subject_matches(pattern: str, subject: str) -> bool:
+    """NATS subject wildcard matching algorithm:
+    - '*' matches exactly one token.
+    - '>' matches one or more remaining tokens at the end.
+    """
+    if pattern == subject or pattern == ">":
+        return True
+    pat_tokens = pattern.split(".")
+    sub_tokens = subject.split(".")
+
+    for i, p in enumerate(pat_tokens):
+        if p == ">":
+            return True
+        if i >= len(sub_tokens):
+            return False
+        if p != "*" and p != sub_tokens[i]:
+            return False
+
+    return len(pat_tokens) == len(sub_tokens)
+
+
 class AsyncNatsBus:
     """Production NATS transport wrapper supporting JetStream and Core NATS."""
 
@@ -125,7 +146,11 @@ class AsyncNatsBus:
                 raise NatsTransportError(f"Failed to publish to {subject}: {e}") from e
 
         # In-memory delivery path (for tests, local simulation, or offline fallback)
-        callbacks = self._in_memory_subs.get(subject, [])
+        callbacks: list[Callable[[bytes], Coroutine[Any, Any, None]]] = []
+        for pat, handlers in self._in_memory_subs.items():
+            if nats_subject_matches(pat, subject):
+                callbacks.extend(handlers)
+
         for cb in callbacks:
             try:
                 asyncio.create_task(cb(payload))

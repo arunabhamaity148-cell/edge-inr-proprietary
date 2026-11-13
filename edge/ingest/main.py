@@ -14,12 +14,13 @@ except (ImportError, RuntimeError, AttributeError):
     pass  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import Bar, FundingEvent, Heartbeat, LiquidationEvent, MarkPriceEvent, Tick
+from edge.bus.schemas import Bar, FundingEvent, Heartbeat, LiquidationEvent, MarkPriceEvent, OpenInterestEvent, Tick
 from edge.bus.subjects import (
     SUBJECT_HEALTH_BEAT,
     SUBJECT_V2_FUNDING_PREFIX,
     SUBJECT_V2_LIQ_PREFIX,
     SUBJECT_V2_MARK_PREFIX,
+    SUBJECT_V2_OI_PREFIX,
     SUBJECT_V2_TICK_PREFIX,
 )
 from edge.common.logger import get_rss_kb, setup_logger
@@ -99,6 +100,16 @@ async def main() -> None:
         except Exception as exc:
             logger.debug(f"[INGEST] Failed to publish liquidation {subject}: {exc}")
 
+    async def on_oi(oi: OpenInterestEvent) -> None:
+        nonlocal last_event_ts
+        last_event_ts = time.time()
+        norm = _norm_sym(oi.symbol)
+        subject = f"{SUBJECT_V2_OI_PREFIX}{oi.venue}.{norm}"
+        try:
+            await bus.publish(subject, oi)
+        except Exception as exc:
+            logger.debug(f"[INGEST] Failed to publish open interest {subject}: {exc}")
+
     binance_symbols = cfg.binance.symbols if hasattr(cfg.binance, "symbols") and cfg.binance.symbols else ["BTCUSDT", "ETHUSDT"]
     binance_feed = BinanceFeed(
         symbols=binance_symbols,
@@ -108,6 +119,7 @@ async def main() -> None:
         on_mark_cb=on_mark,
         on_funding_cb=on_funding,
         on_liq_cb=on_liq,
+        on_oi_cb=on_oi,
         mock_mode=(cfg.env == "test"),
     )
 
