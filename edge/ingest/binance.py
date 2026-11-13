@@ -7,6 +7,9 @@ Blueprint §1.5 & Institutional Forensic Upgrade:
 - Axiom A3: Stale mask on any sequence break (never forward-fill or interpolate).
 - Real funding rate (r), index price (i), and mark price (p) extraction.
 - Mock playback mode for offline/sandboxed execution.
+- 24-hour connection rotation and proper ping/pong heartbeat enforcement.
+- Exponential backoff with jitter on reconnections.
+- Supervised concurrency isolating stream failures.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import time
 from typing import Any, Callable, Coroutine
 import websockets
@@ -29,7 +33,7 @@ class BinanceFeed:
 
     BASE_PUBLIC_WS_URL = "wss://fstream.binance.com/public/stream"
     BASE_MARKET_WS_URL = "wss://fstream.binance.com/market/stream"
-    BASE_COMBINED_WS_URL = "wss://fstream.binance.com/stream"
+    MAX_CONNECTION_LIFETIME: float = 24 * 3600.0  # 24h Binance connection rotation limit
 
     def __init__(
         self,
@@ -61,6 +65,7 @@ class BinanceFeed:
         self._last_u: dict[str, int] = {}
         self._stale_until: float = 0.0
         self._running: bool = False
+        self._tasks: list[asyncio.Task[Any]] = []
 
     @staticmethod
     def _normalize_symbol(sym: str) -> str:
@@ -73,6 +78,10 @@ class BinanceFeed:
     @property
     def is_stale(self) -> bool:
         return time.time() < self._stale_until
+
+    def reset_sequence_state(self) -> None:
+        """Reset sequence tracking dictionary on reconnect to prevent false gap alarms."""
+        self._last_u.clear()
 
     def build_public_stream_url(self) -> str:
         """Streams for /public: depth20@100ms for each symbol."""
@@ -88,17 +97,6 @@ class BinanceFeed:
             streams.append(f"{sym}@markPrice@1s")
         streams.append("!forceOrder@arr")
         return f"{self.BASE_MARKET_WS_URL}?streams={'/'.join(streams)}"
-
-    def build_combined_stream_url(self) -> str:
-        """Single fallback combined stream."""
-        streams: list[str] = []
-        for sym in self.symbols:
-            for tf in self.timeframes:
-                streams.append(f"{sym}@kline_{tf}")
-            streams.append(f"{sym}@depth20@100ms")
-            streams.append(f"{sym}@markPrice@1s")
-        streams.append("!forceOrder@arr")
-        return f"{self.BASE_COMBINED_WS_URL}?streams={'/'.join(streams)}"
 
     @fail_closed(default_return=None)
     async def process_message(self, raw_msg: str) -> None:
@@ -219,22 +217,52 @@ class BinanceFeed:
                 await self.on_liq_cb(liq_event)
 
     async def _stream_loop(self, url: str, name: str) -> None:
-        """Resilient connection loop for a specific WebSocket stream endpoint."""
+        """Resilient connection loop for a specific WebSocket stream endpoint with 24h rotation and backoff."""
+        backoff_base = 1.0
+        backoff_max = 60.0
+        backoff_factor = 2.0
+        current_backoff = backoff_base
+
         while self._running:
+            # Reset sequence tracking dictionary on reconnect to prevent false gap alarms
+            self.reset_sequence_state()
             try:
                 logger.info(f"[BINANCE_FEED:{name}] Connecting to {url}...")
-                async with websockets.connect(url, ping_interval=20, ping_timeout=10) as ws:
+                connected_at = time.time()
+                async with websockets.connect(
+                    url,
+                    ping_interval=20,
+                    ping_timeout=10,
+                    close_timeout=10,
+                ) as ws:
                     logger.info(f"[BINANCE_FEED:{name}] WebSocket connected.")
+                    # Reset backoff on successful connection
+                    current_backoff = backoff_base
+
                     async for message in ws:
                         if not self._running:
+                            break
+                        # 24-hour proactive connection rotation
+                        if time.time() - connected_at >= self.MAX_CONNECTION_LIFETIME:
+                            logger.info(
+                                f"[BINANCE_FEED:{name}] 24h connection limit reached "
+                                f"({self.MAX_CONNECTION_LIFETIME}s). Gracefully rotating WebSocket connection..."
+                            )
                             break
                         await self.process_message(str(message))
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.warning(f"[BINANCE_FEED:{name}] Connection error: {e}. Reconnecting in 5s...")
+                # Exponential backoff with jitter (base=1s, max=60s)
+                jitter = random.uniform(0.0, 1.0)
+                sleep_duration = min(backoff_max, current_backoff + jitter)
+                logger.warning(
+                    f"[BINANCE_FEED:{name}] Connection error: {e}. "
+                    f"Reconnecting in {sleep_duration:.2f}s (backoff={current_backoff:.1f}s, max={backoff_max}s)..."
+                )
                 self._stale_until = time.time() + 60.0
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(sleep_duration)
+                current_backoff = min(backoff_max, current_backoff * backoff_factor)
 
     async def _poll_open_interest_loop(self) -> None:
         """Poll Binance Futures REST open interest (/fapi/v1/openInterest) every 60s."""
@@ -285,7 +313,7 @@ class BinanceFeed:
             await asyncio.sleep(60.0)
 
     async def run(self) -> None:
-        """Main connection runner running market and public streams in parallel."""
+        """Main connection runner running market and public streams in parallel with supervised exception isolation."""
         self._running = True
 
         if self.mock_mode:
@@ -319,13 +347,50 @@ class BinanceFeed:
         public_url = self.build_public_stream_url()
         market_url = self.build_market_stream_url()
 
-        # Gather public, market stream listeners, and OI poller concurrently
-        await asyncio.gather(
-            self._stream_loop(public_url, "public"),
-            self._stream_loop(market_url, "market"),
-            self._poll_open_interest_loop(),
-            return_exceptions=True,
-        )
+        async def _supervised(coro_name: str, coro_fn: Callable[[], Coroutine[Any, Any, None]]) -> None:
+            """Supervised worker wrapper ensuring one stream crash does not kill sibling streams."""
+            while self._running:
+                try:
+                    await coro_fn()
+                    break
+                except asyncio.CancelledError:
+                    break
+                except Exception as ex:
+                    logger.error(
+                        f"[BINANCE_FEED] Supervised worker '{coro_name}' crashed unexpectedly: {ex}. "
+                        "Restarting worker...",
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(1.0)
+
+        tasks = [
+            asyncio.create_task(
+                _supervised("public_stream", lambda: self._stream_loop(public_url, "public")),
+                name="binance_public",
+            ),
+            asyncio.create_task(
+                _supervised("market_stream", lambda: self._stream_loop(market_url, "market")),
+                name="binance_market",
+            ),
+            asyncio.create_task(
+                _supervised("open_interest_poller", self._poll_open_interest_loop),
+                name="binance_oi",
+            ),
+        ]
+        self._tasks = tasks
+
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for task, res in zip(tasks, results):
+                if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                    logger.error(f"[BINANCE_FEED] Task {task.get_name()} completed with unhandled exception: {res}")
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
 
     def stop(self) -> None:
         self._running = False
+        for task in self._tasks:
+            if not task.done():
+                task.cancel()

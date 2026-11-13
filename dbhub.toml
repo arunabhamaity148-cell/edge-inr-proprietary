@@ -1,0 +1,3 @@
+[[sources]]
+id = "local_sqlite"
+dsn = "sqlite:///./data/edge.db"
