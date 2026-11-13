@@ -1,139 +1,162 @@
-# Document 09: Troubleshooting & Operations Runbook (Benglish)
+# 09_TROUBLESHOOTING.md — Operations Runbook & Failure Triage (Benglish)
 
-Ei document-e amra bujhbo VPS-e jodi kono service crash kore, internet slow hoy, ba bot uttor na dey, tobe kivabe `journalctl` log dekhe 2 minute-e problem solve korte hoy.
-
----
-
-## 1. Quick Emergency Triage Flowchart
-
-```
-Bot Telegram-e uttor dicche na?
-              │
-              ├── Step 1: VPS B-te AutoSSH Tunnel check koro
-              │   `sudo systemctl status nats-tunnel`
-              │   (Failed hole: `sudo systemctl restart nats-tunnel`)
-              │
-              ├── Step 2: VPS B-te Telegram Bot check koro
-              │   `sudo systemctl status edge-tg`
-              │   (Log dekho: `journalctl -u edge-tg -n 50 -f`)
-              │
-              └── Step 3: VPS A-te Ingestion & Core check koro
-                  `sudo systemctl status edge-ingest edge-features edge-strategist`
-```
+Ei document-e amra bujhbo VPS-e bot cholakale jodi kono problem hoy, kivabe ekjon professional DevOps engineer-er moto instant problem detect ar fix korbe.
 
 ---
 
-## 2. Most Useful `systemctl` & `journalctl` Commands
+## 1. Quick Emergency Diagnostic Checklist (Prothom 60 Second)
 
-### Live Log Dekhar Commands (`-f` mane live streaming):
+Jodi Telegram-e kono alert ashe ba mone hoy bot responsive na, prothome SSH diye VPS-e dhukhe ei 3-ti command chalao:
+
+### Step 1: Check Services Status
 ```bash
-# Telegram bot-er live log:
-journalctl -u edge-tg -n 50 -f
+# VPS A:
+sudo systemctl status edge-ingest edge-features edge-strategist
 
-# Veto engine-er log:
-journalctl -u edge-veto -n 50 -f
-
-# Core ingestion log (VPS A):
-journalctl -u edge-ingest -n 50 -f
-
-# AutoSSH NATS tunnel log (VPS B):
-journalctl -u nats-tunnel -n 50 -f
+# VPS B:
+sudo systemctl status nats-tunnel edge-gate edge-tracker edge-telegram
 ```
+- Shob service **`active (running)`** (Green) thaka chai.
+- Jodi kono service `failed` (Red) ba `inactive` thake, niche tar fix dewa ache.
 
-### Restart Commands:
+### Step 2: Check RAM Usage
 ```bash
-# Kono ekta specific service restart kora:
-sudo systemctl restart edge-tg
+free -h
+# Output example:
+#               total        used        free      shared  buff/cache   available
+# Mem:          960Mi       210Mi       520Mi       1.0Mi       230Mi       750Mi
+```
+- Used RAM jodi **< 300MB** hoy, shob normal ache.
+- Jodi Used RAM > 800MB hoy, swap memory fill hoye gele OOM freeze hote pare.
 
-# Shob Gate services ek sathe restart kora (VPS B):
-sudo systemctl restart nats-tunnel edge-news edge-veto edge-tg edge-watchdog
-
-# Shob Core services restart kora (VPS A):
-sudo systemctl restart edge-ingest edge-features edge-strategist
+### Step 3: Check NATS Connection (AutoSSH)
+```bash
+# VPS B theke run koro:
+nc -zv 127.0.0.1 4222
+# Result must say: Connection to 127.0.0.1 4222 port [tcp/*] succeeded!
 ```
 
 ---
 
-## 3. Top 5 Common Problems & Instant Fixes
+## 2. Common Scenarios & Instant Solutions (Troubleshooting Matrix)
 
-### Problem 1: `nats-tunnel` Inactive ba Port 4222 Connect Hocche Na
-- **Symptoms:** VPS B-r services log-e bolche `NATS connection refused` ba `Cannot connect to nats://127.0.0.1:4222`.
-- **Reason:** AutoSSH tunnel drop hoyeche ba VPS A-r NATS server restart hoyeche.
+### Scenario A: VPS B-te "NATS Tunnel Disconnected"
+- **Lokhon:** VPS B-r logs-e `nats: no servers available for connection` error dekhasche.
+- **Karon:** Oracle Cloud internal network reset hoye AutoSSH tunnel drop hoyeche.
 - **Fix:**
   ```bash
-  # VPS B-te run koro:
+  # VPS B-te AutoSSH restart koro:
   sudo systemctl restart nats-tunnel
+  
+  # Status verify koro:
   sudo systemctl status nats-tunnel
   ```
 
 ---
 
-### Problem 2: Memory Limit Exceeded / OOM Warning
-- **Symptoms:** Telegram-e Watchdog alert esheche: `OOM_WARNING: RSS > 240MB`.
-- **Reason:** Fixed memory buffer 85% cross korche.
+### Scenario B: Memory Alert (RAM > 250MB Soft Warning)
+- **Lokhon:** Telegram-e alert esheche: `⚠️ MEMORY WARNING: RSS 256MB > 250MB soft limit`.
+- **Karon:** Binance WS theke abnormal tick burst ba high volatility period-e buffer temporary barche.
 - **Fix:**
-  Watchdog automatically safe garbage collection kore ebong restart kore. Kintu tumi manual restart korte paro:
-  ```bash
-  sudo systemctl restart edge-ingest edge-features
-  ```
-
----
-
-### Problem 3: Telegram Bot `/status` Dile Uttor Dicche Na
-- **Symptoms:** Commands send korle Telegram bot theke kono reply ashe na.
-- **Reason:** `edge-tg` service crash koreche ba token invalid.
-- **Fix:**
-  ```bash
-  # Log check koro:
-  journalctl -u edge-tg -n 30 --no-pager
-
-  # Jodi bondho thake, restart koro:
-  sudo systemctl restart edge-tg
-  ```
-
----
-
-### Problem 4: `G0_FEED_STALE` Veto Alert Ashche
-- **Symptoms:** Veto log-e dekhache `G0_FEED_STALE_65.2S`.
-- **Reason:** Binance ba CoinDCX WebSocket theke data 60 seconds-er besi deri kore asche (internet drop ba geo-block).
-- **Fix:**
-  1. VPS A-te giye `edge-ingest` log dekho:
+  1. SNIPER v2 er `MemoryManager` automatic background-e `gc.collect(0)` chalay buffer release korbe.
+  2. Tumi chaile manual GC flush korte paro service restart na korei:
+     `kill -USR1 <pid>` (triggers emergency GC collect).
+  3. Kono karone jodi RAM 280MB chharie jaay, clean restart koro:
      ```bash
-     journalctl -u edge-ingest -n 30 -f
+     sudo systemctl restart edge-ingest edge-features
      ```
-  2. Exchange connection reconnect hocche kina dekho. Normal case-e 15-30s-e automatic reconnect hoye jaay.
 
 ---
 
-### Problem 5: Database Locked Error
-- **Symptoms:** Log-e bolche `sqlite3.OperationalError: database is locked`.
-- **Reason:** Multiple processes non-WAL mode-e access korar cheshta korche.
+### Scenario C: "Data Stale (> 3.0s)" ba Feed Disconnect
+- **Lokhon:** Strategist logs-e `G15_STALE_FEED: Binance tick age 4.2s > 3.0s` dekhiye trade veto korche.
+- **Karon:** Binance WebSocket connection silent freeze hoye geche ba internet packet loss hocche.
 - **Fix:**
-  Amader database WAL mode-e configure kora ache. Jodi kokhono lock hoy:
+  1. A1 Feed Steward-er built-in auto-reconnect 10 second wait kore WS re-establish korbe.
+  2. Jodi 1 minute-eo fix na hoy:
+     ```bash
+     # VPS A-te Ingestion restart koro:
+     sudo systemctl restart edge-ingest
+     ```
+
+---
+
+### Scenario D: SQLite Database "database is locked"
+- **Lokhon:** Trade Tracker ba Gate engine-e `sqlite3.OperationalError: database is locked`.
+- **Karon:** Multiple process ekoi sathe `/var/lib/edge/edge.db`-te write korar cheshta korche.
+- **Fix:**
+  1. Amader database already `WAL` (Write-Ahead Logging) mode-e chole (`PRAGMA journal_mode=WAL;`), jate concurrent read-write crash na kore.
+  2. Kono dangling process check korte:
+     ```bash
+     sudo lsof /var/lib/edge/edge.db
+     ```
+  3. Proyojon hole Gate service restart koro:
+     ```bash
+     sudo systemctl restart edge-gate
+     ```
+
+---
+
+### Scenario E: Telegram Bot Not Responding
+- **Lokhon:** `/status` ba `/positions` type korle bot kono reply dicche na.
+- **Karon:** Telegram polling loop crash koreche ba Telegram API timeout hoyeche.
+- **Fix:**
   ```bash
-  # Check permissions:
-  sudo chown -R trader:trader /var/lib/edge
-  sudo chmod 755 /var/lib/edge
-  sudo chmod 644 /var/lib/edge/edge.db
+  # Logs check koro:
+  journalctl -u edge-telegram -n 50 --no-pager
+  
+  # Restart koro:
+  sudo systemctl restart edge-telegram
   ```
 
 ---
 
-## 4. Disaster Recovery (Full Reset & Clean Restart)
+## 3. Systemd Master Control Commands (Quick Copy-Paste)
 
-Jodi kokhono mone hoy je system purapuri hang hoye geche, ei sequence follow koro:
-
+### VPS A (Core Node):
 ```bash
-# --- VPS A (Core) ---
-sudo systemctl stop edge-ingest edge-features edge-strategist
-sudo systemctl start edge-ingest edge-features edge-strategist
-sudo systemctl status edge-ingest edge-features edge-strategist
+# Restart All Core:
+sudo systemctl restart edge-ingest edge-features edge-strategist
 
-# --- VPS B (Gate) ---
-sudo systemctl stop edge-news edge-veto edge-tg edge-watchdog nats-tunnel
-sudo systemctl start nats-tunnel
-sleep 3
-sudo systemctl start edge-news edge-veto edge-tg edge-watchdog
-sudo systemctl status nats-tunnel edge-news edge-veto edge-tg edge-watchdog
+# Stop All Core:
+sudo systemctl stop edge-ingest edge-features edge-strategist
+
+# View Ingestion Logs in real-time:
+journalctl -u edge-ingest -f
+
+# View Feature Engine Logs in real-time:
+journalctl -u edge-features -f
+
+# View Strategist Logs in real-time:
+journalctl -u edge-strategist -f
 ```
-Ei step follow korle system 100% fresh clean state-e fire ashe!
+
+### VPS B (Gate Node):
+```bash
+# Restart All Gate:
+sudo systemctl restart nats-tunnel edge-gate edge-tracker edge-telegram
+
+# Stop All Gate:
+sudo systemctl stop nats-tunnel edge-gate edge-tracker edge-telegram
+
+# View Veto Gate Logs in real-time:
+journalctl -u edge-gate -f
+
+# View Tracker Logs in real-time:
+journalctl -u edge-tracker -f
+
+# View Telegram Logs in real-time:
+journalctl -u edge-telegram -f
+```
+
+---
+
+## 4. Disaster Recovery & Zero-Loss Guarantee
+
+Jodi kono karone VPS poora crash kore ba reboot hoy:
+1. **Ubuntu Systemd Auto-Start:** Shob service `Restart=always` ebong `WantedBy=multi-user.target` diye configure kora. VPS reboot houar sathe sathe 15 second-er moddhe shob service automatically up hoye jabe!
+2. **Trade Recovery:** Open trades `/var/lib/edge/edge.db`-te SQLite disk storage-e safe thake. Reboot houar por `edge-tracker` database theke open positions read kore punoray Binance WebSocket-er sathe match kore tracking resume korbe.
+3. **No Phantom Orders:** Exchange-e Stop Loss order already boshe thake, tai server 10 minute bondho thakleo market adverse move korle exchange SL execute kore capital safe rakhbe!
+
+---
+*End of Documentation. For full overview, refer back to [README.md](file:///c:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/README.md).*

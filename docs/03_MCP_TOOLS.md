@@ -1,83 +1,108 @@
-# Document 03: Model Context Protocol (MCP) Tools (Benglish)
+# 03_MCP_TOOLS.md — Model Context Protocol (MCP) & Market Tools (Benglish)
 
-Ei document-e amra bujhbo **MCP (Model Context Protocol)** ki, keno eta AI trading-e eto revolutionary, ar amader bot-e `mcp-ccxt` ebong `mcp-news` kivabe kaaj kore.
-
----
-
-## 1. MCP Ki? (Sohoj Bhashay USB Port for AI!)
-
-Mone koro tomar kache ekta computer ache. Tumi mouse, keyboard, pendrive, ba webcam lagate chao. Tumi ki computer khule motherboard-e taar jholai koro?
-**Kokhono na!** Tumi shudhu ekta **USB Port**-e plug kore dao, ar shob instantly kaaj korte shuru kore!
-
-**MCP (Model Context Protocol) holo AI Agent-der jonno oi USB Port-er moto!**
-- Age ki hoto: Prottek AI script-er moddhe hazar hazar line exchange API, scraping code, ar custom library likhte hoto. Kono ekta API change hole pura bot venge jeto!
-- MCP ashate ki holo: AI Agent shudhu ekta standard protocol (MCP Server) er sathe kotha bole. Exchange theke data anar dorkar? `mcp-ccxt` call koro. News janar dorkar? `mcp-news` call koro.
-- Shob data ekta standard format-e clean bhabe agent-er kache chole ashe!
+Ei document-e amra bujhbo **MCP (Model Context Protocol)** ki, keno amra eta use korchi, ar amader system-e `mcp-ccxt` ebong `mcp-news` kivabe kaaj kore.
 
 ---
 
-## 2. The Golden Rule: Data Fetching YES, Order Execution NO!
+## 1. MCP (Model Context Protocol) Ki? (Sohoj Analogy)
 
-Amader architecture-e ekta khub strict security principle ache:
+Mone koro tomar kache ekta computer ache. Tumi chaile mouse, keyboard, pen-drive ba external hard disk lagate paro. Kintu ei shob device computer-e laganor jonno tomar alada alada port dorkar hoy na — shob kichu ektai **Standard USB Port** diye lege jaay!
 
-> [!IMPORTANT]
-> **MCP-ke shudhu READ-ONLY market data anar jonno use kora hoy (`fetch_ticker`, `fetch_order_book`, `fetch_news`).**
-> **MCP-r haate kokhono Order Execution ba Private Key dewa hoy na!**
-
-Keno amra MCP diye order execute kori na?
-1. **Zero Latency:** MCP JSON-RPC protocol ektu extra network overhead add kore. Market order ba limit entry-te microsecond timing lage, tai execution amader internal `edge/execution/engine.py` direct handle kore.
-2. **Absolute Security:** Kono external MCP tool compromise holeo tomar wallet theke 1 taka-o churi hote pare na! Private key kokhono MCP server-e thake na.
+**MCP (Model Context Protocol)** holo AI ar Trading Agent-er jonno thik oi **Standard USB Port**-er moto:
+- Exchange (Binance, Bybit), News sites, ba Databases-er alada alada bhasha ba API thakte pare.
+- MCP oi shob kichuke ekta standard protocol-e wrap kore dey.
+- Amader trading agents-ke bar bar alada alada exchange API likhte hoy na; tara shudhu MCP tool call kore!
 
 ---
 
-## 3. Tool 1: `mcp-ccxt` (Market Data Bridge)
+## 2. Keno Order Execution-e MCP Use Kora Hoy Na? (Axiom Check)
 
-- **File:** `edge/mcp/ccxt_client.py`
-- **Agent Owner:** Agent A1 (Feed Steward)
-- **Kaaj:** International exchange (Binance) ar Domestic exchange (CoinDCX) theke ultra-fast market snapshot pull kora.
+Eti ekta khub critical institutional rule:
+> **RULE:** MCP is used strictly for Market Data & News Reading. MCP is NEVER used for Order Execution.
 
-### Main Functions:
-1. `get_ticker(symbol, venue)`:
-   - Current price, best bid (highest buyer), best ask (lowest seller), 24h volume ane.
-   - **Timeout Guard:** Prottek call strictly `5.0` seconds timeout diye wrap kora. Exchange jodi 5s hang kore, instant timeout throw hoy ar data-ke `stale: True` mark kora hoy.
-2. `get_order_book(symbol, venue, limit=20)`:
-   - Order book-er top 20 bid ar ask depth pull kore.
-   - Imbalance calculate kore: $(Bid - Ask) / (Bid + Ask)$. Buyers beshi na sellers beshi ta instant dhore fele.
-3. `get_l3_snapshot(symbol, venue)`:
-   - Total bid notional ar ask notional evaluate kore dekhe je 0.5% price range-e koto Lakh INR-er liquidity ache.
+### Keno?
+1. **Latency (Goti):** MCP protocol thik data fetching-er jonno perfect, kintu order execution-e 10 millisecond-er late hole slippage bere jaay. Execution amader internal fast C++/Python engine direct exchange socket ba manual limit order diye kore.
+2. **Security (Fund Suraksha):** Amader MCP client-er kache kono exchange API Secret Key ba withdrawal permission thake na. Fole keo MCP hack korleo 1 poisha-o churi korte parbe na!
 
 ---
 
-## 4. Tool 2: `mcp-news` (Macro Context Bridge)
+## 3. Futures Data Tool: `mcp-ccxt` (`edge/mcp/ccxt_client.py`)
 
-- **File:** `edge/mcp/news_client.py`
-- **Agent Owner:** Agent A6 (Context Analyst)
-- **Kaaj:** Global macroeconomic calendar, institutional flow proxy, ar breaking news filter kora.
+Amader A1 Feed Steward `mcp-ccxt` client use kore Binance USDT-M Futures theke real-time institutional data fetch kore.
 
-### Main Functions:
-1. `is_macro_blackout_active(current_ts)`:
-   - High-impact events track kore:
-     - US Federal Reserve FOMC Interest Rate Decision
-     - US Core CPI (Inflation Print)
-     - RBI MPC Repo Rate Announcement
-   - Jodi dekhe je news release hote 20 minute baki ba release houar 20 minute hoyeche, tobe instant bolbe: `Macro blackout active: TRUE`! System kono notun trade nebe na.
-2. `get_fii_dii_flow_sentiment()`:
-   - Institutional equity & crypto-corridor liquidity flow check kore. Foreign Institutional Investors (FII) net buying korche na selling korche tar score dey.
-3. `classify_headline(headline, source)`:
-   - Breaking news headline scan kore deterministic regex diye 4-ti category-te divide kore:
-     - `structural_adverse` (Hack, Exploit, Insolvency, Exchange freeze) $\to$ **INSTANT VETO!**
-     - `structural_favorable` (ETF Approval, Sovereign reserve purchase)
-     - `directional` (Analyst upgrade/downgrade)
-     - `noise` (Twitter gossip, memes) $\to$ Ignored.
+### A. Futures Symbol Normalization
+Futures market-e symbol format spot-er theke alada hoy:
+- Spot format: `BTC/USDT`
+- Futures Perpetual format: `BTC/USDT:USDT` (Binance USDT-Margined Perpetual)
+
+Client automatically spot symbol-ke futures format-e normalize kore:
+```python
+def normalize_symbol(self, symbol: str) -> str:
+    s = symbol.upper()
+    if ":USDT" not in s and ("USDT" in s or "/" in s):
+        base = s.replace("/USDT", "").replace("USDT", "")
+        return f"{base}/USDT:USDT"
+    return s
+```
+
+### B. Core Futures Data Methods
+`edge/mcp/ccxt_client.py`-te 5-ti core futures method implement kora ache:
+
+1. **`get_mark_price(symbol)`:**
+   - Mark Price holo Binance-er calculated fair price ja manipulation-free.
+   - Futures liquidation ar profit calculation Mark Price diye hoy.
+2. **`get_funding_rate(symbol)`:**
+   - 8-ghontar funding rate fetch kore.
+   - Positive funding rate mane Longs pay Shorts; Negative funding rate mane Shorts pay Longs.
+3. **`get_open_interest(symbol)`:**
+   - Market-e koto dollar-er futures contracts open ache ta track kore.
+4. **`get_futures_state(symbol)`:**
+   - Ekshathe Mark Price, Index Price, Funding Rate, ar Open Interest ekta single unified `FuturesState` object-e return kore.
+5. **`get_order_book(symbol, limit=20)`:**
+   - Top 20 bid/ask depth fetch kore Order Book Imbalance (OBI) calculate korar jonno.
+
+### C. Fail-Safe Timeout Protection
+Exchange API kokhono network hang hoye jete pare. Tar jonno protek-ti call **5.0 second async timeout** diye ghera:
+```python
+async def get_funding_rate(self, symbol: str) -> Optional[float]:
+    try:
+        res = await asyncio.wait_for(
+            self.exchange.fetch_funding_rate(norm_symbol),
+            timeout=5.0  # Strict 5-second deadline!
+        )
+        return float(res["fundingRate"])
+    except asyncio.TimeoutError:
+        logger.error("mcp_ccxt_timeout", symbol=symbol)
+        return None  # Fail-closed!
+```
+Jodi Binance 5 second-e uttor na dey, client hang hoye boshe thakbe na, instant `None` return korbe ar Veto engine trade cancel kore debe!
 
 ---
 
-## 5. Fail-Forward Protocol (Tool Crash Hole Ki Hoy?)
+## 4. Context Tool: `mcp-news` (`edge/mcp/news_client.py`)
 
-Mone koro internet disconnect hoye gelo ba CoinDCX/Binance API temporarily down hoye gelo. Bot ki crash kore bondho hoye jabe?
-**NO!**
-Amader MCP client-e **Fail-Forward Protocol** ache:
-1. External exchange call fail korle, MCP client internal cache theke safe baseline quote return kore.
-2. Kintu sathe sathe `stale: True` flag on kore dey.
-3. Veto Gate G0 sei `stale: True` flag dekhe sathe sathe oi specific candidate-ke VETO kore block kore dey.
-4. System kokhono crash kore na, safe fail-closed obosthay wait kore!
+Amader A4 Veto Engine market-er breaking news check korar jonno `mcp-news` use kore.
+
+### News Scraping & Analysis Pipeline:
+1. **Headline Ingestion:** RSS feeds theke CoinDesk, CoinTelegraph, Decrypt theke latest headline scrape kore.
+2. **Keyword Sentiment Classifier:**
+   - **Severe Negative Keywords:** `hack`, `sec investigation`, `exploit`, `halt`, `insolvent`, `subpoena`, `ban`, `drain`.
+   - **Bullish Keywords:** `etf approval`, `institutional adoption`, `strategic reserve`, `partnership`.
+3. **Gate G03 / G11 Veto Action:**
+   - Jodi kono coin-er jonno severe negative news pawa jaay (e.g. SOL-er kono bridge exploit), tokhon `mcp-news` instant Veto trigger kore:
+     `VETO: Breaking adverse news detected within last 30 minutes.`
+
+---
+
+## 5. Summary Cheat Sheet
+
+| Feature | Spot Mode | SNIPER v2 Futures Mode |
+|---|---|---|
+| **Symbol Format** | `BTC/USDT` | `BTC/USDT:USDT` |
+| **Data Streams** | Ticker + OHLCV | Ticker + Mark + Index + OI + Funding + Depth |
+| **API Latency Guard** | 10.0s Timeout | **5.0s Strict Async Timeout** |
+| **Memory Buffer** | Unbounded list | **Ring Buffer `deque(maxlen=300)`** |
+| **Failure State** | Silent exception | **Fail-Closed `VETO` Trigger** |
+
+---
+*Next: Read [docs/04_TRADING_LOGIC.md](file:///c:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/docs/04_TRADING_LOGIC.md) to master the 14 Institutional Edges & 20 Veto Gates.*

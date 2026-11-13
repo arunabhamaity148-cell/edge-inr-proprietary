@@ -21,8 +21,13 @@ binance:
   ws_url: "wss://fstream.binance.com/ws"
   fapi_url: "https://fapi.binance.com"
   symbols:
-    - "BTCUSDT"
-    - "ETHUSDT"
+    - "BTC/USDT:USDT"
+    - "ETH/USDT:USDT"
+    - "SOL/USDT:USDT"
+    - "XRP/USDT:USDT"
+    - "DOGE/USDT:USDT"
+    - "LINK/USDT:USDT"
+    - "ADA/USDT:USDT"
   timeframes:
     - "1m"
     - "5m"
@@ -36,12 +41,12 @@ coindcx:
   ws_url: "wss://stream.coindcx.com"
   api_url: "https://api.coindcx.com"
   pairs:
+    - "B-BTC_USDT"
+    - "B-ETH_USDT"
+    - "B-SOL_USDT"
     - "BTCINR"
     - "ETHINR"
     - "USDTINR"
-    - "XRPINR"
-    - "SOLINR"
-    - "ADAINR"
   rate_limit_hz: 1.0
   stale_timeout_s: 60.0
 

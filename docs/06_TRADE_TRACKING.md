@@ -1,95 +1,117 @@
-# Document 06: Trade State Machine & Position Tracking (Benglish)
+# 06_TRADE_TRACKING.md — Trade Tracker v2 & Breakeven Mechanics (Benglish)
 
-Ei document-e amra bujhbo amader **Trade Tracker Agent (A8)** kivabe kaaj kore, ar kivabe eta prottekta active trade-ke monitor kore tomar capital $100\%$ safe rakhe.
-
----
-
-## 1. Tracker Agent (A8) Keno Eto Important?
-
-Onk trader entry toh ney, kintu tarpor ki hoy:
-- Market 2% profit-e jete jete abar ghure loss-e chole ashe!
-- Manush ghumie pore ba laptop bondho thake, ar market reverse kore capital udhiye dey!
-
-**Amader Tracker Agent (A8) kokhono ghumaay na!**
-- ETA 24 ghonta live ticker dekhte thake.
-- Ekbar signal Telegram-e fire hole, eta SQLite-e `ACTIVE` status-e register hoy.
-- Price jokhon-i Take Profit 1 (TP1) touch korbe, Tracker instant bot theke alert pathabe ebong **Stop Loss-ke Entry price-e tene nebe!**
+Ei document-e amra bujhbo amader **Trade Tracker v2** (`edge/tracker/state_machine.py`) kivabe trade shuru theke shesh porjonto track kore amader labh secure kore ebong capital protect kore.
 
 ---
 
-## 2. Complete Trade State Machine Lifecycle
+## 1. Trade Tracker-er Mul Uddeshya Ki?
+
+Onek trader ache jara trade neowar por screen-er samne boshe tension kore:
+- "Kokhono profit book korbo?"
+- "Abar price reverse korle ki hobe?"
+- "Profit dekhate dekhate trade loss-e chole gelo!"
+
+SNIPER v2 er Trade Tracker ei shob human psychological problem dur kore. Eta ekta **Automated Finite State Machine (FSM)** jeta 24 ghonta price monitor kore robot-er moto decisions ney:
+1. Entry fill confirm kore.
+2. Target 1 (TP1) hit hole **50% profit book** kore.
+3. Baki 50% position-er Stop-Loss-ke instant **Entry $\pm \epsilon$ (Breakeven)**-te niye jaay.
+4. Tarpor price jotoi reverse koruk, **trade-e 1 poisha-o loss hote pare na!**
+
+---
+
+## 2. Dual-Sided Futures Geometry (LONG vs SHORT)
+
+Futures trading-e LONG ar SHORT er price geometry ekdom ultopalta. Tracker v2 duto-i flawlessly handle kore:
+
+### A. LONG Position Geometry:
+- **Price Movement:** Amra asha kori price upore jabe.
+- **Entry Price:** e.g. $\$95,000$
+- **Target 1 (TP1):** $\$96,000$ ($> \text{Entry}$)
+- **Target 2 (TP2):** $\$97,500$ ($> \text{Entry}$)
+- **Initial Stop Loss:** $\$94,200$ ($< \text{Entry}$)
+- **Breakeven Shift:** Jokhon price $\$96,000$ hit kore, Stop Loss $\$94,200$ theke uthe **$\$95,020$** ($\text{Entry} + \epsilon$) hoye jaay!
+
+### B. SHORT Position Geometry:
+- **Price Movement:** Amra asha kori price niche porbe (Sell High, Buy Low).
+- **Entry Price:** e.g. $\$95,000$
+- **Target 1 (TP1):** $\$94,000$ ($< \text{Entry}$)
+- **Target 2 (TP2):** $\$92,500$ ($< \text{Entry}$)
+- **Initial Stop Loss:** $\$95,800$ ($> \text{Entry}$)
+- **Breakeven Shift:** Jokhon price $\$94,000$ hit kore, Stop Loss $\$95,800$ theke neme **$\$94,980$** ($\text{Entry} - \epsilon$) hoye jaay!
+
+---
+
+## 3. The Math Behind Breakeven Buffer ($\pm \epsilon$)
+
+Shadharon retail trader-ra Stop Loss-ke shudhu entry price-e rekhe dey ($SL = Entry$). Kintu eta ekta boro bhul!
+
+### Keno $SL = Entry$ Kharap?
+Exchange-e trading korle maker/taker fee ar funding fee thake. Tumi jodi exact Entry price-e exit koro, exchange fee kata jabe ebong trade-ta **net loss**-e shesh hobe!
+
+### The SNIPER v2 Epsilon Formula:
+Amra $\epsilon$ buffer use kori jate roundtrip fees ar slippage pura cover hoye jaay:
+$$\epsilon = \text{Entry Price} \times \left( \frac{\text{Roundtrip Fee Bps} + \text{Safety Buffer Bps}}{10000} \right)$$
+
+- **LONG Trade Breakeven SL:**
+  $$\text{New SL} = \text{Entry Price} + \epsilon$$
+  *(Price niche porleo thik Entry-r ektu upore exit hobe, fole fee bad diyeo tumi breakeven ba slight profit-e thakbe).*
+
+- **SHORT Trade Breakeven SL:**
+  $$\text{New SL} = \text{Entry Price} - \epsilon$$
+  *(Price upore uthleo thik Entry-r ektu niche buy back hobe, fee pura cover thakbe).*
+
+---
+
+## 4. The 4 States of the State Machine
+
+Trade Tracker-er ekta single trade 4-ti state-er moddhe diye jaay:
 
 ```
-           ┌──────────┐
-           │  ACTIVE  │
-           └────┬─────┘
-                │
-     ┌──────────┴──────────┐
-     │ Price <= SL         │ Price >= TP1 (+1.5R)
-     ▼                     ▼
-┌──────────┐         ┌───────────┐
-│  SL_HIT  │         │  TP1_HIT  │ ──► [GOLDEN SHIFT: Move SL to Breakeven (Entry)!]
-└──────────┘         └─────┬─────┘
- (Loss = -1.0R)            │
- (Closed)       ┌──────────┴──────────┐
-                │ Price <= Breakeven  │ Price >= TP2 (+3.0R)
-                ▼                     ▼
-          ┌──────────┐          ┌───────────┐
-          │  BE_HIT  │          │  TP2_HIT  │ ──► [ACTION: Trail SL to TP1 level]
-          └──────────┘          └─────┬─────┘
-          (0.0R Loss,                 │ Remaining 20% Trails 1H EMA20
-           Capital Safe)              ▼
-                                ┌───────────┐
-                                │ FULL_EXIT │
-                                └───────────┘
+    [PENDING]  -- (Limit price hit) --------> [FILLED]
+        |                                        |
+        | (Timeout / Cancelled)                  +-----> (Price hits SL) -----> [CLOSED (Loss)]
+        v                                        |
+    [CANCELLED]                                  v (Price hits TP1)
+                                             [TP1_HIT]  (50% closed, SL -> Entry +/- eps)
+                                                 |
+                                                 +-----> (Price hits TP2) ----> [CLOSED (Max Win)]
+                                                 |
+                                                 v (Price reverts to BE)
+                                             [CLOSED (Risk-Free BE)]
 ```
 
----
+### 1. State `PENDING`:
+- Signal generate houar por limit order book-e boshe ache.
+- Tracker Binance tick stream-er sathe match kore. Price limit cross korle state hoy `FILLED`.
 
-## 3. The 4 Main State Transitions
+### 2. State `FILLED`:
+- Active open position.
+- Tracker continuous Bid/Ask ar Mark Price check kore.
+- Jodi price Stop-Loss touch kore $\implies$ Position close, Telegram alert: `🔴 STOP LOSS HIT (-0.8%)`.
+- Jodi price TP1 touch kore $\implies$ State transitions to `TP1_HIT`.
 
-### Transition 1: ACTIVE $\to$ TP1_HIT (+1.5R Gain)
-- **Kokhono Hoy:** Price jokhon TP1 target touch kore.
-- **Bot Alert:** `🚀 TP1 HIT (+1.5R)! Book 50%. Move SL to Entry (Breakeven).`
-- **What Happens:**
-  1. Tumi position-er 50% profit book korbe.
-  2. Tracker local memory ar SQLite database-e Stop Loss-ke change kore **Entry Price (Breakeven)** kore dey.
-  3. **The Result:** Ei trade-e ar 1 paisa-o loss houar chance nei! Downside risk zero ($0.0\%$).
+### 3. State `TP1_HIT`:
+- **50% Profit Booked:** Half position execute hoye realized PnL ledger-e jog hoy.
+- **Stop-Loss Shift:** Instantly new Stop-Loss calculate hoy ($\text{Entry} \pm \epsilon$) ar database-e update hoy.
+- Telegram alert: `🎯 TP1 HIT (+1.05%)! Stop Loss moved to BREAKEVEN + eps. Free roll mode activated!`
 
-### Transition 2: TP1_HIT $\to$ BE_HIT (Breakeven Exit)
-- **Kokhono Hoy:** TP1 hit houar por jodi market sudden reverse kore abar entry price-e chole ashe.
-- **Bot Alert:** `🛡️ Breakeven Hit. Trade closed at 0R after TP1. Capital protected.`
-- **What Happens:**
-  1. Baki 50% position entry price-e (0 loss) close hoye jaay.
-  2. TP1-e je 50% profit book hoyechilo, seta tomar pocket-e theke gelo!
-  3. Net result: Market collapse korleo trade-ti overall profitable roilo!
-
-### Transition 3: TP1_HIT $\to$ TP2_HIT (+3.0R Gain)
-- **Kokhono Hoy:** Market jodi aro powerful momentum niye TP2 touch kore.
-- **Bot Alert:** `🔥 TP2 HIT (+3.0R)! Book 30%. Trail SL to TP1 level.`
-- **What Happens:**
-  1. Aro 30% position profit-e book kora hoy.
-  2. Stop Loss-ke aro upore tene **TP1-er level-e trail** kora hoy.
-  3. Baki 20% runner position 1H EMA20 trail kore chole joto khon trend cholbe.
-
-### Transition 4: ACTIVE $\to$ SL_HIT (-1.0R Risk Stop)
-- **Kokhono Hoy:** Trade neouar por jodi setup fail kore ar price direct initial Stop Loss touch kore.
-- **Bot Alert:** `🛑 SL HIT (-1.0R)! Trade closed. Manage your risk.`
-- **What Happens:**
-  1. Position immediately close hoye jaay.
-  2. Loss strictly capped at initial planned risk ($1\%$ equity).
-  3. Konodin account blow-up hoy na!
+### 4. State `CLOSED`:
+- Trade complete. SQLite database (`/var/lib/edge/edge.db`)-e final PnL, duration, ar fees write hoy.
 
 ---
 
-## 4. Mathematical Formula for R-Multiple (Zero-Division Safe)
+## 5. Reduce-Only Brackets in Futures (Accidental Flip Protection)
 
-R-multiple mane holo: Initial risk-er koto gun profit ba loss holo.
+Futures trading-e ekta classic dangerous bug holo **"Accidental Flipped Position"**:
+- Dhoro tumi 1 BTC LONG-e achho.
+- Tomar Stop Loss order holo 1 BTC SELL.
+- Tomar TP1 order holo 0.5 BTC SELL, TP2 holo 0.5 BTC SELL.
+- Jodi shob order ekoi sathe thake, kono glitch-e jodi shob sell order execute hoye jaay, tumi hotath kore 1 BTC SHORT hoye jabe!
 
-### LONG Trade Formula:
-$$R = \frac{P_{\text{current}} - P_{\text{entry}}}{P_{\text{entry}} - P_{\text{SL, initial}}}$$
+### Keno SNIPER v2-te Eta Impossible?
+Amader execution engine shob exit orders-ke **`reduce_only = True`** flags diye execute kore.
+- `reduce_only` order shudhu open position close korte pare; eta kokhono notun position open ba flip korte pare na.
+- Position zero hoye gele baki shob bracket orders automatic cancel hoye jaay!
 
-### SHORT Trade Formula:
-$$R = \frac{P_{\text{entry}} - P_{\text{current}}}{P_{\text{SL, initial}} - P_{\text{entry}}}$$
-
-- **Zero Division Guard:** Jodi kono karone $P_{\text{entry}} == P_{\text{SL}}$ hoy (risk distance zero), code ZeroDivisionError throw kore na, safe default `0.0R` return kore fail-closed hoye jaay!
+---
+*Next: Read [docs/07_MATH_AND_RISK.md](file:///c:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/docs/07_MATH_AND_RISK.md) to understand Position Sizing, Leverage Limits & EV Math.*

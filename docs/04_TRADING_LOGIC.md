@@ -1,92 +1,130 @@
-# Document 04: Trading Strategies & Veto Gates (Benglish)
+# 04_TRADING_LOGIC.md — 14 Quantitative Edges & 20 Veto Gates (Benglish)
 
-Ei document-e amra bujhbo amader 4-ti proprietary trading strategy (S1 theke S4) ki bhabe kaaj kore, ar 20-Gate Veto Security Layer (G0 theke G6) kivabe amader sob taka safe rakhe.
-
----
-
-## 1. Indian Crypto Tax Reality: Scalping Keno Banned?
-
-Onk beginner trader bhabe: "Ami din-e 50-ta scalping trade korbo, choto choto 0.3% profit nebo."
-Kintu India-te Crypto (VDA)-r upor 2022 theke je tax law ache, tar por scalping kora mane **direct suicide!**
-
-1. **31.2% Flat Tax:** Joto trade-e profit hobe, gross gain-er 31.2% government-ke tax dite hobe.
-2. **NO LOSS OFFSET (Crucial Rule):** Ekti trade-e ₹10,000 loss hole, ar onno trade-e ₹10,000 profit hole, income tax hishebe tumi 0 profit koro ni! Tumi ₹10,000 profit-er upor ₹3,120 tax debe, kintu losing trade-er ₹10,000 loss adjust korte parbe na!
-3. **1% TDS on every transaction:** Cash liquidity freeze thake.
-4. **Exchange Fee + Spread:** $\approx 0.50\%$ round trip.
-
-### Amader Solution: High-Conviction Swing & Reversion
-Amader system shudhu **1.5% theke 5.0%+ expected move** er swing/reversion trade-e entry ney. Shoptah-e matro 3 theke 8-ti solid trade hoy, kintu prottekta mathematically profitable!
+Ei document-e amra **SNIPER v2** er brain bujhbo:
+1. **14-ti Quantitative Institutional Edges (I1 theke I14)** ja profit opportunity toiri kore.
+2. **20-ti Hard Veto Gates (G01 theke G20) + 6-ti Soft Degraders** ja amader loss theke banchay.
 
 ---
 
-## 2. The 4 Proprietary Strategies (S1 - S4)
+## Part 1: The 14 Quantitative Institutional Edges (I1 to I14)
 
-### Strategy S1: BASIS-SNAP (INR Cross-Venue Premium Reversion)
-- **File:** `edge/strategies/s1_basis.py`
-- **Concept:** CoinDCX-e BTC/INR er dam Binance-er synthetic fair price ($\text{BTCUSDT} \times \text{USDTINR}$) theke onk shomoy local Indian retail demand ba fiat rail friction-er jonno deviate hoye jaay. Jokhon ei deviation extreme hoye jaay ($|z| \ge 2.0\sigma$), tokhon 6 theke 48 ghonta-r moddhe dam abar fair value-te fire ashe!
-- **LONG Setup:** CoinDCX-e BTC discount-e cholche (`premium_z <= -2.0`) AND Higher Timeframe 4H trend UP ache.
-- **SHORT Setup:** CoinDCX-e BTC high premium-e cholche (`premium_z >= +2.0`) AND 4H trend DOWN ache.
-- **Targets:** TP1 at 1.5R (50%), TP2 at 2.6R (30%). Stop loss 1.5x ATR.
+Tradition retail traders shudhu simple RSI ba MACD dekhe trade kore ebong 90% loss kore. Institutional quants market-er microstructure ar derivatives mechanics use kore trade kore. SNIPER v2-te amra 14-ti institutional edges 3-ti wave-e bhag korechi:
 
----
+### Wave 1: Derivatives Mechanics (Foundation)
+Derivatives market-e leverage thakar karone extreme imbalances toiri hoy:
 
-### Strategy S2: SWEEP-FAIL (Liquidity Grab + Displacement FVG)
-- **Concept:** Retail traders shobai ek jaigay Stop Loss lagay (previous day high ba low-er niche). Big institutions (whales) prothome ekta jhatka diye oi stop loss gulo hunt kore (liquidity grab), tarpor aggressive buying kore ekta Fair Value Gap (FVG) toiri kore.
-- **Trigger:**
-  1. Sweep Candle: Price pool-er baire jaay, kintu candle-er body pool-er bhetore close hoy (absorption wick). Volume high (RVOL > 1.5).
-  2. Next Candle: Displacement candle boro body niye reverse kore Fair Value Gap (FVG) banay.
-- **Entry:** FVG-r 50% discount retest-e Limit order.
-- **Stop Loss:** Sweep wick-er niche (strictly capped at 1.8% max risk).
-- **Targets:** TP1 1.5R (50%), TP2 3.0R (30%), TP3 trail runner.
+#### 1. I1: Funding Rate Fade (`compute_i1_funding_fade`)
+- **Concept:** Jokhon market-e shobai ek side-e bhorsha kore (e.g. shobai Long), Funding Rate extreme high hoye jaay (e.g. > +0.05% per 8h). Longs-der protek 8 ghontay bhari fee dite hoy. Ek somoy long positions liquidate ba close hote shuru kore ebong price reverse kore!
+- **Edge Rule:**
+  - Jodi 8h Funding Rate $> +0.03\%$ (extreme positive) $\implies$ **SHORT Signal** (Fade the over-leveraged longs).
+  - Jodi 8h Funding Rate $< -0.03\%$ (extreme negative) $\implies$ **LONG Signal** (Fade the over-leveraged shorts).
 
----
+#### 2. I2: Open Interest (OI) Quadrants (`compute_i2_oi_quadrant`)
+- **Concept:** Price movement-er shathe Open Interest (OI) barche na komche tar upor bhitti kore 4-ti regime toiri hoy:
+  1. **Long Buildup:** Price $\uparrow$, OI $\uparrow$ (Bullish trend strong).
+  2. **Short Buildup:** Price $\downarrow$, OI $\uparrow$ (Bearish trend strong).
+  3. **Long Liquidation / Squeeze:** Price $\downarrow$, OI $\downarrow$ (Longs being liquidated, bottom forming).
+  4. **Short Covering / Squeeze:** Price $\uparrow$, OI $\downarrow$ (Shorts being squeezed, top forming).
+- **Edge Rule:** Trend continuation ar squeeze reversal detect kore signal generate kora.
 
-### Strategy S3: COIL-RELEASE (Volatility Contraction Expansion)
-- **Concept:** Volatility cycle-e chole: Range compression $\to$ Explosive expansion. Jokhon 20-bar dhore Bollinger bandwidth bottom 15th percentile-e chole ashe (spring-er moto tight coil), tarpor ekta massive directional breakout ashe!
-- **Trigger:** 1H bar 20-bar coil range-er baire strong candle close hoy high volume (RVOL > 1.8) niye.
-- **Keno Perfect:** Bar already close hoye geche, tai human trader-er kono latency rush nei, aram-se 5-10 minute-e limit order bosano jaay.
-- **Targets:** TP1 = +1.0x coil range, TP2 = +2.0x coil range.
+#### 3. I3: Liquidation Cascade Exhaustion (`compute_i3_liquidation_cascade`)
+- **Concept:** Price jokhono ektana crash kore, hajaro trader-er liquidation trigger hoy. Liquidation engine market order mere price-ke temporary extreme under-priced kore dey. Cascade shesh holei market rubber band-er moto bounce back kore!
+- **Edge Rule:**
+  - Sudden OI drop $> 3\%$ in 5 mins + Mark Price z-score $<-2.5\sigma \implies$ **LONG Reversal (Bounce)**.
+  - Sudden OI drop $> 3\%$ in 5 mins + Mark Price z-score $>+2.5\sigma \implies$ **SHORT Reversal (Rejection)**.
 
----
-
-### Strategy S4: POSN-FADE (Leverage Crowding Fade)
-- **Concept:** Jokhon retail traders pagol-er moto high leverage long niye bose thake, funding rate extreme positive hoye jaay ($z \ge +2.0$) ebong Open Interest (OI) bariye feli. Kintu price upore uthte pare na! Tokhon ekta liquidation cascade trigger hoy ar price collapse kore.
-- **SHORT Trigger:** Funding rate $z \ge +2.0$ AND 4H Open Interest rising $\ge 5\%$ AND failed sweep of high.
-- **Targets:** Funding mean-revert kore neutral $\pm 0.5\sigma$-e, TP1 1.5R, TP2 3.0R.
+#### 4. I4: Spot-Perp Basis Mean Reversion (`compute_i4_basis_reversion`)
+- **Concept:** Basis $= \frac{\text{Perp Price} - \text{Spot Price}}{\text{Spot Price}}$.
+  Normal somoy perp ar spot price pray soman thake. Kintu mania ba panic-e basis extreme diverge kore.
+- **Edge Rule:** Basis $> +0.20\%$ hole Perp overvalued $\implies$ **SHORT Perp**. Basis $< -0.20\%$ hole Perp undervalued $\implies$ **LONG Perp**.
 
 ---
 
-## 3. The 20-Gate Veto Layer (G0 - G6)
+### Wave 2: Microstructure Alpha (Order Flow & Volatility)
 
-Strategist candidate signal emit korleo, Veto Engine pass na korle kono din signal Telegram-e asbe na!
+#### 5. I5: Order Book Imbalance (OBI) (`compute_i5_obi`)
+- **Concept:** Order book-er top 5 levels-e Bid volume ar Ask volume-er tulona:
+  $$\text{OBI} = \frac{\sum V_{\text{bid}} - \sum V_{\text{ask}}}{\sum V_{\text{bid}} + \sum V_{\text{ask}}}$$
+- **Edge Rule:** $\text{OBI} > +0.40$ hole buyers dominant; $\text{OBI} < -0.40$ hole sellers dominant.
 
-```
-Candidate Signal
-       │
-       ▼
-[ G0: Hard Kill Gate ] ── Fail? ──► HARD REJECT (Killswitch, Clock Skew, Stale Feed, Dead Agent)
-       │ Pass
-       ▼
-[ G1: Market State ]   ── Fail? ──► HARD REJECT (Extreme Vol >95th, BTC Crash >10%, Depeg >0.5%)
-       │ Pass
-       ▼
-[ G2: Venue & Rail ]   ── Fail? ──► HARD REJECT (Depth <6x notional, Spread >35 bps, Dead Zone)
-       │ Pass
-       ▼
-[ G3-G6: Penalty Ladder ] ── Apply Penalties (Crowded Funding, Unverified News)
-       │
-       ▼
-Calibrated Confidence >= 0.85?
-       ├── YES: FIRE_FULL (100% Size) ──► Telegram Broadcast
-       ├── 0.80 - 0.85: FIRE_HALF (50% Size) ──► Half Size Execution
-       └── < 0.80: REJECT / WATCHLIST ──► Log to SQLite veto_log
-```
+#### 6. I6: Trade Flow Imbalance & Toxic Flow (`compute_i6_trade_flow_imbalance`)
+- **Concept:** Aggressive market buy volume vs market sell volume track kore. Institutional "toxic" informed flow kon dike jacche ta detect kore.
 
-### Gate Details:
-- **G0 (Hard Kill):** Killswitch active kina, feed stale $>60\text{s}$ kina, clock skew $>1.5\text{s}$ kina, kono agent heartbeat dead kina, daily loss limit breached kina.
-- **G1 (Market State):** RVOL 95th percentile-er beshi kina, BTC 4H drawdown $>10\%$ kina, USDT depeg $>0.5\%$ kina.
-- **G2 (Venue & Rail):** Order book depth at least 6x target notional kina, bid-ask spread 35 bps-er beshi kina, dead-zone hours (11 PM - 4 AM IST) kina.
-- **G3 (Positioning):** Extreme funding crowding penalty.
-- **G4 (News):** Structural adverse news ba $\pm 20\text{m}$ macro blackout active kina.
-- **G5 (Portfolio):** Max 2 concurrent positions ar max 8 signals/week ceiling cross korche kina.
-- **G6 (Operational):** Human operator acknowledgment SLA breach kina.
+#### 7. I7: Liquidity Density & Slippage Asymmetry (`compute_i7_liquidity_density`)
+- **Concept:** Bid side ar Ask side-e depth koto thick ta mapay. Jodi bid side empty hoy, choto sell order-e price bhalo crash korbe.
+
+#### 8. I8: Multi-Timeframe Volatility Regime (`compute_i8_vol_regime`)
+- **Concept:** Garman-Klass ar Parkinson volatility use kore market regime categorize kora:
+  - `COMPRESSION`: Volatility squeeze (Breakout preparing).
+  - `EXPANSION`: Strong trend movement.
+  - `EXHAUSTION`: Climax move, mean-reversion preparing.
+
+#### 9. I9: Microstructure Fragility Indicator (MFI) (`compute_i9_fragility`)
+- **Concept:** High spread + Low depth = Fragile market. Ei shomoy trade kora hazardous. MFI high hole trade size automatic komano hoy.
+
+---
+
+### Wave 3: Cross-Asset & Meta-Layer
+
+#### 10. I10: Cross-Perp Funding Dispersion (`compute_i10_funding_dispersion`)
+- **Concept:** BTC, ETH, SOL-er moddhe funding rate divergence track kore outperforming ba underperforming asset khuje ber kora.
+
+#### 11. I11: Dynamic Funding-Carried Basis (`compute_i11_carried_basis`)
+- **Concept:** Basis ar 8h funding yield combine kore annualized carry rate calculate kora.
+
+#### 12. I12: Composite Institutional Edge Confidence (`compute_i12_composite_confidence`)
+- **Concept:** Shob active edges gulo-ke mathematically combine kore 0.0 theke 1.0 porjonto unified confidence score calculate kora.
+- **Rule:** Minimum 2-ti uncorrelated edges confirm na korle trade trigger hobe na.
+
+#### 13. I13: Asymmetric Target & Bracket Placement (`compute_i13_asymmetric_targets`)
+- **Concept:** Fixed percentage TP/SL use na kore ATR (Average True Range) ar liquidation cluster anusare TP1 (1.0x ATR), TP2 (2.0x ATR), ar SL (1.2x ATR) dynamically set kora.
+
+#### 14. I14: Adverse Selection Defense (`compute_i14_adverse_selection`)
+- **Concept:** Limit order fill houar por price immediate against-e jaowa theke protect kore.
+
+---
+
+## Part 2: The 20 Hard Veto Gates (G01 to G20)
+
+Trade approve korar age Veto Engine (`edge/veto/gates.py`) 20-ti gate check kore:
+
+| Gate | Name | Threshold | Description |
+|---|---|---|---|
+| **G01** | **Funding Against You** | FR > 0.03% (Long) / < -0.03% (Short) | Heavy funding fee jate na dite hoy. |
+| **G02** | **OI Collapse In Progress** | OI drop > 2.5% in 5m | Forced liquidation cascade-e entry nisedh. |
+| **G03** | **Adverse News Shock** | Severe negative headline < 30m | Breaking bad news thakle trade veto. |
+| **G04** | **Basis Dislocation Shock** | \|Basis\| > 0.40% | Abnormal spot-perp gap (Exchange glitch/panic). |
+| **G05** | **Order Book Toxicity (VPIN)** | VPIN > 0.70 | HFT toxic informed flow active thakle trade veto. |
+| **G06** | **Cascade In Progress** | Cumulative liq > $5M in 3m | Price waterfall cholakale chaku dhorar cheshta bondho. |
+| **G07** | **Liquidation Geometry Trap** | Distance to major liq wall < 0.5% | Liquidation magnet trap theke bacha. |
+| **G08** | **Negative / Sub-Hurdle EV** | $EV_{net} < 1.5$ bps | Khub choto labh-er trade reject. |
+| **G09** | **Excessive Funding Carry** | Carry > 30% of Gross Edge | Profit funding fee-te ure jabe emon trade veto. |
+| **G10** | **Bid-Ask Spread Blowout** | Spread > 5.0 bps | High spread-e entry tei loss hoy, tai reject. |
+| **G11** | **Macro Event Lockdown** | CPI / FOMC release $\pm 15$ mins | High volatility announcement time-e trade bandho. |
+| **G12** | **Maximum Correlation Cap** | Portfolio correlation > 0.75 | Ekoi direction-e BTC + ETH duto high trade bondho. |
+| **G13** | **Daily Loss Circuit Breaker** | Realized daily loss > 2.0% | Din-er max loss hit hole bot 24 ghonta sleep mode. |
+| **G14** | **System RAM Watchdog** | VPS RAM > 280MB | Memory safe limit cross korle new orders block. |
+| **G15** | **Data Staleness Trap** | Feed latency > 3.0 sec | Purono market data-te trade kora criminal. |
+| **G16** | **Agent Heartbeat Failure** | Any agent timeout > 15s | Kono sub-agent dead hole fail-closed lockout. |
+| **G17** | **Excessive Leverage Cap** | Effective Leverage $L_{eff} > 3.0$ | Gambler leverage strictly blocked. |
+| **G18** | **Zero / Negative Risk Distance**| TP $\le$ Entry or SL $\ge$ Entry (Long) | Mathematical sanity check on brackets. |
+| **G19** | **Market Fragility Shock** | MFI > 0.80 | Extreme thin book liquidity conditions. |
+| **G20** | **Duplicate Directional Exposure**| Existing open trade on same symbol | Over-concentration block. |
+
+---
+
+## Part 3: The 6 Soft Degraders (S1 to S6)
+
+Hard gate trade reject kore, kintu Soft Degrader trade reject kore na — borong position size 20% theke 50% komiye dey:
+
+| Degrader | Trigger Condition | Size Penalty |
+|---|---|---|
+| **S1: Mild Funding Drag** | Funding against position by 0.01% - 0.03% | Size $-25\%$ |
+| **S2: Moderate OBI Resistance**| OBI moderately opposing candidate side | Size $-20\%$ |
+| **S3: Elevated Volatility** | ATR > 85th percentile | Size $-30\%$ |
+| **S4: Spread Widening** | Spread between 2.5 bps and 5.0 bps | Size $-20\%$ |
+| **S5: Low Historical Sample** | Strategy sample size < 50 trades | Size $-35\%$ |
+| **S6: Weekend Thin Liquidity**| Saturday/Sunday Asian session hours | Size $-20\%$ |
+
+---
+*Next: Read [docs/05_SIGNAL_FLOW.md](file:///c:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/docs/05_SIGNAL_FLOW.md) to follow a live tick's path to Telegram.*

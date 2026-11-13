@@ -1,123 +1,106 @@
-# Document 02: The 9-Agent Cognitive Swarm Guide (Benglish)
+# 02_AGENTS_GUIDE.md — The 9 Cognitive Agents Explained (Benglish)
 
-Amader system-ti kono ektana boro gadhaguchhi script noy. Eta holo 9-ti autonomous, specialized AI agents-er ekta team!
-Jemon ekta boro investment bank-e alada alada lok alada kaaj kore (ekjon data dekhe, ekjon research kore, ekjon risk check kore), thik temon-i amader bot-e 9-ti Agent kaaj kore.
+SNIPER v2-te kaaj kono ekta single gigantic program kore na. Borong ekhane **9-ti specialized Cognitive Agents** ekshathe team hishebe kaaj kore. Protiti agent-er nirdisto responsibility ache ar tara NATS bus diye kotha bole.
+
+Ei document-e amra protiti agent (A0 theke A9) er kaaj, input, output, ar fail-safe bishoy gulo ekdom sohoje bujhbo.
 
 ---
 
-## 1. Quick Summary Table of All 9 Agents
+## Agent Overview Matrix
 
-| Agent ID | Agent-er Naam | Kothay Thake? | Main Kaaj Ki? |
+| Agent ID | Agent Name | Node | Primary Responsibility |
 |---|---|---|---|
-| **A0** | **Cognitive Orchestrator** | VPS B (Gate) | Shob agent-er network traffic control kore ar heartbeat monitor kore. |
-| **A1** | **Feed Steward** | VPS A (Core) | `mcp-ccxt` diye Binance & CoinDCX theke live tick ar order book data ane. |
-| **A2** | **Alpha Researcher** | VPS A (Core) | S1, S2, S3, S4 strategy scan kore profitable candidate signal khonje. |
-| **A4** | **Risk & Veto Architect** | VPS B (Gate) | 20-Gate security engine run kore dangerous trades reject kore. |
-| **A5** | **Cost Modeler & Execution** | VPS A (Core) | Slippage, spread, 1% TDS, ar 31.2% tax drag hisheb kore order execute kore. |
-| **A6** | **Context Analyst** | VPS B (Gate) | `mcp-news` diye US FOMC, CPI, RBI meeting, ar FII/DII flow check kore. |
-| **A7** | **SRE & Watchdog** | VPS B (Gate) | RAM memory monitor kore, lag check kore, crash hole alert dey. |
-| **A8** | **Ledger & Trade Tracker** | VPS B (Gate) | SQLite database maintain kore ar live price dekhe TP1, TP2, Breakeven track kore. |
-| **A9** | **Eval Curator** | VPS B (Gate) | Telegram signal card sundor kore sajay ar interactive buttons banay. |
+| **A0** | **Supervisor** | VPS B | System Health, Memory Watchdog (< 300MB), Agent Heartbeats monitor kora. |
+| **A1** | **Feed Steward** | VPS A | Binance USDT-M Futures theke Live Ticks, Mark Price, OI, ar Funding Rate ana. |
+| **A2** | **Feature Math** | VPS A | 14-ti Quantitative Institutional Edges (I1 to I14) continuously compute kora. |
+| **A3** | **Strategist** | VPS A | Edges combine kore high-conviction Candidate Signal toiri kora. |
+| **A4** | **Veto Engine** | VPS B | 20-ti Hard Gate ar 6-ti Soft Degrader diye signal scrutinize kora. |
+| **A5** | **Cost Model** | VPS B | Fees, Spread, Slippage, ar Funding Carry bad diye Net EV >= 1.5 bps verify kora. |
+| **A6** | **Dynamic Sizer** | VPS B | T1/T2/T3 Tier onushare safe position size ar leverage ($L_{eff} \le 3.0$) calculate kora. |
+| **A7** | **Paper Engine** | VPS B | Simulated limit order fills, slippage tracking, ar SQLite ledger maintain kora. |
+| **A8** | **Trade Tracker**| VPS B | LONG/SHORT position track kora, TP1 hit hole Breakeven $\pm\epsilon$ shift kora. |
+| **A9** | **Telegram Bot** | VPS B | Signal Cards pathano, `/status`, `/fill`, `/kill` commands handle kora. |
 
 ---
 
-## 2. A to Z Detailed Breakdown of Each Agent
+## 1. VPS A Agents (Core Intelligence)
 
-### Agent A0: Cognitive Orchestrator (The Air Traffic Controller)
-- **Role:** Central Traffic Controller.
-- **File:** `edge/bus/orchestrator.py`
-- **Ki Kaaj Kore:**
-  1. A0 holo system-er conductor. Eta dekhe je baki 8-ti agent shobai beche ache kina.
-  2. Prottek agent theke `edge.health.beat` topic-e heartbeat ashe.
-  3. **The 90-Second Rule (Fail-Closed):** Kono critical agent (jemon A1 feed ba A4 veto) jodi 90 seconds-er moddhe heartbeat na pathay, A0 sathe sathe system-ke `DEGRADED` mark kore dey ebong A4-ke alert kore sob signal block kore dey.
+### Agent A1: Feed Steward (`edge.ingest`)
+- **Kaaj:** Market-er real-time data ana.
+- **Data Source:** Binance USDT-M Futures (`mcp-ccxt` client er maddhome).
+- **Ki Ki Data Aane:**
+  - **Trades/Ticks:** Real-time transaction price & quantity (`v2.tick.>`).
+  - **Mark & Index Price:** Mark price liquidation ar funding settlement-er jonno lage (`v2.mark.>`).
+  - **Open Interest (OI):** Total open contracts in USD (`v2.oi.>`).
+  - **Funding Rate:** 8-hour funding rate percentage (`v2.funding.>`).
+- **Fail-Safe:** Jodi Binance theke data 3 second-er beshi stale hoy, Feed Steward automatic warning emit kore ar Strategist signal generate kora bondho kore dey.
 
----
+### Agent A2: Feature Math Engine (`edge.features`)
+- **Kaaj:** Pure math computation. Kono prediction ba guesswork nei.
+- **Calculations:**
+  - 14-ti Quantitative Edges (I1 Funding Fade, I2 OI Quadrants, I3 Cascades, I4 Basis, etc.).
+  - Microstructure features: Order Book Imbalance (OBI), Volume Synchronized Probability of Toxicity (VPIN), Realized Volatility.
+- **Fail-Safe:** Shob calculation strictly `numpy.float32` arrays-e hoy. Kono lookahead bias nei (shudhu closed bars ba real-time ring buffer use hoy). Denominator kokhono 0 hoy na (`max(val, 1e-9)`).
 
-### Agent A1: Feed Steward (The Market Data Ingestor)
-- **Role:** Live Data Collector.
-- **Files:** `edge/mcp/ccxt_client.py`, `edge/ingest/binance.py`, `edge/ingest/coindcx.py`
-- **Ki Kaaj Kore:**
-  1. Binance Futures WebSocket theke 1m, 5m, 15m, 1h candle, tick, funding rate, ar liquidation data pull kore.
-  2. CoinDCX theke BTCINR, ETHINR, USDTINR spot data pull kore.
-  3. **Staleness Guard:** Jodi dekhe data 60 seconds-er besi purono, sathe sathe oi data-ke `stale: True` tag kore dey jate kono purono price-e vul signal na toiri hoy.
-  4. Memory banchate shob data float32 format-e fixed 1000-candle ring buffer-e store kore (zero pandas, strict memory limit).
-
----
-
-### Agent A2: Alpha Researcher (The Quant Strategist)
-- **Role:** Quantitative Setup Scanner.
-- **Files:** `edge/strategies/` (`s1_basis.py`, `s2_sweep.py`, `s3_coil.py`, `s4_positioning.py`)
-- **Ki Kaaj Kore:**
-  1. Closed-bar data niye indicator calculate kore (EMA, RSI, ATR, VWAP). Kono unclosed live candle indicator-e use kore na (zero lookahead bias!).
-  2. 4-ti mathematical models (S1 theke S4) scan kore.
-  3. Jodi kono valid setup paowa jaay, tobe ~2 KB size-er ekta `Candidate` message toiri kore NATS bus-e pathiye dey.
+### Agent A3: Strategist (`edge.strategist`)
+- **Kaaj:** Alpha Signal Generation.
+- **Ki Kore:** A2-r calculate kora 14-ti Edge-er composite score dekhe. Jokhon minimum 2-ti uncorrelated edges confirm kore (e.g. Funding Fade + Liquidation Exhaustion), tokhon Strategist ekta **Candidate Signal** publish kore (`v2.signal`).
+- **Candidate Packet:**
+  - `symbol`: e.g. `BTC/USDT:USDT`
+  - `side`: `LONG` ba `SHORT`
+  - `entry_price`, `tp1`, `tp2`, `stop_loss`
+  - `confidence`: 0.0 theke 1.0
+  - `active_edges`: e.g. `["I1_FUNDING_FADE", "I3_LIQ_CASCADE"]`
 
 ---
 
-### Agent A4: Risk & Veto Architect (The Chief Risk Officer)
-- **Role:** The Gatekeeper & Veto Decision Maker.
-- **Files:** `edge/veto/gates.py`, `edge/veto/main.py`
-- **Ki Kaaj Kore:**
-  1. A2 theke candidate ashar por, A4 tar 20-Gate Veto Stack run kore.
-  2. G0 theke G6 gates check kore: Killswitch on ache kina, order book depth at least 6x ache kina, spread 35 bps-er beshi kina, BTC crash korche kina, macro news ache kina.
-  3. Calibrated Confidence calculate kore:
-     - $\ge 0.85$: `FIRE_FULL` (Full 100% size trade approved).
-     - $0.80 - 0.85$: `FIRE_HALF` (50% size approved).
-     - $< 0.80$: `VETO` (Trade instantly blocked).
+## 2. VPS B Agents (Gate, Risk & Execution)
+
+### Agent A0: Supervisor (`edge.supervisor`)
+- **Kaaj:** Amader 24x7 Digital Guard Dog.
+- **Monitoring Tasks:**
+  - **Heartbeats:** Shob agent-ke protiti 5-10 second por por heartbeat pathate hoy. Kono agent 15 second dead thakle Supervisor alert daak day.
+  - **RAM Watchdog:** Cross-platform RSS memory monitor kore. Soft alert at 280MB; Hard kill at 300MB.
+- **Fail-Safe:** Kono critical issue dekhle Supervisor instant NATS topic `v2.kill` trigger kore shob trading freeze kore dey.
+
+### Agent A4: Veto Engine (`edge.veto`)
+- **Kaaj:** Candidate reject kora!
+- **Philosophy:** Veto Engine-er kaaj trade approve kora noy, borong kharap trade reject kora. 100-ta signal ashle tar moddhe 90-ta signal Veto Engine reject kore dey!
+- **Checks:** 20 Hard Gates (G01 theke G20) + 6 Soft Degraders (S1 theke S6). (Details in `04_TRADING_LOGIC.md`).
+
+### Agent A5: Cost Model & EV Hurdle (`edge.execution.cost_model`)
+- **Kaaj:** Reality check for profit.
+- **Calculation:**
+  $$\text{EV}_{\text{net}} = \text{Gross Edge} - (\text{Fees} + \text{Spread} + \text{Slippage} + \text{Funding Carry})$$
+- **Rules:**
+  - $\text{EV}_{\text{net}} \ge 1.5\text{ bps}$ (Minimum hurdle).
+  - Funding carry bleed gross edge-er 30%-er beshi hote parbe na! Jodi funding carry 30% chhadie jaay, trade instant veto.
+
+### Agent A6: Dynamic Sizer (`edge.risk.sizing`)
+- **Kaaj:** Koto dollar-er trade hobe ta thik kora.
+- **Dynamic Tier System:**
+  - **Tier 1 (T1) Low Conviction:** $0.5\times$ base size, $1.0\times$ leverage (Cash mode).
+  - **Tier 2 (T2) Normal Conviction:** $1.0\times$ base size, $1.5\times$ leverage.
+  - **Tier 3 (T3) Maximum Conviction:** $1.5\times$ base size, $2.0\times - 3.0\times$ leverage.
+- **Absolute Rule:** Effective Leverage $L_{eff} \le 3.0$ maximum! Kono gambling leverage allowed noy.
+
+### Agent A7: Paper Execution Engine (`edge.execution.paper_engine`)
+- **Kaaj:** Paper trading simulator with institutional realism.
+- **Key Rules:**
+  - **Zero Market Orders:** Market order completely banned! Only passive limit orders.
+  - **Fill Reality:** Price touch korlei fill hoy na; price-ke limit price cross korte hoy (volume clearance).
+  - **Daily Loss Killswitch:** Din-e portfolio 2%-er beshi loss hole trading automatically shei din-er jonno bondho.
+
+### Agent A8: Trade Tracker v2 (`edge.tracker.state_machine`)
+- **Kaaj:** Open trades track kora.
+- **Dual-Sided Lifecycle:**
+  - **LONG:** Stop Loss entry-r niche, TP1/TP2 entry-r upore.
+  - **SHORT:** Stop Loss entry-r upore, TP1/TP2 entry-r niche.
+  - **Breakeven Shift:** TP1 hit houa matroi Stop-Loss Entry $\pm \epsilon$ buffer-e shift hoye jaay.
+
+### Agent A9: Telegram Steward (`edge.alert.telegram_bot`)
+- **Kaaj:** User interface.
+- **Action:** Telegram channel-e sundor structured **Signal Cards** pathay jar moddhe Entry, Targets, Stop Loss, Active Edges, ar Leverage lekha thake. User-er command (`/status`, `/fill`, `/kill`) execute kore.
 
 ---
-
-### Agent A5: Cost Modeler & Execution (The Financial Accountant)
-- **Role:** Friction & Execution Engine.
-- **Files:** `edge/execution/cost_model.py`, `edge/execution/engine.py`
-- **Ki Kaaj Kore:**
-  1. **Cost Modeler:** Signal fire korar age hisheb kore dekhe:
-     - Exchange Taker fee ($0.20\%$ per leg = $0.40\%$ total)
-     - Bid-Ask Spread cost (in bps)
-     - Square-root market impact ($\gamma \sqrt{\text{Size}/\text{ADV}}$)
-     - 1% Indian TDS (Section 194S)
-     - 31.2% VDA Profit Tax drag
-     Jodi dekhe sob khoroch baad diye Net EV positive na hoy ba move $< 1.5\%$ hoy, tobe signal reject kore dey!
-  2. **Execution Engine:** Default "paper" mode-e simulated fills execute kore. Strict rule: Market orders strictly prohibited (shudhu Limit IOC allowed).
-
----
-
-### Agent A6: Context Analyst (The Macro News Detective)
-- **Role:** Macro & News Intelligence.
-- **Files:** `edge/mcp/news_client.py`, `edge/news/harvester.py`, `edge/news/lexer.py`
-- **Ki Kaaj Kore:**
-  1. Economic calendar monitor kore (US FOMC rate, Core CPI, RBI MPC).
-  2. Blackout Window: Important news event-er $\pm 20$ minute age ar pore trading freeze kore.
-  3. Institutional FII/DII flow proxy check kore dekhe domestic liquidity kothay jacche.
-
----
-
-### Agent A7: SRE & Watchdog (The System Doctor)
-- **Role:** Site Reliability & Memory Guard.
-- **Files:** `edge/health/watchdog.py`, `edge/common/logger.py`
-- **Ki Kaaj Kore:**
-  1. Linux cgroup RSS memory monitor kore. Soft limit 240 MB, hard limit 320 MB.
-  2. Jodi kono process 85% memory exceed kore, watchdog degraded alert dey ebong safely restart kore jate VPS OOM kill na hoy.
-  3. System clock skew ($>1.5\text{s}$) ar network lag ($>500\text{ms}$) track kore.
-
----
-
-### Agent A8: Ledger & Trade Tracker (The Position Sentinel)
-- **Role:** Database & Live Trade Tracker.
-- **Files:** `edge/store/db.py`, `edge/tracker/state_machine.py`, `edge/tracker/tracker.py`
-- **Ki Kaaj Kore:**
-  1. SQLite database-e shob trade ar fill persist kore.
-  2. Fired trades-ke `ACTIVE` status-e live track kore.
-  3. **The Golden Shift:** Price TP1 hit korle automatically Stop Loss-ke Entry-te (Breakeven) tene ney! Trade 100% safe hoye jaay.
-  4. TP2 hit hole TP1 level-e SL trail kore dey.
-  5. Jodi price pullback kore Entry chue dey, trade `BE_HIT` (0.0R loss) hishebe safely close kore.
-
----
-
-### Agent A9: Eval Curator & Dispatcher (The Telegram Producer)
-- **Role:** Card Validation & Telegram Bot.
-- **Files:** `edge/tg/eval_curator.py`, `edge/tg/bot.py`
-- **Ki Kaaj Kore:**
-  1. A4 theke approved decision ashle, card format korar age geometrical sanity check kore (e.g. Long-e SL entry-r niche kina, TP entry-r upore kina).
-  2. Telegram-e pathanor jonno visual emoji tags, risk %, confidence score, ar interactive inline action buttons (`⚡ Confirm Fill`, `🚫 Cancel`, `❌ Emergency Close`) generate kore.
-  3. Human trader Telegram-e button click korle callback receive kore journal update kore.
+*Next: Read [docs/03_MCP_TOOLS.md](file:///c:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/docs/03_MCP_TOOLS.md) to understand Model Context Protocol & CCXT.*

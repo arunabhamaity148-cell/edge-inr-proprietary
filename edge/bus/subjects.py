@@ -19,9 +19,22 @@ SUBJECT_TRACKER_EVENT: Final[str] = "edge.tracker.event"
 SUBJECT_EXECUTION_ORDER: Final[str] = "edge.execution.order"
 SUBJECT_EXECUTION_FILL: Final[str] = "edge.execution.fill"
 
-# JetStream Configuration (Blueprint §1.6)
+# SNIPER v2 Futures Subject Topology (RESEARCH_AND_OPTIMIZATION_REPORT §4.1)
+SUBJECT_V2_TICK_PREFIX: Final[str] = "v2.tick."  # Core NATS, drop-on-overflow
+SUBJECT_V2_MARK_PREFIX: Final[str] = "v2.mark."  # Core NATS
+SUBJECT_V2_DEPTH_PREFIX: Final[str] = "v2.depth."  # Core NATS
+SUBJECT_V2_FEATURE_PREFIX: Final[str] = "v2.feature."  # Core NATS
+SUBJECT_V2_FUNDING_PREFIX: Final[str] = "v2.funding."  # JS durable
+SUBJECT_V2_OI_PREFIX: Final[str] = "v2.oi."  # JS durable
+SUBJECT_V2_LIQ_PREFIX: Final[str] = "v2.liq."  # JS durable
+SUBJECT_V2_SIGNAL: Final[str] = "v2.signal"  # JS durable
+SUBJECT_V2_VETO: Final[str] = "v2.veto"  # JS durable
+SUBJECT_V2_RISK_LEDGER: Final[str] = "v2.risk.ledger"  # JS durable
+SUBJECT_V2_TRADE_EVENT: Final[str] = "v2.trade.event"  # JS durable
+
+# JetStream Configuration (Blueprint §1.6 & §1.3)
 JETSTREAM_STREAM_NAME: Final[str] = "EDGE"
-JETSTREAM_SUBJECTS: Final[list[str]] = ["edge.>"]
+JETSTREAM_SUBJECTS: Final[list[str]] = ["edge.>", "v2.signal", "v2.veto", "v2.trade.event", "v2.risk.ledger", "v2.funding.>", "v2.oi.>", "v2.liq.>"]
 JETSTREAM_MAX_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MB cap
 JETSTREAM_MAX_AGE_DEFAULT_S: Final[int] = 86400  # 24 hours max age default
 
@@ -121,6 +134,38 @@ SUBJECT_MAP: Final[dict[str, SubjectMeta]] = {
         subscriber="A8:tracker, P8:tg.bot",
         jetstream=True,
         retention_s=604800,  # 7 days
+    ),
+    SUBJECT_V2_SIGNAL: SubjectMeta(
+        subject=SUBJECT_V2_SIGNAL,
+        description="v2 Futures Candidate signals emitted by A2",
+        publisher="A2:strategist",
+        subscriber="A4:veto",
+        jetstream=True,
+        retention_s=86400,
+    ),
+    SUBJECT_V2_VETO: SubjectMeta(
+        subject=SUBJECT_V2_VETO,
+        description="v2 Futures Veto decisions and audit Merkle hashes",
+        publisher="A4:veto",
+        subscriber="A9:tg, A7:watchdog",
+        jetstream=True,
+        retention_s=86400,
+    ),
+    SUBJECT_V2_TRADE_EVENT: SubjectMeta(
+        subject=SUBJECT_V2_TRADE_EVENT,
+        description="v2 Futures Trade state machine transitions",
+        publisher="A8:tracker",
+        subscriber="A9:tg, A0:orchestrator",
+        jetstream=True,
+        retention_s=604800,
+    ),
+    SUBJECT_V2_RISK_LEDGER: SubjectMeta(
+        subject=SUBJECT_V2_RISK_LEDGER,
+        description="v2 Portfolio risk ledger and sigma_d governor updates",
+        publisher="A0:orchestrator",
+        subscriber="A4:veto, A8:tracker",
+        jetstream=True,
+        retention_s=604800,
     ),
 }
 

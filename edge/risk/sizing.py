@@ -26,6 +26,18 @@ class SizingResult:
     rejection_reason: str = ""
 
 
+@dataclass(frozen=True)
+class FuturesSizingResult:
+    notional_usd: float
+    risk_usd: float
+    risk_pct: float
+    effective_leverage: float
+    exchange_leverage: int
+    tier: str
+    approved: bool
+    rejection_reason: str = ""
+
+
 class RiskManager:
     """Calculates mathematically safe position sizing and enforces circuit breakers."""
 
@@ -130,6 +142,83 @@ class RiskManager:
         if theta_drag <= 0:
             return 999.0  # Infinite coverage when zero carry drag
         return round(expected_gain_pct / theta_drag, 2)
+
+    def calculate_futures_tier_size(
+        self,
+        equity_usd: float,
+        entry_px: float,
+        sl_px: float,
+        confidence_c: float,
+        vol_20d_adv_usd: float = 50000000.0,
+        maintenance_margin_pct: float = 0.004,
+        k_liq_factor: float = 8.0,
+    ) -> FuturesSizingResult:
+        """SNIPER v2 Dynamic Tier Sizing for USDT-M Futures (§2.4 & §2.5).
+
+        T1: C >= 0.78 -> 0.60% base risk
+        T2: 0.68 - 0.78 -> 0.35% base risk
+        T3: 0.58 - 0.68 -> 0.20% base risk
+        C < 0.58 -> NO TRADE
+        """
+        if equity_usd <= 0 or entry_px <= 0 or sl_px <= 0:
+            return FuturesSizingResult(0.0, 0.0, 0.0, 0.0, 1, "NO_TRADE", False, "INVALID_INPUTS")
+
+        # 1. Tier determination
+        if confidence_c >= 0.78:
+            tier = "T1"
+            base_r = 0.0060  # 0.60%
+        elif confidence_c >= 0.68:
+            tier = "T2"
+            base_r = 0.0035  # 0.35%
+        elif confidence_c >= 0.58:
+            tier = "T3"
+            base_r = 0.0020  # 0.20%
+        else:
+            return FuturesSizingResult(0.0, 0.0, 0.0, 0.0, 1, "NO_TRADE", False, f"CONFIDENCE_BELOW_T3_{confidence_c:.3f}")
+
+        # 2. Consecutive loss derate (3 consecutive losses -> 0.5x size)
+        if self.consecutive_losses >= 3:
+            base_r *= 0.50
+
+        # 3. Stop distance
+        d_sl = abs(entry_px - sl_px) / entry_px
+        if d_sl < 0.002:
+            return FuturesSizingResult(0.0, 0.0, 0.0, 0.0, 1, tier, False, "STOP_LOSS_TOO_TIGHT")
+
+        # 4. Notional and effective leverage
+        # N = (r * Equity) / d_sl
+        raw_notional = (base_r * equity_usd) / d_sl
+        eff_leverage = raw_notional / equity_usd
+
+        # Hard cap: L_eff <= 3.0
+        if eff_leverage > 3.0:
+            raw_notional = equity_usd * 3.0
+            eff_leverage = 3.0
+            base_r = eff_leverage * d_sl
+
+        # 5. ADV 1% Liquidity Cap
+        adv_cap = 0.01 * vol_20d_adv_usd
+        final_notional = min(raw_notional, adv_cap)
+        final_eff_leverage = final_notional / equity_usd
+        final_risk_usd = final_notional * d_sl
+        final_risk_pct = final_risk_usd / equity_usd
+
+        # 6. Exchange leverage calculation ensuring liquidation distance >= k * d_sl
+        # L_exch <= 1 / (k * d_sl + mm)
+        denom = (k_liq_factor * d_sl) + maintenance_margin_pct
+        max_exch_leverage = max(1, int(1.0 / denom)) if denom > 0 else 1
+        safe_exch_leverage = min(10, max_exch_leverage)
+
+        return FuturesSizingResult(
+            notional_usd=round(final_notional, 2),
+            risk_usd=round(final_risk_usd, 2),
+            risk_pct=round(final_risk_pct, 4),
+            effective_leverage=round(final_eff_leverage, 2),
+            exchange_leverage=safe_exch_leverage,
+            tier=tier,
+            approved=True,
+            rejection_reason="",
+        )
 
     def record_trade_result(self, pnl_pct: float) -> None:
         """Update P&L trackers upon trade closure or human /fill ack."""

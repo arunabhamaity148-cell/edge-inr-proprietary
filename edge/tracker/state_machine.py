@@ -1,9 +1,9 @@
-"""A8 (Tracker Agent) - Trade State Machine.
+"""A8 (Tracker Agent) - SNIPER v2 Futures Trade State Machine.
 
-Implements the deterministic trade lifecycle:
-  ACTIVE -> TP1_HIT (SL moved to Breakeven) -> TP2_HIT
-  ACTIVE -> SL_HIT (-1.0R, Closed)
-  TP1_HIT -> BE_HIT (0.0R on remaining, Closed)
+Implements the deterministic futures trade lifecycle for both LONG and SHORT:
+  ACTIVE -> TP1_HIT (SL moved to Breakeven + epsilon) -> TP2_HIT
+  ACTIVE -> SL_HIT (-1.0R, Closed on risk stop)
+  TP1_HIT -> BE_HIT (Closed at Breakeven + epsilon, guaranteed green exit)
   ACTIVE / TP1_HIT -> EXPIRED / CANCELLED
 
 Zero division safety guaranteed on all R-multiple computations.
@@ -36,10 +36,12 @@ class TransitionResult:
     r_multiple: float
     alert_message: str
     is_terminal: bool
+    reduce_only_action: str = "NONE"  # "REDUCE_ONLY_LIMIT", "REDUCE_ONLY_STOP", "NONE"
+    bracket_level: float = 0.0
 
 
 class TradeStateMachine:
-    """Deterministic trade state transition evaluator."""
+    """Deterministic trade state transition evaluator for Futures."""
 
     @staticmethod
     def calculate_r_multiple(
@@ -64,7 +66,7 @@ class TradeStateMachine:
 
     @classmethod
     def evaluate_step(
-        self,
+        cls,
         direction: str,
         entry_price: float,
         initial_sl: float,
@@ -73,15 +75,15 @@ class TradeStateMachine:
         tp2: float,
         current_price: float,
         current_state: str = TradeState.ACTIVE.value,
+        epsilon: float = 0.0,  # Breakeven buffer (I13: fees + carry + 0.25*ATR)
     ) -> TransitionResult:
-        """Evaluate current market price against active trade levels.
+        """Evaluate current market price against active futures trade levels.
 
         Safe against zero division and invalid states.
         """
         dir_upper = direction.upper()
         cur_st = current_state.upper()
 
-        # Terminal states cannot transition further
         terminal_states = {
             TradeState.SL_HIT.value,
             TradeState.BE_HIT.value,
@@ -95,17 +97,18 @@ class TradeStateMachine:
                 new_state=cur_st,
                 current_price=current_price,
                 new_sl=current_sl,
-                r_multiple=self.calculate_r_multiple(dir_upper, entry_price, initial_sl, current_price),
+                r_multiple=cls.calculate_r_multiple(dir_upper, entry_price, initial_sl, current_price),
                 alert_message="Trade is in a terminal state.",
                 is_terminal=True,
+                reduce_only_action="NONE",
             )
 
-        r_mult = self.calculate_r_multiple(dir_upper, entry_price, initial_sl, current_price)
+        r_mult = cls.calculate_r_multiple(dir_upper, entry_price, initial_sl, current_price)
 
         # ---------------- LONG POSITION LOGIC ----------------
         if dir_upper == "LONG":
             if cur_st == TradeState.ACTIVE.value:
-                # Check Stop Loss first (Fail-Closed)
+                # 1. Stop loss check (Long SL is below entry)
                 if current_price <= current_sl:
                     return TransitionResult(
                         transitioned=True,
@@ -114,13 +117,14 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=-1.0,
-                        alert_message="🛑 SL HIT (-1.0R)! Trade closed. Manage your risk.",
+                        alert_message="🛑 SL HIT (-1.0R)! Trade closed on risk stop.",
                         is_terminal=True,
+                        reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
-                # Check Take Profit 1
+                # 2. Take profit 1 check
                 if current_price >= tp1:
-                    # Move SL to Entry (Breakeven) upon hitting TP1
-                    new_sl = entry_price
+                    # Move SL to Breakeven + epsilon
+                    new_sl = entry_price + epsilon
                     return TransitionResult(
                         transitioned=True,
                         prev_state=cur_st,
@@ -130,13 +134,15 @@ class TradeStateMachine:
                         r_multiple=max(1.0, r_mult),
                         alert_message=(
                             f"🚀 TP1 HIT (+{max(1.0, r_mult):.1f}R)! Book 50%. "
-                            f"Move SL to Entry {entry_price:,.2f} (Breakeven)."
+                            f"Move SL to Breakeven+ε {new_sl:,.2f}."
                         ),
                         is_terminal=False,
+                        reduce_only_action="REDUCE_ONLY_STOP",
+                        bracket_level=new_sl,
                     )
 
             elif cur_st == TradeState.TP1_HIT.value:
-                # In TP1_HIT state, current_sl is at entry_price (Breakeven)
+                # Current SL is at Breakeven + epsilon
                 if current_price <= current_sl:
                     return TransitionResult(
                         transitioned=True,
@@ -145,10 +151,11 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=0.0,
-                        alert_message="🛡️ Breakeven Hit. Trade closed at 0R after TP1. Capital protected.",
+                        alert_message="🛡️ Breakeven+ε Hit. Remainder closed at profit. Capital protected.",
                         is_terminal=True,
+                        reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
-                # Check Take Profit 2
+                # Take profit 2 check
                 if current_price >= tp2:
                     return TransitionResult(
                         transitioned=True,
@@ -156,16 +163,17 @@ class TradeStateMachine:
                         new_state=TradeState.TP2_HIT.value,
                         current_price=current_price,
                         new_sl=tp1,  # Trail SL to TP1 level
-                        r_multiple=max(2.5, r_mult),
+                        r_multiple=max(2.2, r_mult),
                         alert_message=(
-                            f"🔥 TP2 HIT (+{max(2.5, r_mult):.1f}R)! Book 30%. "
+                            f"🔥 TP2 HIT (+{max(2.2, r_mult):.1f}R)! Book 30%. "
                             f"Trail SL to TP1 level {tp1:,.2f}."
                         ),
                         is_terminal=False,
+                        reduce_only_action="REDUCE_ONLY_STOP",
+                        bracket_level=tp1,
                     )
 
             elif cur_st == TradeState.TP2_HIT.value:
-                # If price drops below trailed SL (TP1)
                 if current_price <= current_sl:
                     return TransitionResult(
                         transitioned=True,
@@ -176,12 +184,13 @@ class TradeStateMachine:
                         r_multiple=r_mult,
                         alert_message=f"🏁 Trailing Stop Triggered at {current_price:,.2f}. Trade fully closed.",
                         is_terminal=True,
+                        reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
 
         # ---------------- SHORT POSITION LOGIC ----------------
         elif dir_upper == "SHORT":
             if cur_st == TradeState.ACTIVE.value:
-                # Check Stop Loss first (Fail-Closed)
+                # 1. Stop loss check (Short SL is strictly ABOVE entry)
                 if current_price >= current_sl:
                     return TransitionResult(
                         transitioned=True,
@@ -190,13 +199,14 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=-1.0,
-                        alert_message="🛑 SL HIT (-1.0R)! Trade closed. Manage your risk.",
+                        alert_message="🛑 SL HIT (-1.0R)! Short closed on risk stop.",
                         is_terminal=True,
+                        reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
-                # Check Take Profit 1
+                # 2. Take profit 1 check (Short TP is strictly BELOW entry)
                 if current_price <= tp1:
-                    # Move SL to Entry (Breakeven) upon hitting TP1
-                    new_sl = entry_price
+                    # Move SL to Breakeven - epsilon
+                    new_sl = entry_price - epsilon
                     return TransitionResult(
                         transitioned=True,
                         prev_state=cur_st,
@@ -206,13 +216,15 @@ class TradeStateMachine:
                         r_multiple=max(1.0, r_mult),
                         alert_message=(
                             f"🚀 TP1 HIT (+{max(1.0, r_mult):.1f}R)! Book 50%. "
-                            f"Move SL to Entry {entry_price:,.2f} (Breakeven)."
+                            f"Move SL to Breakeven-ε {new_sl:,.2f}."
                         ),
                         is_terminal=False,
+                        reduce_only_action="REDUCE_ONLY_STOP",
+                        bracket_level=new_sl,
                     )
 
             elif cur_st == TradeState.TP1_HIT.value:
-                # In TP1_HIT state, current_sl is at entry_price (Breakeven)
+                # Current SL is at Breakeven - epsilon
                 if current_price >= current_sl:
                     return TransitionResult(
                         transitioned=True,
@@ -221,10 +233,11 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=0.0,
-                        alert_message="🛡️ Breakeven Hit. Trade closed at 0R after TP1. Capital protected.",
+                        alert_message="🛡️ Breakeven-ε Hit. Short remainder closed at profit. Capital protected.",
                         is_terminal=True,
+                        reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
-                # Check Take Profit 2
+                # Take profit 2 check
                 if current_price <= tp2:
                     return TransitionResult(
                         transitioned=True,
@@ -232,12 +245,14 @@ class TradeStateMachine:
                         new_state=TradeState.TP2_HIT.value,
                         current_price=current_price,
                         new_sl=tp1,  # Trail SL to TP1 level
-                        r_multiple=max(2.5, r_mult),
+                        r_multiple=max(2.2, r_mult),
                         alert_message=(
-                            f"🔥 TP2 HIT (+{max(2.5, r_mult):.1f}R)! Book 30%. "
+                            f"🔥 TP2 HIT (+{max(2.2, r_mult):.1f}R)! Book 30%. "
                             f"Trail SL to TP1 level {tp1:,.2f}."
                         ),
                         is_terminal=False,
+                        reduce_only_action="REDUCE_ONLY_STOP",
+                        bracket_level=tp1,
                     )
 
             elif cur_st == TradeState.TP2_HIT.value:
@@ -251,9 +266,9 @@ class TradeStateMachine:
                         r_multiple=r_mult,
                         alert_message=f"🏁 Trailing Stop Triggered at {current_price:,.2f}. Trade fully closed.",
                         is_terminal=True,
+                        reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
 
-        # No state transition occurred
         return TransitionResult(
             transitioned=False,
             prev_state=cur_st,
@@ -263,4 +278,5 @@ class TradeStateMachine:
             r_multiple=r_mult,
             alert_message="",
             is_terminal=False,
+            reduce_only_action="NONE",
         )

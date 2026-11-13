@@ -1,0 +1,424 @@
+"""SNIPER v2 Comprehensive Test Suite.
+
+Verifies:
+1. Futures Short & Long Trade State Machine (SL, TP1, TP2, Breakeven +/- epsilon, reduce-only).
+2. Institutional EV_net Hurdle (Section 2.6: fees, spread, slippage, carry, hurdle floor).
+3. 20-Gate Veto Stack (Funding against you, OI collapse, cascade in progress, liq geometry).
+4. Memory Management & Object Pooling (ObjectPool acquire, release, pre-allocation).
+5. Dynamic Tier Sizing (T1, T2, T3, <0.58 rejection, effective leverage cap <= 3.0).
+6. 14 Quantitative Edges (I1 through I14 mathematical verification).
+"""
+
+import pytest
+
+from edge.bus.schemas import Candidate, SubScores
+from edge.common.memory import ObjectPool, memory_manager
+from edge.config import EdgeConfig, RiskLimitsConfig
+from edge.execution.cost_model import CostModeler
+from edge.features.sniper_edges import (
+    calculate_i9_fragility,
+    calculate_i12_composite_confidence,
+    classify_i2_oi_quadrant,
+    classify_i8_vol_regime,
+    construct_i13_targets,
+    evaluate_i1_funding_fade,
+    evaluate_i3_liquidation_cascade,
+    evaluate_i4_basis_reversion,
+    evaluate_i5_fiat_premium,
+    evaluate_i6_sweep_pattern,
+    evaluate_i7_order_flow,
+    evaluate_i10_lead_lag,
+    evaluate_i11_seasonality,
+    evaluate_i14_adl_tilt,
+)
+from edge.risk.sizing import RiskManager
+from edge.tracker.state_machine import TradeStateMachine, TradeState
+from edge.veto.gates import GateContext, VetoEngine
+
+
+# =====================================================================
+# 1. Futures Short & Long State Machine Logic
+# =====================================================================
+
+def test_futures_short_lifecycle_and_be_epsilon():
+    """Verify Futures SHORT: SL is above entry, TP is below entry, Breakeven moves to Entry - epsilon."""
+    entry = 95000.0
+    sl = 96000.0  # Above entry for short
+    tp1 = 93500.0  # Below entry for short (+1.5R)
+    tp2 = 91700.0  # (+3.3R)
+    epsilon = 50.0  # $50 buffer below entry for guaranteed fee coverage
+
+    # Step 1: Active short hits TP1
+    res1 = TradeStateMachine.evaluate_step(
+        direction="SHORT",
+        entry_price=entry,
+        initial_sl=sl,
+        current_sl=sl,
+        tp1=tp1,
+        tp2=tp2,
+        current_price=93450.0,
+        current_state=TradeState.ACTIVE.value,
+        epsilon=epsilon,
+    )
+    assert res1.transitioned is True
+    assert res1.new_state == TradeState.TP1_HIT.value
+    # SL must move to Entry - epsilon (95000 - 50 = 94950)
+    assert res1.new_sl == (entry - epsilon)
+    assert res1.r_multiple >= 1.5
+    assert res1.reduce_only_action == "REDUCE_ONLY_STOP"
+
+    # Step 2: Price retraces back to 94950 -> Breakeven Hit
+    res2 = TradeStateMachine.evaluate_step(
+        direction="SHORT",
+        entry_price=entry,
+        initial_sl=sl,
+        current_sl=res1.new_sl,
+        tp1=tp1,
+        tp2=tp2,
+        current_price=94950.0,
+        current_state=TradeState.TP1_HIT.value,
+    )
+    assert res2.transitioned is True
+    assert res2.new_state == TradeState.BE_HIT.value
+    assert res2.is_terminal is True
+    assert res2.r_multiple == 0.0
+
+
+def test_futures_short_stop_loss_hit():
+    """Verify Futures SHORT stop loss triggers when price surges above SL."""
+    entry = 95000.0
+    sl = 96000.0
+    tp1 = 93500.0
+    tp2 = 91700.0
+
+    res = TradeStateMachine.evaluate_step(
+        direction="SHORT",
+        entry_price=entry,
+        initial_sl=sl,
+        current_sl=sl,
+        tp1=tp1,
+        tp2=tp2,
+        current_price=96050.0,  # Above SL
+        current_state=TradeState.ACTIVE.value,
+    )
+    assert res.transitioned is True
+    assert res.new_state == TradeState.SL_HIT.value
+    assert res.r_multiple == -1.0
+    assert res.is_terminal is True
+
+
+def test_futures_long_be_epsilon_shift():
+    """Verify Futures LONG moves SL to Entry + epsilon on TP1."""
+    entry = 95000.0
+    sl = 94000.0
+    tp1 = 96500.0
+    tp2 = 98000.0
+    epsilon = 50.0
+
+    res = TradeStateMachine.evaluate_step(
+        direction="LONG",
+        entry_price=entry,
+        initial_sl=sl,
+        current_sl=sl,
+        tp1=tp1,
+        tp2=tp2,
+        current_price=96550.0,
+        current_state=TradeState.ACTIVE.value,
+        epsilon=epsilon,
+    )
+    assert res.transitioned is True
+    assert res.new_state == TradeState.TP1_HIT.value
+    assert res.new_sl == (entry + epsilon)
+
+
+# =====================================================================
+# 2. Institutional EV_net Hurdle Math (§2.6)
+# =====================================================================
+
+def test_ev_hurdle_approval_and_rejection():
+    """Verify EV_net calculation: fees, slippage, carry, and h_min floor."""
+    cost_model = CostModeler(min_ev_hurdle_bps=1.5)
+
+    # 1. Viable trade: 60% win rate, 200 bps gain vs 100 bps loss, low carry
+    res_pass = cost_model.evaluate_futures_ev(
+        side="LONG",
+        entry_price=95000.0,
+        target_price=96900.0,  # +200 bps
+        stop_price=94050.0,  # -100 bps
+        win_prob=0.60,
+        funding_rate_8h=0.00005,  # 0.5 bps per 8h
+        expected_hold_h=8.0,
+        spread_bps=2.0,
+        notional_usd=10000.0,
+    )
+    assert res_pass.approved is True
+    assert res_pass.ev_net_bps >= 1.5
+
+    # 2. Rejection trade: target too small relative to fees and friction
+    res_fail = cost_model.evaluate_futures_ev(
+        side="LONG",
+        entry_price=95000.0,
+        target_price=95100.0,  # +10 bps (tiny)
+        stop_price=94900.0,  # -10 bps
+        win_prob=0.50,
+        funding_rate_8h=0.0,  # zero carry so EV hurdle failure is isolated
+        expected_hold_h=16.0,
+        spread_bps=5.0,
+    )
+    assert res_fail.approved is False
+    assert "below hurdle" in res_fail.rejection_reason
+
+
+def test_ev_hurdle_carry_bleed_cap():
+    """Verify trade is rejected if funding carry exceeds 30% of gross edge."""
+    cost_model = CostModeler()
+    res = cost_model.evaluate_futures_ev(
+        side="LONG",
+        entry_price=95000.0,
+        target_price=95500.0,
+        stop_price=94800.0,
+        win_prob=0.65,
+        funding_rate_8h=0.0008,  # Extreme funding rate
+        expected_hold_h=24.0,  # 3 intervals = 24 bps carry
+    )
+    assert res.approved is False
+    assert "Funding carry bleed" in res.rejection_reason
+
+
+# =====================================================================
+# 3. 20-Gate Futures Veto Stack Verification
+# =====================================================================
+
+def test_veto_g01_funding_against_you():
+    """G01: Reject if funding rate annualized is heavily against you (> 25%)."""
+    config = EdgeConfig()
+    engine = VetoEngine(config)
+
+    c = Candidate(
+        sig_id="TEST-001",
+        ts=100000,
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="2.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.005,
+        notional_inr=100000.0,
+        conf_raw=0.85,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Test",
+    )
+
+    ctx = GateContext(funding_rate_ann=0.35)  # 35% funding against long!
+    dec = engine.evaluate(c, ctx)
+    assert dec.passed is False
+    assert "G01_FUNDING_AGAINST_LONG" in dec.veto_reasons[0]
+
+
+def test_veto_g06_cascade_in_progress():
+    """G06: Cascade Intensity CI > 3.0 must trigger hard veto."""
+    config = EdgeConfig()
+    engine = VetoEngine(config)
+    c = Candidate(
+        sig_id="TEST-002",
+        ts=100000,
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S2-SWEEP",
+        ver="2.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.005,
+        notional_inr=100000.0,
+        conf_raw=0.85,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Test",
+    )
+    ctx = GateContext(cascade_intensity=4.2)
+    dec = engine.evaluate(c, ctx)
+    assert dec.passed is False
+    assert any("G06_CASCADE_IN_PROGRESS" in r for r in dec.veto_reasons)
+
+
+def test_veto_g07_liquidation_geometry():
+    """G07: Reject if liquidation distance is under 8x stop distance."""
+    config = EdgeConfig()
+    engine = VetoEngine(config)
+    c = Candidate(
+        sig_id="TEST-003",
+        ts=100000,
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="2.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.005,
+        notional_inr=100000.0,
+        conf_raw=0.85,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Test",
+    )
+    ctx = GateContext(liq_distance_sl_mult=5.5)  # Under 8.0x
+    dec = engine.evaluate(c, ctx)
+    assert dec.passed is False
+    assert any("G07_LIQUIDATION_TOO_CLOSE" in r for r in dec.veto_reasons)
+
+
+# =====================================================================
+# 4. Memory Management & Object Pooling (§1.7)
+# =====================================================================
+
+def test_object_pool_lifecycle():
+    """Verify free-list object pool pre-allocation and bounded capacity."""
+    pool = ObjectPool[dict](factory=lambda: {"key": 0}, capacity=10)
+    assert pool.available == 10
+
+    # Acquire an item
+    item = pool.acquire()
+    item["key"] = 999
+    assert pool.available == 9
+
+    # Release back to pool
+    pool.release(item)
+    assert pool.available == 10
+
+    # Test memory manager RSS sampling
+    rss = memory_manager.get_rss_mb()
+    assert rss > 0.0
+
+
+# =====================================================================
+# 5. Dynamic Tier Sizing (§2.4 & §2.5)
+# =====================================================================
+
+def test_dynamic_tier_sizing_ladder():
+    """Verify Tier 1 (C >= 0.78), Tier 2 (0.68-0.78), Tier 3 (0.58-0.68), and <0.58 rejection."""
+    config = RiskLimitsConfig(default_risk_pct=0.01, max_risk_pct=0.02)
+    rm = RiskManager(config)
+
+    # 1. Tier 1 Sniper (C = 0.85 -> 0.60% base risk)
+    res_t1 = rm.calculate_futures_tier_size(
+        equity_usd=10000.0,
+        entry_px=95000.0,
+        sl_px=94000.0,  # d_sl = 1.05%
+        confidence_c=0.85,
+    )
+    assert res_t1.approved is True
+    assert res_t1.tier == "T1"
+    assert res_t1.effective_leverage <= 3.0
+    assert res_t1.exchange_leverage <= 10
+
+    # 2. Tier 2 (C = 0.72 -> 0.35% base risk)
+    res_t2 = rm.calculate_futures_tier_size(
+        equity_usd=10000.0,
+        entry_px=95000.0,
+        sl_px=94000.0,
+        confidence_c=0.72,
+    )
+    assert res_t2.approved is True
+    assert res_t2.tier == "T2"
+
+    # 3. Low confidence (C = 0.50 -> NO TRADE)
+    res_low = rm.calculate_futures_tier_size(
+        equity_usd=10000.0,
+        entry_px=95000.0,
+        sl_px=94000.0,
+        confidence_c=0.50,
+    )
+    assert res_low.approved is False
+    assert res_low.tier == "NO_TRADE"
+
+
+# =====================================================================
+# 6. Quantitative Edges Verification (I1 through I14)
+# =====================================================================
+
+def test_i1_funding_fade():
+    # Extreme positive funding (+3.0z) with stalled price -> triggers SHORT fade
+    trig, bias, boost = evaluate_i1_funding_fade(funding_z=3.0, price_change_k_bars=20.0, atr_val=100.0)
+    assert trig is True
+    assert bias == "SHORT"
+    assert boost > 1.0
+
+
+def test_i2_oi_quadrants():
+    # Long liquidation: Price down, OI down
+    res = classify_i2_oi_quadrant(delta_price=-100.0, delta_oi=-50.0, persistence_bars=2)
+    assert res["quadrant"] == "Q4_LONG_LIQUIDATION"
+    assert res["action"] == "MEAN_REVERT_LONG"
+
+
+def test_i3_liquidation_cascade():
+    # Cascade in progress
+    is_casc, refill, ci = evaluate_i3_liquidation_cascade(
+        delta_oi_neg=-500.0,
+        adv=5000.0,
+        wick_len=300.0,
+        body_len=20.0,
+        total_range=320.0,
+        rv_5=0.03,
+        rv_50=0.01,
+        atr_val=100.0,
+        price_reclaimed_vwap=False,
+    )
+    assert is_casc is True
+    assert refill is False
+    assert ci > 3.0
+
+
+def test_i4_basis_reversion():
+    res = evaluate_i4_basis_reversion(mark_price=95200.0, index_price=95000.0, basis_z=2.8)
+    assert res["fade_trigger"] is True
+    assert res["fade_side"] == "SHORT"
+
+
+def test_i8_vol_regime():
+    # Squeeze: RV5 / RV50 < 0.5
+    regime, scaler = classify_i8_vol_regime(rv_5=0.005, rv_50=0.015)
+    assert regime == "COMPRESSED"
+    assert scaler == 1.0
+
+
+def test_i9_fragility():
+    frag, scaler = calculate_i9_fragility(elr_z=1.5, delta_oi_z=1.2, fr_ann_z=1.5)
+    assert frag > 1.5
+    assert scaler < 1.0  # Scaler reduces size when fragile
+
+
+def test_i12_composite_confidence():
+    c = calculate_i12_composite_confidence(
+        model_score=0.85,
+        regime_score=0.80,
+        ev_score=0.90,
+        liquidity_score=0.80,
+        veto_margin=0.80,
+        recency_score=0.90,
+    )
+    assert 0.78 <= c <= 0.95
+
+
+def test_i13_asymmetric_targets():
+    res = construct_i13_targets(direction="SHORT", entry=95000.0, sl=96000.0, atr_val=500.0)
+    assert res["valid"] is True
+    assert res["tp1"] == 94000.0  # 1.0R below entry for short
+    assert res["tp2"] == 92800.0  # 2.2R below entry for short

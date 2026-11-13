@@ -8,16 +8,16 @@ Frozen structs enforce immutability across processes.
 from typing import Final, TypeVar
 import msgspec
 
-SCHEMA_VERSION: Final[str] = "1.0.0"
+SCHEMA_VERSION: Final[str] = "2.0.0"
 
 T = TypeVar("T", bound=msgspec.Struct)
 
 
 class Bar(msgspec.Struct, frozen=True):
-    """OHLCV Bar data contract for Binance and CoinDCX feeds."""
+    """OHLCV Bar data contract for Binance Futures and CoinDCX feeds."""
 
     venue: str  # "binance" | "coindcx"
-    symbol: str  # "BTCUSDT" | "BTCINR" | "USDTINR"
+    symbol: str  # "BTC/USDT:USDT" | "BTCINR"
     timeframe: str  # "1m" | "5m" | "15m" | "1h" | "4h"
     open_ts: int  # UTC ms timestamp at bar open
     close_ts: int  # UTC ms timestamp at bar close
@@ -30,6 +30,75 @@ class Bar(msgspec.Struct, frozen=True):
     trades: int = 0
     is_closed: bool = True
     stale: bool = False  # Stale data mask (Blueprint §1.5, never interpolate)
+    version: str = SCHEMA_VERSION
+
+
+class FundingEvent(msgspec.Struct, frozen=True):
+    """USDT-M Perpetual Futures Funding Rate snapshot."""
+
+    venue: str  # "binance" | "coindcx"
+    symbol: str
+    funding_rate: float
+    funding_timestamp: int  # UTC ms
+    next_funding_timestamp: int  # UTC ms
+    funding_rate_ann: float  # Annualized funding rate
+    mark_price: float
+    ts: int  # Event timestamp UTC ms
+    version: str = SCHEMA_VERSION
+
+
+class OpenInterestEvent(msgspec.Struct, frozen=True):
+    """USDT-M Perpetual Futures Open Interest snapshot."""
+
+    venue: str
+    symbol: str
+    open_interest: float  # Base currency notional
+    open_interest_value: float  # Quote USD value
+    ts: int
+    version: str = SCHEMA_VERSION
+
+
+class MarkPriceEvent(msgspec.Struct, frozen=True):
+    """Perpetual Futures Mark and Index Price snapshot."""
+
+    venue: str
+    symbol: str
+    mark_price: float
+    index_price: float
+    basis_bps: float
+    ts: int
+    version: str = SCHEMA_VERSION
+
+
+class LiquidationEvent(msgspec.Struct, frozen=True):
+    """Perpetual Futures Liquidation / Cascade event."""
+
+    venue: str
+    symbol: str
+    side: str  # "buy" (short liq) | "sell" (long liq)
+    price: float
+    qty: float
+    cascade_intensity: float = 0.0
+    ts: int = 0
+    version: str = SCHEMA_VERSION
+
+
+class FuturesState(msgspec.Struct, frozen=True):
+    """Combined atomic snapshot of perpetual futures market state."""
+
+    venue: str
+    symbol: str
+    price: float
+    mark_price: float
+    index_price: float
+    basis_bps: float
+    basis_ann: float
+    funding_rate: float
+    funding_rate_ann: float
+    open_interest: float
+    open_interest_delta_15m: float
+    ts: int
+    stale: bool = False
     version: str = SCHEMA_VERSION
 
 
@@ -83,6 +152,11 @@ class Candidate(msgspec.Struct, frozen=True):
     reason: str  # Rationale summary
     inval: list[str] = msgspec.field(default_factory=list)  # Invalidation rules
     feature_vector: list[float] = msgspec.field(default_factory=list)  # 64-float vector
+    leverage: float = 1.0  # Effective futures leverage
+    tier: str = "T2"  # Risk tier: "T1" | "T2" | "T3"
+    ev_net: float = 0.0  # Carry and fee adjusted net expected value in bps
+    hurdle: float = 0.0  # Minimum EV hurdle in bps
+    is_futures: bool = True
     version: str = SCHEMA_VERSION
 
 

@@ -1,76 +1,97 @@
-# Document 07: Quant Math & Risk Management (Benglish)
+# 07_MATH_AND_RISK.md — Mathematical Rigor, Sizing Tiers & EV Hurdle (Benglish)
 
-Amader system kono gutkha-trader-er moto "mone hocche upore jabe" bhabe trade kore na!
-System strictly **Mathematical Probability**, **Kelly Criterion**, **Tax Drag Compensation**, ar **TCR (Theta Coverage Ratio)** follow kore.
-
----
-
-## 1. After-Tax Quarter-Kelly Criterion
-
-### Kelly Criterion Ki?
-Kelly Criterion holo 1956-e John Kelly-r toiri kora ekta famous mathematical formula, ja shob top hedge fund (jemon Renaissance Technologies) use kore dekhe je ekti trade-e koto percent capital risk kora uchit.
-
-### Standard Kelly Formula:
-$$f^* = \frac{p \times b - q}{b}$$
-- $p$ = Win Probability (amader isotonic calibrated model theke ashe, e.g. 0.60)
-- $q = 1 - p$ = Loss Probability (e.g. 0.40)
-- $b$ = Payoff Ratio (e.g. 1.6R)
-
-### Indian Tax Drag ($31.2\%$) Adjustment:
-India-te 30% VDA flat tax + 4% cess = 31.2% tax kate. Tai net payoff kome jaay:
-$$b_{\text{net}} = b \times (1 - 0.312)$$
-$$f^*_{\text{net}} = \frac{p \times b_{\text{net}} - q}{b_{\text{net}}}$$
-
-### Keno Quarter-Kelly ($0.25 \times f^*$)?
-Full Kelly use korle account-e beshi drawdown ashe. Tai institutional risk management rule holo **Quarter-Kelly**:
-$$f_{\text{used}} = 0.25 \times f^*_{\text{net}}$$
-
-### Strict Risk Limits:
-- **Default Risk per Trade:** $1.0\%$ of Total Equity. (₹5 Lakh account-e ₹5,000 max risk).
-- **Hard Risk Cap:** $2.0\%$ maximum. Kokhono 2% er besi risk neya hoy na, joto boro setup-i hok na keno!
-- **Negative Kelly Rejection:** Jodi $f^* \le 0$ hoy (mane trade-ti mathematically losing expectation), system instant reject kore: `NEGATIVE_KELLY`.
+Ei document-e amra **SNIPER v2** er mathematical engine, dynamic sizing tiers, funding carry hurdle, ar risk management formulas gulo sohoj bhabe bujhbo.
 
 ---
 
-## 2. TCR: Theta Coverage Ratio (Time Decay & Carry Drag)
+## 1. The Dynamic Tier Sizing System (T1, T2, T3)
 
-### TCR Ki?
-Jokhon amra futures ba spot-e position hold kori, prottek 8 ghonta por por funding rate ba time decay (Theta) kate.
-**Theta Coverage Ratio (TCR)** hisheb kore dekhe je amader expected profit target ei time decay-ke koto gun cover korche:
+Trading-e sobcheye boro bhul holo protiti trade-e ekoi amount-er risk neowa. Kono kono trade-e market condition onek clear thake (High Conviction), abar kono trade-e edge thakleo confirmation ektu kom thake. 
 
-$$\text{TCR} = \frac{\text{Expected Gain (bps)}}{\text{Funding Rate per 8h (bps)} \times \text{Holding Periods}}$$
+Tai SNIPER v2 Section 3.2 onushare dynamic 3-tier sizing ladder use kore:
 
-### TCR Benchmark Rule:
-- **Rule:** $\text{TCR} \ge 3.0$
-- **Mane:** Expected profit at least 3-gun boro hote hobe maximum holding period-er funding carry cost theke!
-- Jodi $\text{TCR} < 3.0$ hoy, tar mane funding fee kheye profit sesh kore debe, tai oi trade neya hoy na!
+| Tier | Conviction Level | Confidence Score | Base Size Multiplier | Max Leverage ($L_{eff}$) | Use Case |
+|---|---|---|---|---|---|
+| **Tier 1 (T1)** | Low / Standard | $0.50 \le C < 0.65$ | **0.5x** | **1.0x (No Leverage)** | Single-edge confirmation, high market noise. |
+| **Tier 2 (T2)** | Normal / Strong | $0.65 \le C < 0.80$ | **1.0x** | **1.5x - 2.0x** | Dual-edge confirmation (e.g. Funding Fade + OBI). |
+| **Tier 3 (T3)** | Maximum Conviction | $C \ge 0.80$ | **1.5x** | **2.5x - 3.0x Max** | Triple-edge alignment + Liquidation Cascade exhaustion. |
 
----
-
-## 3. Position Sizing & Liquidity Caps
-
-Mone koro amader ₹5,00,000 starting equity ache. Amra 1% risk nebo (₹5,000).
-BTC/INR entry ₹52,00,000, Stop Loss ₹50,52,000.
-$$\text{SL Distance} = \frac{52,00,000 - 50,52,00,000}{52,00,000} = 2.85\%$$
-$$\text{Raw Notional} = \frac{\text{Risk INR}}{\text{SL Distance}} = \frac{5,000}{0.0285} \approx ₹1,75,438 \text{ INR}$$
-
-### Liquidity Caps (Slippage Safety):
-Kintu amra ek sathe eto taka enter korte pari na jodi order book-e volume na thake!
-Tai 2-to liquidity cap ache:
-1. **20-Day Median Volume Cap:** Notional size 20-day median volume-er $5\%$-er besi hote parbe na.
-2. **1-Hour Depth Cap:** Notional size 1-hour depth @ 0.5%-er $10\%$-er besi hote parbe na.
-
-Ei caps ensure kore je tumi jokhon market-e order debe, zero slippage-e order fill hobe!
+### The Institutional Leverage Cap:
+> **ABSOLUTE RULE:** Effective Leverage $L_{eff} \le 3.0$ AT ALL TIMES.
+> Kono obosthatei system $3.0\times$-er beshi leverage allocate korbe na. 99% crypto retail trader 20x-50x leverage niye account zero kore. Amra institutional capital preservation model follow kori.
 
 ---
 
-## 4. The Loss Limit Circuit Breakers (The Safety Ladder)
+## 2. The Net Expected Value ($EV_{net}$) Hurdle
 
-Account prottek din, shoptah, ar mash-e protect korar jonno automatic circuit breaker ache:
+Kono trade-e shudhu win rate beshi thaklei trade profitable hoy na. Exchange-er fees, spread, slippage, ar funding rate profit-ke kheye fele.
 
-| Timeframe | Maximum Loss Ceiling | Action Taken by Bot |
-|---|---|---|
-| **Daily** | **-3.0% Equity** | Instant Killswitch active! Sei din ar kono trade fire hobe na. 24h cooldown. |
-| **Weekly** | **-6.0% Equity** | Sei shoptah-r jonno sob signal scanners freeze hoye jaay. |
-| **Monthly** | **-10.0% Equity** | Full system lockdown. Human audit chara bot restart kora jaabe na. |
-| **Consecutive** | **8 Consecutive Losses** | Model calibration failure flagged. Re-training required. |
+### Formula:
+$$\text{EV}_{\text{net}} = \text{Gross Edge} - \text{Total Friction}$$
+
+Jekhane:
+1. **Gross Edge:**
+   $$\text{Gross Edge} = (P_{\text{win}} \times \text{Target Bps}) - ((1 - P_{\text{win}}) \times \text{Stop Bps})$$
+2. **Total Friction:**
+   $$\text{Total Friction} = \text{Roundtrip Fees} + \text{Effective Spread} + \text{Slippage} + \text{Funding Carry}$$
+
+### The 1.5 bps Minimum Hurdle:
+$$\text{EV}_{\text{net}} \ge 1.5\text{ bps}$$
+Jodi shob friction bad dewar por Net EV $1.5\text{ bps}$ ($0.015\%$) er kom hoy, trade-ta **Gate G08 Veto** hoye reject hobe! Choto choto chorer moto labh-er pichone dourano amader policy noy.
+
+---
+
+## 3. The Funding Carry Bleed Cap (Section 2.6)
+
+Futures trading-e ekta hidden danger holo **Funding Rate Carry Bleed**:
+- Dhoro tumi ekta swing LONG trade nile jeta 24 ghonta hold korte hobe.
+- Market-e 8h funding rate holo $+0.04\%$.
+- 24 ghontay 3-bar funding kata jabe: $3 \times 0.04\% = 0.12\%$ ($12\text{ bps}$).
+- Tomar gross profit jodi hoy $25\text{ bps}$, kintu funding carry-tei chole gelo $12\text{ bps}$ ($48\%$ of edge!), tahole trade-ta asole exchange-ke taka khawano chhara kichu na!
+
+### The 30% Carry Bleed Rule:
+$$\frac{\text{Funding Carry (bps)}}{\text{Gross Edge (bps)}} \le 0.30$$
+Jodi funding carry amader gross profit potential-er **30%-er beshi** bleed kore, **Gate G09 Instant Veto** trigger kore trade reject kore debe!
+
+---
+
+## 4. Half-Kelly Criterion with Tax Drag
+
+Position sizing-e amra fractional Kelly Criterion use kori jate account ruin-er probability mathematically zero hoy.
+
+### Formula:
+$$f^* = \frac{p(b + 1) - 1}{b}$$
+Jekhane:
+- $p$ = Win probability ($0 < p < 1$).
+- $b$ = Payoff ratio ($\frac{\text{Target Distance}}{\text{Stop Distance}}$).
+
+### Indian Crypto Tax Drag Adjustment:
+India-te crypto profits-er upor 30% flat tax + 1% TDS thake, kintu losses offset kora jaay na. Tai amra tax drag factor ($T_{drag} = 0.70$) multiply kori:
+$$f_{\text{adj}} = \frac{1}{2} \times f^* \times T_{\text{drag}}$$
+- **Half-Kelly ($\frac{1}{2}f^*$):** Volatility shock theke 75% protection dey.
+- **Tax Drag:** Tax-er por net growth rate optimize kore.
+
+---
+
+## 5. Theta Coverage Ratio (TCR)
+
+Ekta trade koto ghonta hold kora thik hobe ta mapar jonno amra Theta Coverage Ratio (TCR) use kori:
+$$\text{TCR} = \frac{\text{Expected Gross Return (bps)}}{\text{Expected Carry Cost (bps/hour)} \times \text{Hold Time (hours)}}$$
+- $\text{TCR} \ge 3.0$: Excellent trade (Gain carry cost-er 3 gun beshi).
+- $\text{TCR} < 1.5$: Hazardous trade (Hold korle carry bleed profit kheye fele).
+
+---
+
+## 6. Safe Arithmetic & Zero Division Guards
+
+System-er protiti mathematical function fail-safe:
+- Protiti division-e denominator safe clamp kora:
+  ```python
+  safe_denominator = max(abs(denominator), 1e-9)
+  result = numerator / safe_denominator
+  ```
+- Kono indicator future data dekhe na (No lookahead bias).
+- `numpy.float32` use kora hoy jate precision loss na hoy ebong memory compact thake.
+
+---
+*Next: Read [docs/08_TELEGRAM_GUIDE.md](file:///c:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/docs/08_TELEGRAM_GUIDE.md) to learn how to operate the bot via Telegram.*
