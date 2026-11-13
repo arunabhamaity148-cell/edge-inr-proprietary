@@ -1,3 +1,13 @@
 [[sources]]
-id = "local_sqlite"
-dsn = "sqlite:///./data/edge.db"
+id = "edge_db"
+dsn = "sqlite:///C:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/data/edge.db"
+
+[[tools]]
+name = "search_objects"
+source = "edge_db"
+
+[[tools]]
+name = "execute_sql"
+source = "edge_db"
+readonly = true
+max_rows = 100

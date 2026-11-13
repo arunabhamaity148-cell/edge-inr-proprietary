@@ -95,6 +95,11 @@ class TradeTracker:
                     current_price = float(cached_tick["price"])
                     bid = float(cached_tick.get("bid", current_price))
                     ask = float(cached_tick.get("ask", current_price))
+                    high_wick = float(cached_tick.get("high_wick", current_price))
+                    low_wick = float(cached_tick.get("low_wick", current_price))
+                    # Reset interval wicks after evaluation so next interval samples fresh extrema
+                    cached_tick["high_wick"] = current_price
+                    cached_tick["low_wick"] = current_price
                 else:
                     ticker = await self.ccxt.get_ticker(symbol, venue)
                     current_price = float(ticker.get("price", 0.0))
@@ -102,21 +107,48 @@ class TradeTracker:
                         continue
                     bid = float(ticker.get("bid") or current_price)
                     ask = float(ticker.get("ask") or current_price)
+                    # Maintain rolling extrema in _tick_cache for REST polling as well
+                    prev_c = self._tick_cache.get(clean_sym)
+                    high_wick = max(prev_c["high_wick"], ask, current_price) if prev_c and "high_wick" in prev_c else max(ask, current_price)
+                    low_wick = min(prev_c["low_wick"], bid, current_price) if prev_c and "low_wick" in prev_c else min(bid, current_price)
+                    self._tick_cache[clean_sym] = {
+                        "price": current_price,
+                        "bid": bid,
+                        "ask": ask,
+                        "high_wick": current_price,
+                        "low_wick": current_price,
+                        "ts": now_ms,
+                    }
 
-                # Catch interval wicks for SL/TP evaluation
+                # Catch interval wicks for SL/TP evaluation with strict Risk Stop Loss precedence
                 eval_px = current_price
                 if direction.upper() == "LONG":
-                    # Check worst-case low wick against stop first
-                    if bid < current_sl:
-                        eval_px = bid
-                    elif ask > tp1:
-                        eval_px = ask
+                    worst_low = min(low_wick, bid, current_price)
+                    best_high = max(high_wick, ask, current_price)
+                    # Check worst-case low wick against stop first (Axiom A1: Capital Preservation)
+                    if worst_low <= current_sl:
+                        eval_px = worst_low
+                    elif best_high >= tp1:
+                        eval_px = best_high
                 else:
+                    worst_high = max(high_wick, ask, current_price)
+                    best_low = min(low_wick, bid, current_price)
                     # Short: check worst-case high wick against stop first
-                    if ask > current_sl:
-                        eval_px = ask
-                    elif bid < tp1:
-                        eval_px = bid
+                    if worst_high >= current_sl:
+                        eval_px = worst_high
+                    elif best_low <= tp1:
+                        eval_px = best_low
+
+                # Venue-calibrated fee breakeven buffer (Binance Futures=15 bps, CoinDCX Spot=55 bps)
+                epsilon = (
+                    float(trade.get("be_epsilon"))
+                    if trade.get("be_epsilon") is not None
+                    else (
+                        float(trade.get("epsilon"))
+                        if trade.get("epsilon") is not None
+                        else TradeStateMachine.get_be_epsilon_for_venue(venue)
+                    )
+                )
 
                 res = TradeStateMachine.evaluate_step(
                     direction=direction,
@@ -127,7 +159,7 @@ class TradeTracker:
                     tp2=tp2,
                     current_price=eval_px,
                     current_state=cur_state,
-                    epsilon=TradeStateMachine.DEFAULT_BE_EPSILON,
+                    epsilon=epsilon,
                 )
 
                 if res.transitioned:
@@ -208,10 +240,15 @@ class TradeTracker:
                     from edge.bus.schemas import Tick, decode
                     tick = decode(raw_bytes, Tick)
                     sym_norm = tick.symbol.upper().replace("/", "").replace(":", "").replace("-", "")
+                    prev = self._tick_cache.get(sym_norm)
+                    now_high = max(prev["high_wick"], tick.price) if prev and "high_wick" in prev else tick.price
+                    now_low = min(prev["low_wick"], tick.price) if prev and "low_wick" in prev else tick.price
                     self._tick_cache[sym_norm] = {
                         "price": tick.price,
                         "bid": tick.price,
                         "ask": tick.price,
+                        "high_wick": now_high,
+                        "low_wick": now_low,
                         "ts": tick.ts,
                     }
                 except Exception:
