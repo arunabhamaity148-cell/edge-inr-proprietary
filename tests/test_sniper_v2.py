@@ -1208,6 +1208,45 @@ async def test_news_harvester_staleness_triggers_veto():
     assert stale_events[0].pol == -0.80
 
 
+@pytest.mark.asyncio
+async def test_all_services_heartbeat_emission_and_watchdog_registration():
+    """Verify that all critical service heartbeats register in Watchdog and prevent killswitch."""
+    from edge.bus.schemas import Heartbeat
+    from edge.health.watchdog import Watchdog
+
+    watchdog = Watchdog()
+    now = time.time()
+    watchdog._start_time = now - 100.0  # Simulate watchdog started 100s ago
+
+    # Simulate heartbeats emitted by all services
+    service_procs = [
+        "P1:ingest.binance",
+        "P2:ingest.coindcx",
+        "P3:features",
+        "P4:strategist",
+        "P7:veto",
+        "P6:news",
+        "P8:tg.bridge",
+    ]
+
+    for proc in service_procs:
+        hb = Heartbeat(
+            proc=proc,
+            ts=int(now * 1000),
+            rss_kb=45000,
+            lag_ms=10,
+            last_bar_ts=int((now - 1.0) * 1000),
+            status="OK",
+        )
+        watchdog.record_heartbeat(hb)
+
+    # Check heartbeat timeouts: all critical processes reported, so dead_procs must be empty
+    dead_procs = watchdog.check_heartbeat_timeouts(now=now)
+    assert dead_procs == [], f"Expected zero dead procs, but got: {dead_procs}"
+    assert watchdog._kill_active is False
+
+
+
 
 
 

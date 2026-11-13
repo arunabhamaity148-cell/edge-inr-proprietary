@@ -12,11 +12,12 @@ except (ImportError, RuntimeError, AttributeError):
     pass  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import PASSING_VETO_ACTIONS, VetoDecision, decode
-from edge.bus.subjects import SUBJECT_VETO_DECISION
-from edge.common.logger import setup_logger
+from edge.bus.schemas import PASSING_VETO_ACTIONS, Heartbeat, VetoDecision, decode
+from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_VETO_DECISION
+from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.tg.bot import TelegramBridge
+import time
 
 logger = setup_logger("edge.tg")
 
@@ -28,8 +29,11 @@ async def main() -> None:
     await bus.connect()
 
     bridge = TelegramBridge(cfg)
+    last_tg_event_ts = time.time()
 
     async def on_veto_decision_msg(raw_bytes: bytes) -> None:
+        nonlocal last_tg_event_ts
+        last_tg_event_ts = time.time()
         try:
             decision = decode(raw_bytes, VetoDecision)
             if decision.passed and decision.action in PASSING_VETO_ACTIONS:
@@ -38,6 +42,43 @@ async def main() -> None:
             logger.error(f"[TG_BRIDGE] Error handling veto decision: {e}", exc_info=True)
 
     await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
+
+    async def heartbeat_loop() -> None:
+        while True:
+            try:
+                now_ms = int(time.time() * 1000)
+                rss = get_rss_kb()
+                lag = max(0, int((time.time() - last_tg_event_ts) * 1000))
+                last_event = int(last_tg_event_ts * 1000)
+
+                hb_p8 = Heartbeat(
+                    proc="P8:tg.bridge",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=lag,
+                    last_bar_ts=last_event,
+                    status="OK",
+                )
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_p8)
+
+                hb_legacy = Heartbeat(
+                    proc="tg",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=lag,
+                    last_bar_ts=last_event,
+                    status="OK",
+                )
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy)
+
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"[TG_BRIDGE] Heartbeat error: {e}")
+                await asyncio.sleep(5.0)
+
+    hb_task = asyncio.create_task(heartbeat_loop())
 
     # Shutdown coordination event
     stop_event = asyncio.Event()
@@ -84,6 +125,13 @@ async def main() -> None:
 
     # Clean shutdown within 3 seconds
     logger.info("[TG_BRIDGE] Cleaning up resources...")
+    if hb_task and not hb_task.done():
+        hb_task.cancel()
+        try:
+            await asyncio.wait_for(hb_task, timeout=1.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
     if polling_task and not polling_task.done():
         polling_task.cancel()
         try:

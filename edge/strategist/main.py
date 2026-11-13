@@ -637,20 +637,37 @@ async def main() -> None:
     async def heartbeat_loop() -> None:
         while True:
             try:
-                await asyncio.sleep(30.0)
-                hb = Heartbeat(
-                    proc="strategist",
-                    ts=int(time.time() * 1000),
-                    rss_kb=get_rss_kb(),
-                    lag_ms=int((time.time() - svc._last_event_ts) * 1000),
-                    last_bar_ts=int(svc._last_event_ts * 1000),
+                now_ms = int(time.time() * 1000)
+                rss = get_rss_kb()
+                lag = max(0, int((time.time() - svc._last_event_ts) * 1000))
+                last_bar = int(svc._last_event_ts * 1000)
+
+                hb_p4 = Heartbeat(
+                    proc="P4:strategist",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=lag,
+                    last_bar_ts=last_bar,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb)
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_p4)
+
+                hb_legacy = Heartbeat(
+                    proc="strategist",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=lag,
+                    last_bar_ts=last_bar,
+                    status="OK",
+                )
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy)
+
+                await asyncio.sleep(30.0)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.debug(f"[STRATEGIST] Heartbeat error: {e}")
+                await asyncio.sleep(5.0)
 
     hb_task = asyncio.create_task(heartbeat_loop())
 

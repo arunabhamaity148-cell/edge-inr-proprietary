@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 
 try:
     import uvloop
@@ -10,9 +11,9 @@ except (ImportError, RuntimeError, AttributeError):
     pass  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import NewsEvent
-from edge.bus.subjects import SUBJECT_NEWS_EVENT
-from edge.common.logger import setup_logger
+from edge.bus.schemas import Heartbeat, NewsEvent
+from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_NEWS_EVENT
+from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.news.harvester import NewsHarvester
 
@@ -25,7 +26,11 @@ async def main() -> None:
     bus = AsyncNatsBus(url=cfg.nats.url)
     await bus.connect()
 
+    last_news_event_ts = time.time()
+
     async def on_news_event(event: NewsEvent) -> None:
+        nonlocal last_news_event_ts
+        last_news_event_ts = time.time()
         try:
             logger.info(f"[NEWS] Event: {event.asset} impact={event.impact} pol={event.pol:.2f} src={event.src}")
             await asyncio.wait_for(bus.publish(SUBJECT_NEWS_EVENT, event), timeout=3.0)
@@ -40,15 +45,66 @@ async def main() -> None:
         mock_mode=(cfg.env == "test"),
     )
 
-    while True:
-        try:
-            await harvester.run()
-        except asyncio.CancelledError:
-            logger.info("[NEWS] Service shutdown requested.")
-            break
-        except Exception as exc:
-            logger.error(f"[NEWS] Unexpected error in news service loop: {exc}", exc_info=True)
-            await asyncio.sleep(3)
+    async def heartbeat_loop() -> None:
+        while True:
+            try:
+                now_ms = int(time.time() * 1000)
+                rss = get_rss_kb()
+                lag = max(0, int((time.time() - last_news_event_ts) * 1000))
+                last_event = int(last_news_event_ts * 1000)
+
+                hb_p6 = Heartbeat(
+                    proc="P6:news",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=lag,
+                    last_bar_ts=last_event,
+                    status="OK",
+                )
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_p6)
+
+                hb_sentiment = Heartbeat(
+                    proc="P6:sentiment",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=lag,
+                    last_bar_ts=last_event,
+                    status="OK",
+                )
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_sentiment)
+
+                hb_legacy = Heartbeat(
+                    proc="news",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=lag,
+                    last_bar_ts=last_event,
+                    status="OK",
+                )
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy)
+
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"[NEWS] Heartbeat error: {e}")
+                await asyncio.sleep(5.0)
+
+    hb_task = asyncio.create_task(heartbeat_loop())
+
+    try:
+        while True:
+            try:
+                await harvester.run()
+            except asyncio.CancelledError:
+                logger.info("[NEWS] Service shutdown requested.")
+                break
+            except Exception as exc:
+                logger.error(f"[NEWS] Unexpected error in news service loop: {exc}", exc_info=True)
+                await asyncio.sleep(3)
+    finally:
+        hb_task.cancel()
+        await bus.close()
 
 
 if __name__ == "__main__":

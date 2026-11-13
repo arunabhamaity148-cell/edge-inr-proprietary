@@ -47,10 +47,16 @@ async def main() -> None:
     await bus.connect()
 
     last_event_ts = time.time()
+    last_binance_ts = time.time()
+    last_coindcx_ts = time.time()
 
     async def on_bar(bar: Bar) -> None:
-        nonlocal last_event_ts
+        nonlocal last_event_ts, last_binance_ts, last_coindcx_ts
         last_event_ts = time.time()
+        if bar.venue == "binance":
+            last_binance_ts = last_event_ts
+        elif bar.venue == "coindcx":
+            last_coindcx_ts = last_event_ts
         norm = _norm_sym(bar.symbol)
         v2_subject = f"v2.bar.{bar.venue}.{norm}.{bar.timeframe}"
         edge_subject = f"edge.bar.{bar.venue}.{norm}.{bar.timeframe}"
@@ -61,8 +67,12 @@ async def main() -> None:
             logger.debug(f"[INGEST] Failed to publish bar {v2_subject}: {exc}")
 
     async def on_tick(tick: Tick) -> None:
-        nonlocal last_event_ts
+        nonlocal last_event_ts, last_binance_ts, last_coindcx_ts
         last_event_ts = time.time()
+        if tick.venue == "binance":
+            last_binance_ts = last_event_ts
+        elif tick.venue == "coindcx":
+            last_coindcx_ts = last_event_ts
         norm = _norm_sym(tick.symbol)
         v2_subject = f"{SUBJECT_V2_TICK_PREFIX}{tick.venue}.{norm}"
         try:
@@ -71,8 +81,9 @@ async def main() -> None:
             logger.debug(f"[INGEST] Failed to publish tick {v2_subject}: {exc}")
 
     async def on_mark(mark: MarkPriceEvent) -> None:
-        nonlocal last_event_ts
+        nonlocal last_event_ts, last_binance_ts
         last_event_ts = time.time()
+        last_binance_ts = last_event_ts
         norm = _norm_sym(mark.symbol)
         subject = f"{SUBJECT_V2_MARK_PREFIX}{mark.venue}.{norm}"
         try:
@@ -81,8 +92,9 @@ async def main() -> None:
             logger.debug(f"[INGEST] Failed to publish mark {subject}: {exc}")
 
     async def on_funding(fund: FundingEvent) -> None:
-        nonlocal last_event_ts
+        nonlocal last_event_ts, last_binance_ts
         last_event_ts = time.time()
+        last_binance_ts = last_event_ts
         norm = _norm_sym(fund.symbol)
         subject = f"{SUBJECT_V2_FUNDING_PREFIX}{fund.venue}.{norm}"
         try:
@@ -91,8 +103,9 @@ async def main() -> None:
             logger.debug(f"[INGEST] Failed to publish funding {subject}: {exc}")
 
     async def on_liq(liq: LiquidationEvent) -> None:
-        nonlocal last_event_ts
+        nonlocal last_event_ts, last_binance_ts
         last_event_ts = time.time()
+        last_binance_ts = last_event_ts
         norm = _norm_sym(liq.symbol)
         subject = f"{SUBJECT_V2_LIQ_PREFIX}{liq.venue}.{norm}"
         try:
@@ -101,8 +114,9 @@ async def main() -> None:
             logger.debug(f"[INGEST] Failed to publish liquidation {subject}: {exc}")
 
     async def on_oi(oi: OpenInterestEvent) -> None:
-        nonlocal last_event_ts
+        nonlocal last_event_ts, last_binance_ts
         last_event_ts = time.time()
+        last_binance_ts = last_event_ts
         norm = _norm_sym(oi.symbol)
         subject = f"{SUBJECT_V2_OI_PREFIX}{oi.venue}.{norm}"
         try:
@@ -135,20 +149,48 @@ async def main() -> None:
     async def heartbeat_loop() -> None:
         while True:
             try:
-                await asyncio.sleep(30.0)
-                hb = Heartbeat(
+                now_ms = int(time.time() * 1000)
+                rss = get_rss_kb()
+
+                # P1: Binance Ingest Feed
+                hb_binance = Heartbeat(
+                    proc="P1:ingest.binance",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=max(0, int((time.time() - last_binance_ts) * 1000)),
+                    last_bar_ts=int(last_binance_ts * 1000),
+                    status="OK",
+                )
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_binance)
+
+                # P2: CoinDCX Ingest Feed
+                hb_coindcx = Heartbeat(
+                    proc="P2:ingest.coindcx",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=max(0, int((time.time() - last_coindcx_ts) * 1000)),
+                    last_bar_ts=int(last_coindcx_ts * 1000),
+                    status="OK",
+                )
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_coindcx)
+
+                # Generic proc="ingest" for legacy consumers
+                hb_generic = Heartbeat(
                     proc="ingest",
-                    ts=int(time.time() * 1000),
-                    rss_kb=get_rss_kb(),
-                    lag_ms=int((time.time() - last_event_ts) * 1000),
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=max(0, int((time.time() - last_event_ts) * 1000)),
                     last_bar_ts=int(last_event_ts * 1000),
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb)
+                await bus.publish(SUBJECT_HEALTH_BEAT, hb_generic)
+
+                await asyncio.sleep(30.0)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.debug(f"[INGEST] Heartbeat error: {e}")
+                await asyncio.sleep(5.0)
 
     hb_task = asyncio.create_task(heartbeat_loop())
 
