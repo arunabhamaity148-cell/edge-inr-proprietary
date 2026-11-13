@@ -69,7 +69,7 @@ class BasisSnapScanner:
 
             r_dist = inr_mid - sl
             tp1 = inr_mid + (1.5 * r_dist)
-            tp2 = inr_mid + (2.6 * r_dist)
+            tp2 = inr_mid + (3.0 * r_dist)
 
             sub_scores = SubScores(
                 setup=min(1.0, 0.70 + abs(premium_z) * 0.1),
@@ -111,7 +111,7 @@ class BasisSnapScanner:
 
             r_dist = sl - inr_mid
             tp1 = inr_mid - (1.5 * r_dist)
-            tp2 = inr_mid - (2.6 * r_dist)
+            tp2 = inr_mid - (3.0 * r_dist)
 
             sub_scores = SubScores(
                 setup=min(1.0, 0.70 + abs(premium_z) * 0.1),

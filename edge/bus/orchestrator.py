@@ -140,6 +140,39 @@ class CognitiveOrchestrator:
             }
         return snapshot
 
+    async def publish_with_timeout(self, subject: str, message: Any, timeout_s: float = 3.0) -> bool:
+        """Publish a message over NATS with a strict timeout to prevent hanging agents."""
+        try:
+            payload = encode(message) if not isinstance(message, bytes) else message
+            await asyncio.wait_for(self.nats.publish(subject, payload), timeout=timeout_s)
+            return True
+        except asyncio.TimeoutError:
+            logger.error("nats_publish_timeout", subject=subject, timeout_s=timeout_s)
+            return False
+        except Exception as exc:
+            logger.error("nats_publish_error", subject=subject, error=str(exc))
+            return False
+
+    async def route_request_with_timeout(
+        self,
+        subject: str,
+        payload: bytes,
+        timeout_s: float = 5.0,
+    ) -> bytes | None:
+        """Route request-response over NATS with a strict timeout (fail-closed if agent hangs)."""
+        if not hasattr(self.nats, "request"):
+            logger.warning("nats_request_not_supported")
+            return None
+        try:
+            res = await asyncio.wait_for(self.nats.request(subject, payload, timeout=timeout_s), timeout=timeout_s)
+            return res.data if hasattr(res, "data") else bytes(res)
+        except asyncio.TimeoutError:
+            logger.error("nats_request_timeout_fail_closed", subject=subject, timeout_s=timeout_s)
+            return None
+        except Exception as exc:
+            logger.error("nats_request_exception", subject=subject, error=str(exc))
+            return None
+
     async def run_sentinel_loop(self) -> None:
         """Continuous background loop monitoring agent heartbeats and alerting on failures."""
         self._running = True
@@ -153,19 +186,16 @@ class CognitiveOrchestrator:
                         "critical_agent_dead_fail_closed_alert",
                         dead_agents=dead,
                     )
-                    # Broadcast degraded alert over NATS
-                    try:
-                        alert = Heartbeat(
-                            proc="A0:orchestrator",
-                            ts=int(time.time() * 1000),
-                            rss_kb=0,
-                            lag_ms=0,
-                            last_bar_ts=0,
-                            status="DEGRADED",
-                        )
-                        await self.nats.publish(SUBJECT_HEALTH_DEGRADED, encode(alert))
-                    except Exception as e:
-                        logger.warning("failed_to_publish_health_degraded", error=str(e))
+                    # Broadcast degraded alert over NATS with strict timeout
+                    alert = Heartbeat(
+                        proc="A0:orchestrator",
+                        ts=int(time.time() * 1000),
+                        rss_kb=0,
+                        lag_ms=0,
+                        last_bar_ts=0,
+                        status="DEGRADED",
+                    )
+                    await self.publish_with_timeout(SUBJECT_HEALTH_DEGRADED, alert, timeout_s=3.0)
 
                 await asyncio.sleep(10.0)
             except asyncio.CancelledError:

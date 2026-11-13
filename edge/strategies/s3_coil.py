@@ -82,8 +82,8 @@ class CoilReleaseScanner:
             if r_dist <= 0.0 or (coil_height / r_dist < 1.0):
                 return None
 
-            tp1 = entry_px + (1.0 * coil_height)
-            tp2 = entry_px + (2.0 * coil_height)
+            tp1 = entry_px + (1.5 * r_dist)
+            tp2 = entry_px + (3.0 * r_dist)
 
             sub_scores = SubScores(
                 setup=0.92,

@@ -181,23 +181,25 @@ class TelegramBridge:
 
     def _is_authorized(self, message: Message) -> bool:
         """Check if message sender is authorized via admin_chat_ids or chat_id SSOT."""
-        allowed_ids = set()
+        allowed_ids: set[str] = set()
         if hasattr(self.config.telegram, "admin_chat_ids") and self.config.telegram.admin_chat_ids:
             for cid in self.config.telegram.admin_chat_ids:
-                if str(cid).strip():
-                    allowed_ids.add(str(cid).strip())
+                s_cid = str(cid).strip()
+                if s_cid:
+                    allowed_ids.add(s_cid)
         if hasattr(self.config.telegram, "chat_id") and self.config.telegram.chat_id:
-            if str(self.config.telegram.chat_id).strip():
-                allowed_ids.add(str(self.config.telegram.chat_id).strip())
+            s_cid = str(self.config.telegram.chat_id).strip()
+            if s_cid:
+                allowed_ids.add(s_cid)
 
         # If no admin IDs are configured, fail-closed (reject all commands)
         if not allowed_ids:
             return False
 
-        sender_id = str(message.from_user.id) if message.from_user else ""
-        chat_id = str(message.chat.id) if message.chat else ""
+        sender_id = str(message.from_user.id).strip() if message.from_user else ""
+        chat_id = str(message.chat.id).strip() if message.chat else ""
 
-        return sender_id in allowed_ids or chat_id in allowed_ids
+        return (bool(sender_id) and sender_id in allowed_ids) or (bool(chat_id) and chat_id in allowed_ids)
 
     def _register_handlers(self) -> None:
         if not self.dp:
@@ -514,6 +516,62 @@ class TelegramBridge:
             else:
                 await call.answer()
 
+    async def _send_with_retry(
+        self,
+        chat_id: int | str,
+        text: str,
+        parse_mode: str = ParseMode.MARKDOWN,
+        reply_markup: Any = None,
+        max_retries: int = 3,
+        base_backoff_s: float = 1.0,
+    ) -> bool:
+        """Send message via Telegram Bot API with exponential backoff on timeouts/rate-limits."""
+        if not self.bot:
+            return False
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                await asyncio.wait_for(
+                    self.bot.send_message(
+                        chat_id=chat_id,
+                        text=text,
+                        parse_mode=parse_mode,
+                        reply_markup=reply_markup,
+                    ),
+                    timeout=5.0,
+                )
+                return True
+            except (asyncio.TimeoutError, TimeoutError) as te:
+                backoff = base_backoff_s * (2 ** (attempt - 1))
+                logger.warning(
+                    f"[TG_BRIDGE] Telegram API timeout on attempt {attempt}/{max_retries}. "
+                    f"Backing off {backoff:.1f}s: {te}"
+                )
+                if attempt < max_retries:
+                    await asyncio.sleep(backoff)
+            except Exception as e:
+                err_str = str(e).lower()
+                retry_after = getattr(e, "retry_after", None)
+                if retry_after is not None and isinstance(retry_after, (int, float)):
+                    sleep_time = float(retry_after) + 0.5
+                elif "retry after" in err_str or "flood" in err_str:
+                    sleep_time = base_backoff_s * (2 ** (attempt - 1))
+                elif "timeout" in err_str or "network" in err_str:
+                    sleep_time = base_backoff_s * (2 ** (attempt - 1))
+                else:
+                    logger.error(f"[TG_BRIDGE] Telegram API non-retryable error: {e}", exc_info=True)
+                    return False
+
+                logger.warning(
+                    f"[TG_BRIDGE] Telegram API error on attempt {attempt}/{max_retries}. "
+                    f"Backing off {sleep_time:.1f}s: {e}"
+                )
+                if attempt < max_retries:
+                    await asyncio.sleep(sleep_time)
+
+        logger.error(f"[TG_BRIDGE] Exhausted {max_retries} retries sending message to {chat_id}.")
+        return False
+
     async def broadcast_signal(self, decision: VetoDecision) -> bool:
         """Broadcast formatted signal with inline execution buttons to Telegram channel/chat."""
         if self.paused:
@@ -532,20 +590,15 @@ class TelegramBridge:
             print(msg)
             return False
 
-        try:
-            await self.bot.send_message(
-                chat_id=self.config.telegram.chat_id,
-                text=msg,
-                parse_mode=ParseMode.MARKDOWN,
-                reply_markup=curated.inline_keyboard,
-            )
-            return True
-        except Exception as e:
-            logger.error(f"[TG_BRIDGE] Error sending signal: {e}", exc_info=True)
-            return False
+        return await self._send_with_retry(
+            chat_id=self.config.telegram.chat_id,
+            text=msg,
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=curated.inline_keyboard,
+        )
 
     async def broadcast_tracker_event(self, event: TrackerEvent) -> bool:
-        """Broadcast real-time trade updates (TP1, TP2, SL, Breakeven) to Telegram."""
+        """Broadcast real-time trade updates (TP1, TP2, SL, Breakeven) to Telegram with retry."""
         alert_msg = format_tracker_alert(event)
 
         if not self.bot or not self.config.telegram.chat_id:
@@ -553,16 +606,11 @@ class TelegramBridge:
             print(alert_msg)
             return False
 
-        try:
-            await self.bot.send_message(
-                chat_id=self.config.telegram.chat_id,
-                text=alert_msg,
-                parse_mode=ParseMode.MARKDOWN,
-            )
-            return True
-        except Exception as e:
-            logger.error(f"[TG_BRIDGE] Error sending tracker alert: {e}", exc_info=True)
-            return False
+        return await self._send_with_retry(
+            chat_id=self.config.telegram.chat_id,
+            text=alert_msg,
+            parse_mode=ParseMode.MARKDOWN,
+        )
 
     async def stop(self) -> None:
         """Gracefully stop polling and close bot session within 3 seconds."""

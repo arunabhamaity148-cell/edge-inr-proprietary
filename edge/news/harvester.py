@@ -26,6 +26,8 @@ logger = logging.getLogger("edge.news.harvester")
 class NewsHarvester:
     """Polls external feeds, runs lexer, computes velocity, and emits NewsEvents."""
 
+    MAX_STALENESS_TIMEOUT_S: float = 300.0  # 5 minutes without fresh headlines triggers fail-closed VETO
+
     def __init__(
         self,
         on_event_cb: Callable[[NewsEvent], Coroutine[Any, Any, None]] | None = None,
@@ -40,6 +42,8 @@ class NewsHarvester:
         # asset -> deque of (timestamp, domain) for 10-minute rolling velocity
         self._velocity_tracker: dict[str, deque[tuple[float, str]]] = defaultdict(deque)
         self._running: bool = False
+        self._last_successful_poll_ts: float = time.time()
+        self._stale_veto_emitted: bool = False
 
     def _compute_hash(self, text: str) -> str:
         return hashlib.sha256(text.strip().lower().encode("utf-8")).hexdigest()[:16]
@@ -107,6 +111,7 @@ class NewsHarvester:
             logger.info("[NEWS_HARVESTER] Mock news poller active.")
             while self._running:
                 # Normal operational noise headline
+                self._last_successful_poll_ts = time.time()
                 await self.process_headline(
                     title="Crypto market trades steady as Bitcoin holds recent range",
                     src="coindesk",
@@ -117,23 +122,51 @@ class NewsHarvester:
             return
 
         while self._running:
+            now = time.time()
             try:
-                # Real RSS/API fetcher (e.g. CryptoPanic / CoinDesk RSS)
+                # Real RSS/API fetcher with strict timeout
                 await self._poll_feeds()
             except Exception as e:
                 logger.error(f"[NEWS_HARVESTER] Poll loop error: {e}", exc_info=True)
-                await asyncio.sleep(3)
+
+            # Check staleness fail-closed condition: if news is stale > 300s, trigger emergency VETO
+            if (now - self._last_successful_poll_ts) > self.MAX_STALENESS_TIMEOUT_S:
+                if not self._stale_veto_emitted:
+                    logger.critical(
+                        f"[NEWS_HARVESTER] News feed is STALE (last update {now - self._last_successful_poll_ts:.1f}s ago > 300s). "
+                        f"Emitting structural_adverse event to trigger global trade VETO."
+                    )
+                    stale_event = NewsEvent(
+                        id=f"NE-STALE-{int(now)}",
+                        ts=int(now * 1000),
+                        src="news_watchdog",
+                        domain="system",
+                        tier="T1",
+                        impact="structural_adverse",
+                        pol=-0.80,
+                        vel_10m=0,
+                        asset="ALL",
+                        ttl_min=15,
+                        title="EMERGENCY: News feed connection stale (>300s). All trading halted.",
+                        raw="NEWS_STALENESS_TRIGGERED_VETO",
+                    )
+                    if self.on_event_cb:
+                        await self.on_event_cb(stale_event)
+                    self._stale_veto_emitted = True
+            else:
+                self._stale_veto_emitted = False
+
             await asyncio.sleep(self.poll_interval_s)
 
     async def _poll_feeds(self) -> None:
-        """Poll public RSS feed."""
+        """Poll public RSS feed with strict 5.0s network timeout."""
         headers = {"User-Agent": "EDGE-Proprietary-Bot/1.0"}
-        async with aiohttp.ClientSession(headers=headers) as session:
+        timeout = aiohttp.ClientTimeout(total=5.0)
+        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
             try:
-                async with session.get("https://www.coindesk.com/arc/outboundfeeds/rss/", timeout=10.0) as resp:
+                async with session.get("https://www.coindesk.com/arc/outboundfeeds/rss/") as resp:
                     if resp.status == 200:
                         text = await resp.text()
-                        # Extract simple items
                         items = text.split("<item>")
                         for item in items[1:6]:
                             if "<title>" in item and "</title>" in item:
@@ -145,6 +178,7 @@ class NewsHarvester:
                                     domain="coindesk.com",
                                     tier="T2",
                                 )
+                        self._last_successful_poll_ts = time.time()
             except Exception as e:
                 logger.debug(f"[NEWS_HARVESTER] Feed fetch notice: {e}")
 

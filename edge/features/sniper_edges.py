@@ -230,8 +230,10 @@ def construct_i13_targets(
     sl: float,
     atr_val: float,
     epsilon: float = 0.0,
+    tp1_r: float = 1.0,
+    tp2_r: float = 2.2,
 ) -> dict[str, Any]:
-    """I13: Asymmetric Target Construction (TP1 = 1.0R, TP2 = 2.2R, Chandelier Stop).
+    """I13: Asymmetric Target Construction (Defaults: TP1 = 1.0R, TP2 = 2.2R, Chandelier Stop).
 
     Structural invariant: Initial R:R >= 1.8 required pre-trade.
     """
@@ -240,18 +242,18 @@ def construct_i13_targets(
         risk_dist = entry - sl
         if risk_dist <= 0:
             return {"valid": False, "tp1": 0.0, "tp2": 0.0, "rr": 0.0}
-        tp1 = entry + 1.0 * risk_dist
-        tp2 = entry + 2.2 * risk_dist
+        tp1 = entry + tp1_r * risk_dist
+        tp2 = entry + tp2_r * risk_dist
         be_sl = entry + epsilon
     else:
         risk_dist = sl - entry
         if risk_dist <= 0:
             return {"valid": False, "tp1": 0.0, "tp2": 0.0, "rr": 0.0}
-        tp1 = entry - 1.0 * risk_dist
-        tp2 = entry - 2.2 * risk_dist
+        tp1 = entry - tp1_r * risk_dist
+        tp2 = entry - tp2_r * risk_dist
         be_sl = entry - epsilon
 
-    rr = 2.2  # Max target R:R
+    rr = tp2_r  # Max target R:R
     return {
         "valid": rr >= 1.8,
         "entry": entry,

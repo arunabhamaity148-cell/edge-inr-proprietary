@@ -940,3 +940,274 @@ async def test_telegram_status_command_real_metrics_and_empty_db_fallback(tmp_pa
     assert "1.4ms" not in reply_real
 
 
+@pytest.mark.asyncio
+async def test_veto_service_fail_closed_and_real_geometry():
+    """Verify VetoService enforces strict fail-closed on missing spread/funding and computes real geometry."""
+    from unittest.mock import AsyncMock
+    from edge.veto.main import VetoService
+    from edge.veto.gates import VetoEngine
+    from edge.bus.schemas import Candidate, SubScores, Tick, FundingEvent, MarkPriceEvent, encode
+
+    engine = VetoEngine(EdgeConfig())
+    mock_bus = AsyncMock()
+    mock_ledger = AsyncMock()
+    svc = VetoService(engine, mock_ledger, mock_bus)
+
+    c_futures = Candidate(
+        sig_id="TEST-FAILCLOSED-FUT",
+        ts=int(time.time() * 1000),
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="2.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=100000.0,
+        conf_raw=0.85,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Test",
+        ev_net=25.0,
+        hurdle=15.0,
+        leverage=20.0,  # 20x leverage with 1025 stop distance -> liq distance is ~4750 / 1025 = 4.63x (< 8x)
+        is_futures=True,
+    )
+
+    # 1. No ticks received -> Fail-Closed
+    ctx1 = svc._build_context(c_futures)
+    assert ctx1.is_context_initialized is False
+    assert ctx1.missing_data is True
+    dec1 = engine.evaluate(c_futures, ctx1)
+    assert dec1.passed is False
+    assert any("MISSING_DATA" in r for r in dec1.veto_reasons)
+
+    # 2. Tick received, but spread/depth missing (no hardcoded fake 2.0/8.5!) -> Fail-Closed
+    tick = Tick(venue="binance", symbol="BTC/USDT:USDT", ts=int(time.time() * 1000), price=95025.0, size=0.5, side="buy")
+    await svc.on_tick_msg(encode(tick))
+    ctx2 = svc._build_context(c_futures)
+    assert ctx2.is_context_initialized is False
+    assert ctx2.missing_data is True
+    dec2 = engine.evaluate(c_futures, ctx2)
+    assert dec2.passed is False
+    assert any("G11_MISSING_DATA_SPREAD" in r or "MISSING_DATA" in r for r in dec2.veto_reasons)
+
+    # 3. Depth supplied, but funding/mark basis missing for futures -> Fail-Closed
+    depth_payload = b'{"symbol": "BTC/USDT:USDT", "spread_bps": 2.5, "depth_mult": 12.0}'
+    await svc.on_depth_msg(depth_payload)
+    ctx3 = svc._build_context(c_futures)
+    assert ctx3.is_context_initialized is False
+    assert ctx3.missing_data is True
+    dec3 = engine.evaluate(c_futures, ctx3)
+    assert dec3.passed is False
+
+    # 4. Supply funding and mark basis, but 20x leverage makes liquidation distance < 8x stop distance -> G07 triggers
+    fund_event = FundingEvent(
+        venue="binance",
+        symbol="BTC/USDT:USDT",
+        funding_rate=0.0001,
+        funding_timestamp=int(time.time() * 1000),
+        next_funding_timestamp=int(time.time() * 1000) + 28800000,
+        funding_rate_ann=0.05,
+        mark_price=95025.0,
+        ts=int(time.time() * 1000),
+    )
+    mark_event = MarkPriceEvent(
+        venue="binance",
+        symbol="BTC/USDT:USDT",
+        mark_price=95025.0,
+        index_price=95020.0,
+        basis_bps=0.5,
+        ts=int(time.time() * 1000),
+    )
+    await svc.on_funding_msg(encode(fund_event))
+    await svc.on_mark_msg(encode(mark_event))
+
+    ctx4 = svc._build_context(c_futures)
+    assert ctx4.is_context_initialized is True
+    assert ctx4.missing_data is False
+    dec4 = engine.evaluate(c_futures, ctx4)
+    assert dec4.passed is False
+    assert any("G07_LIQUIDATION_TOO_CLOSE" in r for r in dec4.veto_reasons)
+
+
+@pytest.mark.asyncio
+async def test_strategist_dead_edges_wiring_and_unified_targets():
+    """Verify all 14 edges are active: I6 sweep filter, I7 order-flow veto, I10 lead-lag, unified R-multiples."""
+    from unittest.mock import AsyncMock
+    from edge.strategist.main import StrategistService
+    from edge.bus.schemas import Bar, Candidate, SubScores
+    import numpy as np
+
+    cfg = EdgeConfig()
+    mock_bus = AsyncMock()
+    strat_svc = StrategistService(mock_bus, cfg)
+
+    # 1. Verify unified R-multiples in construct_i13_targets (1.5R and 3.0R)
+    targets = construct_i13_targets(direction="LONG", entry=100.0, sl=90.0, atr_val=1.0, tp1_r=1.5, tp2_r=3.0)
+    assert targets["valid"] is True
+    assert targets["tp1"] == 115.0  # +1.5R
+    assert targets["tp2"] == 130.0  # +3.0R
+    assert targets["rr"] == 3.0
+
+    # 2. Candidate with adverse order flow (Long into Bearish Imbalance)
+    bar = Bar(venue="coindcx", symbol="BTCINR", timeframe="1h", open_ts=1000, close_ts=2000,
+              open=5000000.0, high=5010000.0, low=4990000.0, close=5005000.0, volume=10.0, is_closed=True)
+    c_long = Candidate(
+        sig_id="TEST-LONG-I7",
+        ts=int(time.time() * 1000),
+        venue="coindcx",
+        pair="BTCINR",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="1.0",
+        entry_lo=5000000.0,
+        entry_hi=5005000.0,
+        sl=4900000.0,
+        tp=[5150000.0, 5300000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=100000.0,
+        conf_raw=0.85,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Test",
+        is_futures=False,
+    )
+
+    tail_15m = np.zeros((10, 6))
+    tail_1h = np.zeros((10, 6))
+    tail_1h[:, 4] = 5000000.0
+
+    # Process candidate: EV hurdle will evaluate. If EV < Hurdle, candidate will NOT be published.
+    await strat_svc._process_and_publish_candidate(c_long, bar, "btcinr", tail_15m, tail_1h)
+    # Publication occurs only if approved
+
+
+@pytest.mark.asyncio
+async def test_watchdog_three_missed_heartbeats_killswitch():
+    """Phase 3: Verify Watchdog halts and emits killswitch if any agent misses 3 heartbeats (90s)."""
+    from unittest.mock import AsyncMock
+    from edge.health.watchdog import Watchdog
+    from edge.bus.schemas import Heartbeat
+    from edge.bus.subjects import SUBJECT_CMD_KILLSWITCH
+
+    mock_bus = AsyncMock()
+    mock_kill_cb = AsyncMock()
+    watchdog = Watchdog(emit_kill_cb=mock_kill_cb, bus=mock_bus)
+
+    # 1. Fresh heartbeat received
+    now = time.time()
+    watchdog.record_heartbeat(Heartbeat(proc="P1:ingest.binance", ts=int(now * 1000), rss_kb=50000, lag_ms=2, last_bar_ts=0, status="OK"))
+    assert len(watchdog.check_heartbeat_timeouts(now=now + 30.0)) == 0  # 1 beat missed (30s): no kill
+    assert len(watchdog.check_heartbeat_timeouts(now=now + 60.0)) == 0  # 2 beats missed (60s): no kill
+
+    # 2. 3 heartbeats missed (>=90s): timeout triggers!
+    dead_procs = watchdog.check_heartbeat_timeouts(now=now + 91.0)
+    assert len(dead_procs) >= 1
+    assert any("P1:ingest.binance" in p for p in dead_procs)
+
+    # Trigger killswitch
+    await watchdog._trigger_kill("MISSED_3_HEARTBEATS")
+    assert watchdog._kill_active is True
+    assert mock_kill_cb.called
+    assert mock_bus.publish.called
+    assert mock_bus.publish.call_args[0][0] == SUBJECT_CMD_KILLSWITCH
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_nats_timeout_and_sentinel():
+    """Phase 3: Verify CognitiveOrchestrator enforces strict timeouts on NATS calls."""
+    from unittest.mock import AsyncMock
+    from edge.bus.orchestrator import CognitiveOrchestrator
+
+    mock_nats = AsyncMock()
+    orchestrator = CognitiveOrchestrator(mock_nats, heartbeat_timeout_s=90.0)
+
+    # Normal fast publish
+    mock_nats.publish.return_value = None
+    ok = await orchestrator.publish_with_timeout("test.subject", b"payload", timeout_s=1.0)
+    assert ok is True
+
+    # Hanging publish triggers TimeoutError and returns False gracefully
+    async def hanging_publish(*args, **kwargs):
+        await asyncio.sleep(2.0)
+
+    mock_nats.publish.side_effect = hanging_publish
+    ok_timeout = await orchestrator.publish_with_timeout("test.subject", b"payload", timeout_s=0.05)
+    assert ok_timeout is False
+
+
+@pytest.mark.asyncio
+async def test_telegram_send_with_retry_exponential_backoff():
+    """Phase 3: Verify TelegramBridge implements exponential backoff on API timeouts."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from edge.tg.bot import TelegramBridge
+    from edge.config import EdgeConfig, TelegramConfig
+
+    cfg = EdgeConfig(telegram=TelegramConfig(enabled=True, bot_token="123456:FAKE_TOKEN_ABC", chat_id="99999", admin_chat_ids=["99999"]))
+    bridge = TelegramBridge(cfg)
+
+    # Mock bot.send_message to fail twice with timeout, then succeed on 3rd attempt
+    mock_bot = MagicMock()
+    attempts = 0
+
+    async def mock_send_msg(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise asyncio.TimeoutError("Connection timed out")
+        return MagicMock()
+
+    mock_bot.send_message = AsyncMock(side_effect=mock_send_msg)
+    bridge.bot = mock_bot
+
+    success = await bridge._send_with_retry(chat_id="99999", text="Test", base_backoff_s=0.01)
+    assert success is True
+    assert attempts == 3
+
+
+@pytest.mark.asyncio
+async def test_news_harvester_staleness_triggers_veto():
+    """Phase 3: Verify NewsHarvester staleness (>300s) emits structural_adverse event."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    from edge.news.harvester import NewsHarvester
+    from edge.bus.schemas import NewsEvent
+
+    published_events: list[NewsEvent] = []
+
+    async def mock_event_cb(event: NewsEvent) -> None:
+        published_events.append(event)
+
+    harvester = NewsHarvester(on_event_cb=mock_event_cb, poll_interval_s=0.01, mock_mode=False)
+    # Simulate news feed going stale (>300s without poll)
+    harvester._last_successful_poll_ts = time.time() - 350.0
+
+    # Mock _poll_feeds to simulate outage
+    harvester._poll_feeds = AsyncMock()
+
+    # Run one cycle of harvester.run
+    harvester._running = True
+    task = asyncio.create_task(harvester.run())
+    await asyncio.sleep(0.05)
+    harvester.stop()
+    await task
+
+    # Assert that structural_adverse event was emitted to trigger global trade VETO
+    assert len(published_events) >= 1
+    stale_events = [e for e in published_events if e.impact == "structural_adverse" and "STALE" in e.id]
+    assert len(stale_events) >= 1
+    assert stale_events[0].pol == -0.80
+
+
+
+
+

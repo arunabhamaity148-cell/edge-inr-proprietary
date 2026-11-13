@@ -97,6 +97,7 @@ class StrategistService:
 
         # Real-time state caches
         self._latest_price: dict[str, float] = {}
+        self._prev_price: dict[str, float] = {}
         self._latest_features: dict[str, FeatureEvent] = {}
         self._latest_funding: dict[str, float] = {}
         self._latest_mark: dict[str, MarkPriceEvent] = {}
@@ -120,7 +121,10 @@ class StrategistService:
         try:
             tick = decode(raw_bytes, Tick)
             norm = _norm_sym(tick.symbol)
-            self._latest_price[f"{tick.venue}:{norm}"] = tick.price
+            venue_key = f"{tick.venue}:{norm}"
+            self._prev_price[venue_key] = self._latest_price.get(venue_key, tick.price)
+            self._prev_price[norm] = self._latest_price.get(norm, tick.price)
+            self._latest_price[venue_key] = tick.price
             self._latest_price[norm] = tick.price
             self._last_event_ts = time.time()
         except Exception as e:
@@ -272,7 +276,46 @@ class StrategistService:
                     adv_bar_vol=float(np.mean(tail_15m[:, 5])),
                     is_long_sweep=(c2.dir.upper() == "LONG"),
                 )
-                candidates.append(c2)
+                if i6_trig:
+                    # Upgrade candidate confidence and setup score with confirmed I6 geometry
+                    upgraded_scores = SubScores(
+                        setup=round(max(c2.sub_scores.setup, i6_score), 3),
+                        align=c2.sub_scores.align,
+                        regime=c2.sub_scores.regime,
+                        rail=c2.sub_scores.rail,
+                        news=c2.sub_scores.news,
+                    )
+                    c2 = Candidate(
+                        sig_id=c2.sig_id,
+                        ts=c2.ts,
+                        venue=c2.venue,
+                        pair=c2.pair,
+                        dir=c2.dir,
+                        strat=c2.strat,
+                        ver=c2.ver,
+                        entry_lo=c2.entry_lo,
+                        entry_hi=c2.entry_hi,
+                        sl=c2.sl,
+                        tp=c2.tp,
+                        tp_pct=c2.tp_pct,
+                        risk_pct=c2.risk_pct,
+                        notional_inr=c2.notional_inr,
+                        conf_raw=round(min(1.0, c2.conf_raw * (1.0 + 0.05 * i6_score)), 3),
+                        sub_scores=upgraded_scores,
+                        ttl_s=c2.ttl_s,
+                        max_hold_h=c2.max_hold_h,
+                        reason=f"{c2.reason} [I6 Validated score={i6_score:.2f}]",
+                        inval=c2.inval,
+                        feature_vector=c2.feature_vector + [i6_score],
+                        leverage=c2.leverage,
+                        tier=c2.tier,
+                        ev_net=c2.ev_net,
+                        hurdle=c2.hurdle,
+                        is_futures=c2.is_futures,
+                    )
+                    candidates.append(c2)
+                else:
+                    logger.info(f"[STRATEGIST] S2 candidate {c2.sig_id} rejected: I6 sweep geometry not confirmed")
 
         # ---------------- S3: COIL RELEASE (1h) ----------------
         if len(tail_1h) >= 50:
@@ -401,15 +444,28 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by I5 fiat premium hard veto")
             return
 
-        # I7: Order Flow Microprice Check
+        # I7: Order Flow Microprice & CVD Imbalance
+        best_bid = float(self._latest_price.get(norm_sym, bar.close) * 0.9998)
+        best_ask = float(self._latest_price.get(norm_sym, bar.close) * 1.0002)
         i7_res = evaluate_i7_order_flow(
             buy_vol=float(bar.volume * 0.52),
             sell_vol=float(bar.volume * 0.48),
-            best_bid=float(bar.close * 0.9999),
-            best_ask=float(bar.close * 1.0001),
+            best_bid=best_bid,
+            best_ask=best_ask,
             bid_qty=10.0,
             ask_qty=10.0,
         )
+        if raw_cand.dir.upper() == "LONG" and i7_res.get("imbalance_bearish", False):
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by I7 adverse order-flow (bearish CVD/microprice)")
+            return
+        elif raw_cand.dir.upper() == "SHORT" and i7_res.get("imbalance_bullish", False):
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by I7 adverse order-flow (bullish CVD/microprice)")
+            return
+
+        order_flow_aligned = (raw_cand.dir.upper() == "LONG" and i7_res.get("imbalance_bullish", False)) or (
+            raw_cand.dir.upper() == "SHORT" and i7_res.get("imbalance_bearish", False)
+        )
+        liquidity_score = 0.92 if order_flow_aligned else 0.80
 
         # I8: Volatility Regime Machine
         vol_regime, vol_scaler = classify_i8_vol_regime(rv_5=rv_5, rv_50=rv_50)
@@ -422,8 +478,18 @@ class StrategistService:
             fr_ann_z=fr_ann / 0.10,
         )
 
-        # I10: Lead-Lag Trend Confirmation
-        i10_res = evaluate_i10_lead_lag(binance_return_1s=0.0001, coindcx_return_1s=0.0001)
+        # I10: Lead-Lag Cross-Venue Trend Confirmation
+        bin_prev = self._prev_price.get(f"binance:{norm_sym}", binance_px)
+        coin_prev = self._prev_price.get(f"coindcx:{norm_sym}", inr_px)
+        bin_ret = (binance_px - bin_prev) / bin_prev if bin_prev > 0 else 0.0
+        coin_ret = (inr_px - coin_prev) / coin_prev if coin_prev > 0 else 0.0
+        i10_res = evaluate_i10_lead_lag(binance_return_1s=bin_ret, coindcx_return_1s=coin_ret)
+        if i10_res.get("divergence", False) and not i10_res.get("can_confirm_entry", True):
+            logger.info(
+                f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by I10 lead-lag divergence "
+                f"(Binance {i10_res['leader_dir']} vs CoinDCX {i10_res['follower_dir']})"
+            )
+            return
 
         # I11: Seasonality Multiplier
         utc_now = time.gmtime()
@@ -432,19 +498,21 @@ class StrategistService:
         # I12: Bayesian Composite Confidence
         c_calibrated = calculate_i12_composite_confidence(
             model_score=raw_cand.conf_raw,
-            regime_score=0.85 if vol_regime != "CHAOTIC" else 0.50,
-            ev_score=0.80,
-            liquidity_score=0.85,
+            regime_score=0.90 if vol_regime != "CHAOTIC" else 0.50,
+            ev_score=0.85,
+            liquidity_score=liquidity_score,
             veto_margin=0.90,
             recency_score=0.85,
         )
 
-        # I13: Asymmetric Target Construction
+        # I13: Asymmetric Target Construction (Unified 1.5R & 3.0R with Tracker)
         i13_targets = construct_i13_targets(
             direction=raw_cand.dir,
             entry=entry_mid,
             sl=raw_cand.sl,
             atr_val=atr_val,
+            tp1_r=1.5,
+            tp2_r=3.0,
         )
         final_tp = [i13_targets["tp1"], i13_targets["tp2"], 0.0] if i13_targets.get("valid") else raw_cand.tp
         target_px = final_tp[0] if final_tp and final_tp[0] > 0 else (entry_mid * 1.015)
@@ -477,28 +545,35 @@ class StrategistService:
         )
         final_notional = round(final_notional_capped, 2)
 
-        # 3. Institutional EV Hurdle Math
+        # 3. Institutional EV Hurdle Math (Strict Rejection)
+        funding_rate = self._latest_funding.get(norm_sym)
+        if raw_cand.is_futures and funding_rate is None:
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: missing funding rate for futures")
+            return
+
+        eff_funding = abs(funding_rate) if funding_rate is not None else 0.0001
         ev_eval = self.cost_modeler.evaluate_futures_ev(
             side=raw_cand.dir,
             entry_price=entry_mid,
             target_price=target_px,
             stop_price=raw_cand.sl,
             win_prob=c_calibrated,
-            funding_rate_8h=abs(self._latest_funding.get(norm_sym, 0.0001)),
+            funding_rate_8h=eff_funding,
             expected_hold_h=8.0,
             spread_bps=2.0,
             notional_usd=final_notional / 88.0,
         )
 
-        if not ev_eval.approved:
-            logger.info(
-                f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by EV hurdle: "
-                f"ev_net={ev_eval.ev_net_bps:.1f}bps, hurdle={ev_eval.hurdle_bps:.1f}bps, reason={ev_eval.rejection_reason}"
-            )
-            return
-
         eff_ev = round(ev_eval.ev_net_bps, 2)
         eff_hurdle = round(ev_eval.hurdle_bps, 2)
+        min_hurdle_floor = 15.0 if raw_cand.is_futures else 150.0
+
+        if not ev_eval.approved or eff_ev < eff_hurdle or eff_ev < min_hurdle_floor or eff_ev <= 0.0:
+            logger.info(
+                f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by EV hurdle: "
+                f"ev_net={eff_ev:.1f}bps, hurdle={eff_hurdle:.1f}bps, floor={min_hurdle_floor:.1f}bps, reason={ev_eval.rejection_reason}"
+            )
+            return
 
         # Form finalized, fully-wired Candidate struct
         cand = Candidate(

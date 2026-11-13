@@ -62,7 +62,7 @@ class GateContext:
     funding_flipped_recently: bool = False
 
     # G03 EV Hurdle
-    ev_net_bps: float = 25.0
+    ev_net_bps: float = 0.0  # Fail-Closed: 0.0 ensures unprovided EV fails G03
     min_ev_hurdle_bps: float = 15.0
 
     # G04-G05 Open Interest

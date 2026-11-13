@@ -48,7 +48,9 @@ def get_process_rss_kb() -> int:
 class Watchdog:
     """Supervises process heartbeats, memory usage, and triggers fail-safe kill-switches."""
 
-    HEARTBEAT_TIMEOUT_S = 90.0  # Blueprint §4.2: heartbeat gap > 90s forces kill
+    HEARTBEAT_INTERVAL_S: float = 30.0  # Canonical agent heartbeat emission period
+    MAX_MISSED_HEARTBEATS: int = 3      # Killswitch triggered after 3 missed beats
+    HEARTBEAT_TIMEOUT_S: float = HEARTBEAT_INTERVAL_S * MAX_MISSED_HEARTBEATS  # 90.0s
     MEMORY_CRITICAL_KB = 800 * 1024  # 800 MB RSS ceiling
 
     CRITICAL_PROCESSES = [
@@ -76,6 +78,7 @@ class Watchdog:
         self._proc_rss: dict[str, int] = {}
         self._kill_active: bool = False
         self._running: bool = False
+        self._start_time: float = time.time()
         self._ticks_since_sample: int = 0
         self._last_tick_sample_time: float = time.time()
 
@@ -158,7 +161,7 @@ class Watchdog:
         return metrics
 
     async def _trigger_kill(self, reason: str) -> None:
-        """Emit emergency kill-switch command."""
+        """Emit emergency kill-switch command and halt all operations."""
         self._kill_active = True
         kill = Kill(
             state=True,
@@ -168,7 +171,35 @@ class Watchdog:
         )
         logger.critical(f"[WATCHDOG_KILL] Global kill activated: {reason}")
         if self.emit_kill_cb:
-            await self.emit_kill_cb(kill)
+            try:
+                await self.emit_kill_cb(kill)
+            except Exception as e:
+                logger.error(f"[WATCHDOG] emit_kill_cb exception: {e}")
+        if self.bus and hasattr(self.bus, "publish"):
+            try:
+                await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
+                logger.critical(f"[WATCHDOG] Killswitch command published to {SUBJECT_CMD_KILLSWITCH}")
+            except Exception as exc:
+                logger.error(f"[WATCHDOG] Failed to publish kill to {SUBJECT_CMD_KILLSWITCH}: {exc}")
+
+    def check_heartbeat_timeouts(self, now: float | None = None) -> list[str]:
+        """Check all critical processes and tracked services for >=3 missed heartbeats (>90s)."""
+        current_time = now if now is not None else time.time()
+        dead_procs: list[str] = []
+
+        # 1. Check all actively tracked processes
+        for proc, last_ts in list(self._last_heartbeat.items()):
+            gap = current_time - last_ts
+            if gap >= self.HEARTBEAT_TIMEOUT_S:
+                dead_procs.append(f"{proc} (gap={gap:.1f}s)")
+
+        # 2. Check registered critical processes that haven't sent a heartbeat within timeout
+        if (current_time - self._start_time) >= self.HEARTBEAT_TIMEOUT_S:
+            for proc in self.CRITICAL_PROCESSES:
+                if proc not in self._last_heartbeat:
+                    dead_procs.append(f"{proc} (never reported)")
+
+        return dead_procs
 
     async def _supervisor_loop(self) -> None:
         """Periodic supervisor loop checking heartbeat timeouts and local RSS."""
@@ -182,15 +213,15 @@ class Watchdog:
             if local_rss > self.MEMORY_CRITICAL_KB:
                 await self._trigger_kill(f"WATCHDOG_LOCAL_OOM_{local_rss}KB")
 
-            # 2. Check heartbeat gaps for running critical services
-            for proc, last_ts in list(self._last_heartbeat.items()):
-                gap = now - last_ts
-                if gap > self.HEARTBEAT_TIMEOUT_S and not self._kill_active:
-                    logger.critical(
-                        f"[WATCHDOG_GAP] Heartbeat gap of {gap:.1f}s detected "
-                        f"on critical service '{proc}' (>90s). Triggering emergency kill."
-                    )
-                    await self._trigger_kill(f"HEARTBEAT_GAP_{proc}_{gap:.1f}S")
+            # 2. Check heartbeat gaps for critical services (missed 3 heartbeats)
+            dead_procs = self.check_heartbeat_timeouts(now)
+            if dead_procs and not self._kill_active:
+                dead_str = ", ".join(dead_procs)
+                logger.critical(
+                    f"[WATCHDOG_GAP] 3 missed heartbeats detected on critical services: {dead_str}. "
+                    f"Triggering emergency kill."
+                )
+                await self._trigger_kill(f"MISSED_3_HEARTBEATS_{dead_str}")
 
     async def _telemetry_loop(self) -> None:
         """Periodic loop actively sampling real system telemetry every 5 seconds."""

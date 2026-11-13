@@ -26,8 +26,13 @@ async def main() -> None:
     await bus.connect()
 
     async def on_news_event(event: NewsEvent) -> None:
-        logger.info(f"[NEWS] Event: {event.asset} impact={event.impact} pol={event.pol:.2f} src={event.src}")
-        await bus.publish(SUBJECT_NEWS_EVENT, event)
+        try:
+            logger.info(f"[NEWS] Event: {event.asset} impact={event.impact} pol={event.pol:.2f} src={event.src}")
+            await asyncio.wait_for(bus.publish(SUBJECT_NEWS_EVENT, event), timeout=3.0)
+        except asyncio.TimeoutError:
+            logger.error(f"[NEWS] Timeout publishing news event {event.id} to {SUBJECT_NEWS_EVENT}")
+        except Exception as exc:
+            logger.error(f"[NEWS] Failed to publish news event {event.id}: {exc}", exc_info=True)
 
     harvester = NewsHarvester(
         on_event_cb=on_news_event,
