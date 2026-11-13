@@ -1,119 +1,108 @@
-# EDGE/INR Proprietary Multi-Agent Trading System — Top 1% Architect Guide (Benglish)
+# EDGE/INR Proprietary Crypto Trading Bot — Master Guide (Benglish)
 
-Namaskar! Eta holo **EDGE/INR Proprietary Multi-Agent Trading System** er complete master guide.
-Amader system-ti **9-Agent Cognitive Plane + MCP Architecture** ebong **Real-Time Trade State Machine & Position Tracker** niye gothito.
-
----
-
-## 1. System Overview & The 9-Agent Cognitive Plane
-
-System-ti 1GB RAM per VPS node boundary maintain kore 2-ti node-e bifurcated:
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                       VPS A: CORE                           │
-│  [A1: Feed Steward]  ─── MCP-CCXT L3 Depth & Tickers        │
-│  [A2: Alpha Researcher] ─ S1-S4 Quant Strategy Scanners     │
-│  [A5: Cost Modeler]   ── Slippage, Spread, TDS, 31.2% Tax   │
-└──────────────────────────────┬──────────────────────────────┘
-                               │ NATS (JetStream / Port 4222)
-┌──────────────────────────────▼──────────────────────────────┐
-│                       VPS B: GATE                           │
-│  [A0: Orchestrator]   ── NATS Router, Swarm Sentinel        │
-│  [A4: Risk & Veto]    ── 20-Gate Deterministic Stack        │
-│  [A6: Context Analyst]── MCP-News, Macro Blackout, FII/DII  │
-│  [A7: SRE & Watchdog] ── RSS Sentinel, Heartbeat Auditor    │
-│  [A8: Ledger & Tracker]─ SQLite DB, Trade State Machine     │
-│  [A9: Eval Curator]   ── Signal Validation, Interactive TG  │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### The 9 Autonomous Agents:
-1. **A0 (Orchestrator):** Message topology router & swarm sentinel. Fail-closed: 90s heartbeat gap hole trading halt kore.
-2. **A1 (Feed Steward):** `mcp-ccxt` adapter diye Binance Futures ar CoinDCX Spot-er L3 order book, depth, ar tickers pull kore.
-3. **A2 (Alpha Researcher):** 4-ti proprietary alpha strategies (S1 Basis-Snap, S2 Sweep-Fail, S3 Coil-Release, S4 Posn-Fade) run kore.
-4. **A4 (Risk & Veto Architect):** 20-Gate Veto engine (G0-G6). Hard killswitch, staleness checks, drawdown limits.
-5. **A5 (Cost Modeler & Execution):** Square-root market impact, 1% TDS, 31.2% VDA tax drag calculation, ebong Paper & Live Execution Engine (Limit/IOC only).
-6. **A6 (Context Analyst):** `mcp-news` adapter diye macro calendar (FOMC, CPI, RBI MPC) ar FII/DII flows analyze kore.
-7. **A7 (SRE & Watchdog):** Memory caps (240MB soft / 320MB hard) ar systemd process health guard kore.
-8. **A8 (Ledger & Trade Tracker):** Real-time Trade State Machine (`ACTIVE`, `TP1_HIT`, `TP2_HIT`, `SL_HIT`, `BE_HIT`).
-9. **A9 (Eval Curator):** Telegram interactive notification engine with inline confirmation buttons.
+Namaskar! Ei file-ta holo amader **EDGE/INR Proprietary Multi-Agent Crypto Trading Bot** er main homepage ar master guide. 
+Tumi jodi ekdom beginner hou (jemon ekjon school student notun kono topic sekhe), kono chinta nei! Ei document-e amra ekdom simple bhabe bujhbo:
+1. Ei bot-ta asole ki?
+2. Bot-ta ki bhabe amader taka banchiye profit kore?
+3. VPS-e bot-ta kivabe start, stop, ba restart korte hoy?
+4. Telegram diye kivabe bot control korte hoy?
 
 ---
 
-## 2. 1-Month Paper Trading & Trade State Machine
+## 1. Ei Bot-ta Asole Ki? (Simple Overview)
 
-Amader bot-ti 1-Month Paper Trading phase-e ache:
-- Default execution mode: `execution_mode: "paper"` in `config/edge.yaml`.
-- Real money risk zero! Sob signals real-time track hoy:
-  - **TP1 Hit (+1.5R):** Telegram alert ashe: `🚀 TP1 HIT (+1.5R)! Book 50%. Move SL to Entry (Breakeven).` Stop Loss automatic Entry price-e shift hoye jaay.
-  - **TP2 Hit (+3.0R):** Alert ashe: `🔥 TP2 HIT (+3.0R)! Book 30%. Trail SL to TP1 level.`
-  - **Stop Loss Hit (-1.0R):** Alert ashe: `🛑 SL HIT (-1R). Trade closed.` Max loss 1.0R-e strictly capped.
-  - **Breakeven Hit (0.0R):** Alert ashe: `🛡️ Breakeven Hit. Trade closed at 0R after TP1. Capital protected.`
+Sohoj bhashay bolte gele:
+- **Market Watcher:** Amader bot-ta 24 ghonta Binance (USDT perps) ar CoinDCX (INR spot) er price, order book, ar volume monitor kore.
+- **Smart Scanner:** Jokhon-i market-e kono high-probability swing ba mean-reversion setup toiri hoy, bot-ta instant scan kore signal banay.
+- **20-Gate Security Guard (Veto Layer):** Kono signal pawa matroi bot trade ney na! Tar age 20-ti kothin security gate (G0 theke G6) check kore dekhe: market crash korche kina, news kharap kina, liquidity ache kina. Jodi 1-tao risk thake, signal-ta **VETO** (block) hoye jaay.
+- **Human-in-the-Loop Execution (A1 Axiom):** Bot-er kache kono exchange API key ba withdrawal permission nei! Bot kokhono nijer theke direct real money order place kore na. Bot shudhu Telegram-e ekta sundor **Signal Card** pathay. Tumi CoinDCX app-e giye 1-2 minute er moddhe manually limit order place korbe.
+- **Real-Time Trade Tracker:** Ekbar order fill hoye gele, bot-er Tracker agent continuously oi trade track kore. TP1 hit hole automatically Stop-Loss-ke Entry-te (Breakeven) shift kore dey, jate pore market reverse korleo 1 taka-o loss na hoy!
 
 ---
 
-## 3. VPS Management & Services
+## 2. 2-Node VPS Setup (Kothay Ki Cholche?)
 
-Duto VPS-e shob services `systemd` background service hishebe run kore.
+Memory banchate ar crash theke bachte amra bot-ke duto choto 1GB RAM Oracle VPS-e bhag korechi:
 
-### VPS A (Core Node):
+| Node | Name | Kothay Ache? | Ki Kaaj Kore? |
+|---|---|---|---|
+| **VPS A** | **Core Node** | `edge-core` | Binance ar CoinDCX theke live data ingest kore, technical indicators banay, ar 4-ti strategy (S1-S4) scan kore candidate toiri kore. |
+| **VPS B** | **Gate Node** | `gate` | News scrape kore, 20-Gate Veto check chalay, SQLite database maintain kore, trade track kore, ar Telegram-e alert pathay. |
+
+Duto VPS aposh-e kotha bole **NATS Message Bus** diye (port 4222). VPS B AutoSSH tunnel diye VPS A-r NATS port forward kore connect thake.
+
+---
+
+## 3. Bot Kivabe Start / Stop Korbe? (VPS Terminal Commands)
+
+Duto VPS-e shob services Ubuntu `systemd` background process hishebe chole. Tumi terminal bondho kore dileo bot 24/7 cholte thakbe.
+
+### VPS A (Core Node) Commands:
 ```bash
-# Services Start kora:
+# 1. Shob Core services Start kora:
 sudo systemctl start edge-ingest edge-features edge-strategist
 
-# Services Status check kora:
+# 2. Check kora shob thikbhabe cholche kina (Green 'active' thakbe):
 sudo systemctl status edge-ingest edge-features edge-strategist
 
-# Restart kora:
+# 3. Kono dorkare Stop kora:
+sudo systemctl stop edge-ingest edge-features edge-strategist
+
+# 4. Restart kora:
 sudo systemctl restart edge-ingest edge-features edge-strategist
 ```
 
-### VPS B (Gate Node):
+### VPS B (Gate Node) Commands:
 ```bash
-# AutoSSH NATS tunnel start kora:
+# 1. Shobar age AutoSSH tunnel start korte hobe (NATS port 4222 connect kore):
 sudo systemctl start nats-tunnel
 
-# Gate services start kora:
+# 2. Gate services start kora:
 sudo systemctl start edge-news edge-veto edge-tg edge-watchdog
 
-# Status check kora:
+# 3. Check kora sob green active ache kina:
 sudo systemctl status nats-tunnel edge-news edge-veto edge-tg edge-watchdog
+
+# 4. Stop kora:
+sudo systemctl stop edge-news edge-veto edge-tg edge-watchdog nats-tunnel
+
+# 5. Restart kora:
+sudo systemctl restart nats-tunnel edge-news edge-veto edge-tg edge-watchdog
 ```
 
 ---
 
-## 4. Telegram Commands & Interactive Inline Buttons
+## 4. Telegram Basic Commands
 
-Telegram Bot-e interactive buttons ar text commands duto-i kaj kore:
+Telegram Bot-e giye ei simple commands pathale bot instant uttor debe:
 
-### Interactive Buttons on Signal Card:
-- `⚡ Confirm Fill`: Direct Telegram UI theke fill confirm kore trade tracking start hoy.
-- `🚫 Cancel`: Signal order cancel kore journal-e CANCELLED mark kore.
-- `❌ Emergency Close`: Position instantly flat kore.
-- `📊 Status`: Instant health snapshot dekhar jonno.
-
-### Text Commands:
-| Command | Ki Kaaj Kore? | Example Usage |
+| Command | Ki Kaaj Kore? | Example |
 |---|---|---|
-| `/status` | System health, 9-Agent status, memory usage, open trades. | `/status` |
-| `/help` | Reference guide dekhar jonno. | `/help` |
-| `/pause` | Signal scanners temporary freeze kore dey (active trades tracked). | `/pause` |
-| `/resume` | Signal scanners re-enable kore dey. | `/resume` |
-| `/liquidate` | **EMERGENCY!** Shob open order cancel & killswitch broadcast. | `/liquidate` |
-| `/fill <px>` | Manual fill record kora (e.g. `/fill 5198000`). | `/fill 5198000` |
-| `/sl <px>` | Manual stop-loss exit record kora. | `/sl 5052000` |
-| `/tp <n> <px>` | Manual target hit record kora (e.g. `/tp 1 5447000`). | `/tp 1 5447000` |
-| `/size <pct>` | Trade risk % override kora (e.g. `/size 0.5`). | `/size 0.5` |
-| `/calib` | Isotonic probability calibration table dekha. | `/calib` |
-| `/vetolog` | Last 10 gate veto events dekha. | `/vetolog` |
+| `/status` | Bot active kina, memory koto lagche, open trades ki ache sob dekha jaay. | `/status` |
+| `/help` | Shob commands er reference list ashe. | `/help` |
+| `/pause` | Notun signal generate kora temporary bondho kore dey (existing trades monitor kore). | `/pause` |
+| `/resume` | Pause theke abar normal scanning shuru kore dey. | `/resume` |
+| `/liquidate` | **EMERGENCY!** Shob trade close korte bole ar system freeze kore. | `/liquidate` |
+| `/size <pct>` | Trade risk change kora (e.g. 1% theke 0.5% kora). | `/size 0.5` |
+| `/fill <px>` | Tumi exchange-e order fill korle bot-ke janano. | `/fill 5198000` |
+| `/sl <px>` | Stop loss hit hole acknowledge kora. | `/sl 5052000` |
+| `/tp <n> <px>` | Target hit hole acknowledge kora. | `/tp 1 5447000` |
+| `/cancel` | Signal cancel hole bot-ke janano. | `/cancel` |
+| `/calib` | Win probability calibration table dekha. | `/calib` |
+| `/vetolog` | Gate keno kono trade reject koreche tar last 10 reasons dekha. | `/vetolog` |
 
 ---
 
-## 5. Verification Test Suite
+## 5. Master Documentation Index (A to Z Guide)
 
-Quant math, indicator closed-bar logic, zero division protection, trade state machine, cost modeler, ar execution engine test korte:
-```bash
-python -m pytest tests/ -v
-```
-All 20 institutional quant tests pass with 100% success.
+Amader `docs/` folder-e aro 9-ti detailed guide ache, step-by-step porar jonno:
+
+1. [docs/01_ARCHITECTURE.md](docs/01_ARCHITECTURE.md) — VPS A, VPS B, NATS, ar 9 Agents er connection diagram.
+2. [docs/02_AGENTS_GUIDE.md](docs/02_AGENTS_GUIDE.md) — A0 theke A9 obdi 9-ti Agent er complete porichiti.
+3. [docs/03_MCP_TOOLS.md](docs/03_MCP_TOOLS.md) — MCP ki? `mcp-ccxt` ar `mcp-news` kivabe data ane (USB port for AI).
+4. [docs/04_TRADING_LOGIC.md](docs/04_TRADING_LOGIC.md) — S1 theke S4 strategy ar G0 theke G6 Veto gates er simple explanation.
+5. [docs/05_SIGNAL_FLOW.md](docs/05_SIGNAL_FLOW.md) — Live tick theke Telegram signal obdi step-by-step A to Z flow.
+6. [docs/06_TRADE_TRACKING.md](docs/06_TRADE_TRACKING.md) — Tracker agent kivabe TP1, TP2, Breakeven, ar SL track kore.
+7. [docs/07_MATH_AND_RISK.md](docs/07_MATH_AND_RISK.md) — Quarter-Kelly, 31.2% VDA Tax drag, ar TCR math er sohoj hisheb.
+8. [docs/08_TELEGRAM_GUIDE.md](docs/08_TELEGRAM_GUIDE.md) — Telegram signal card kivabe porbe ar button use korbe.
+9. [docs/09_TROUBLESHOOTING.md](docs/09_TROUBLESHOOTING.md) — Kono service bondho hole journalctl log dekhe fix korar step-by-step upaay.

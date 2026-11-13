@@ -212,3 +212,34 @@ def test_zero_loss_rsi_handling():
     rsi_vals = rsi(rising_prices, period=14)
     assert not np.isnan(rsi_vals).any()
     assert rsi_vals[-1] == 100.0
+
+
+def test_tcr_calculation_and_zero_division():
+    """Verify Theta Coverage Ratio (TCR) handles zero drag and calculates correctly."""
+    # 3% expected gain, 0.01% funding per 8h, 24h hold (3 periods = 0.03% drag)
+    # TCR = 0.03 / 0.0003 = 100.0
+    tcr = RiskManager.calculate_tcr(expected_gain_pct=0.03, funding_rate_8h_pct=0.0001, max_hold_h=24)
+    assert tcr == 100.0
+
+    # Zero carry drag should return 999.0 safe default, no crash
+    zero_tcr = RiskManager.calculate_tcr(expected_gain_pct=0.03, funding_rate_8h_pct=0.0, max_hold_h=24)
+    assert zero_tcr == 999.0
+
+
+def test_invalid_payoff_ratio_kelly():
+    """Verify non-positive payoff ratio is safely rejected without ZeroDivisionError."""
+    config = RiskLimitsConfig(
+        default_risk_pct=0.01,
+        max_risk_pct=0.02,
+        tax_drag_rate=0.312,
+    )
+    rm = RiskManager(config)
+    res = rm.calculate_size(
+        equity_inr=500_000.0,
+        entry_px=50_000.0,
+        sl_px=48_000.0,
+        win_prob_cal=0.55,
+        payoff_b=0.0,  # Zero payoff
+    )
+    assert res.approved is False
+    assert res.rejection_reason == "INVALID_PAYOFF_RATIO"

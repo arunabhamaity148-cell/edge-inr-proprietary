@@ -71,6 +71,9 @@ class RiskManager:
         # 2. After-tax Kelly calculation (Blueprint §4.1)
         # b_net = b * (1 - 0.312)
         b_net = payoff_b * (1.0 - self.config.tax_drag_rate)
+        if b_net <= 0:
+            return SizingResult(0.0, 0.0, 0.0, 0.0, False, "INVALID_PAYOFF_RATIO")
+
         p = win_prob_cal
         q = 1.0 - p
 
@@ -100,7 +103,7 @@ class RiskManager:
 
         # Re-derive actual risk_inr after caps
         final_risk_inr = notional_capped * sl_distance_pct
-        final_risk_pct = final_risk_inr / equity_inr
+        final_risk_pct = final_risk_inr / equity_inr if equity_inr > 0 else 0.0
 
         return SizingResult(
             notional_inr=float(notional_capped),
@@ -110,6 +113,23 @@ class RiskManager:
             approved=True,
             rejection_reason="",
         )
+
+    @staticmethod
+    def calculate_tcr(
+        expected_gain_pct: float,
+        funding_rate_8h_pct: float = 0.0001,
+        max_hold_h: int = 24,
+    ) -> float:
+        """Calculate Theta Coverage Ratio (TCR) with zero division safety.
+
+        TCR = Expected Gain / Cumulative Carry Drag (Theta) over max holding period.
+        Benchmark: TCR >= 3.0 required for institutional trade approval.
+        """
+        hold_periods = max(1.0, float(max_hold_h) / 8.0)
+        theta_drag = abs(funding_rate_8h_pct) * hold_periods
+        if theta_drag <= 0:
+            return 999.0  # Infinite coverage when zero carry drag
+        return round(expected_gain_pct / theta_drag, 2)
 
     def record_trade_result(self, pnl_pct: float) -> None:
         """Update P&L trackers upon trade closure or human /fill ack."""

@@ -125,7 +125,10 @@ class MCPCCXTClient:
 
         try:
             exchange = await self._get_exchange(venue)
-            raw = await exchange.fetch_ticker(ccxt_sym)
+            raw = await asyncio.wait_for(
+                exchange.fetch_ticker(ccxt_sym),
+                timeout=5.0,
+            )
             now_ms = int(time.time() * 1000)
             ticker_ts = raw.get("timestamp") or now_ms
             is_stale = (now_ms - ticker_ts) > (self.stale_timeout_s * 1000)
@@ -184,7 +187,10 @@ class MCPCCXTClient:
         ccxt_sym = self._normalize_symbol(symbol, venue)
         try:
             exchange = await self._get_exchange(venue)
-            raw = await exchange.fetch_order_book(ccxt_sym, limit=limit)
+            raw = await asyncio.wait_for(
+                exchange.fetch_order_book(ccxt_sym, limit=limit),
+                timeout=5.0,
+            )
             now_ms = int(time.time() * 1000)
             book_ts = raw.get("timestamp") or now_ms
             is_stale = (now_ms - book_ts) > (self.stale_timeout_s * 1000)
