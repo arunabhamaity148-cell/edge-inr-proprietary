@@ -1,97 +1,121 @@
-# EDGE/INR Trading Strategies & Quant Logic (Benglish)
+# EDGE/INR Trading Strategies, 9-Agent Cognitive Plane & Quant Logic (Benglish)
 
-Ei document-e amra bujhbo amader 4-ti proprietary trading strategies (S1 theke S4), 7-tier Veto Gate stack (G0 theke G6), ar Indian crypto tax math keno amader system-ke eto safe banay.
+Ei document-e amra bujhbo amader proprietary **9-Agent Cognitive Plane**, **MCP Architecture**, **4-ti Alpha Strategies (S1-S4)**, **20-Gate Veto Stack (G0-G6)**, **Trade State Machine & Position Tracker**, ar **Indian VDA Tax Math**.
 
 ---
 
-## 1. Indian VDA Tax Regime & The 1.5% Move Requirement
+## 1. The 9-Agent Cognitive Plane + MCP Architecture
+
+Amader trading system-ti 9-ti autonomous specialized agent-e bibhakto. Memory efficiency (1GB RAM per VPS) maintain korar jonno system-ke 2-ti VPS-e distribute kora hoyeche:
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                       VPS A: CORE                           │
+│  [A1: Feed Steward]  ─── CCXT L3 Ingest, Ticker, Staleness  │
+│  [A2: Alpha Researcher] ─ S1-S4 Multi-Timeframe Scanners    │
+│  [A5: Cost Modeler]   ── Slippage, Spread, TDS, 31.2% Tax   │
+└──────────────────────────────┬──────────────────────────────┘
+                               │ NATS (JetStream / Port 4222)
+┌──────────────────────────────▼──────────────────────────────┐
+│                       VPS B: GATE                           │
+│  [A0: Orchestrator]   ── NATS Router, Health Sentinel       │
+│  [A4: Risk & Veto]    ── 20-Gate Stack, Killswitch          │
+│  [A6: Context Analyst]── MCP News, Macro Blackout, FII/DII  │
+│  [A7: SRE & Watchdog] ── RSS Monitor, Process Heartbeats    │
+│  [A8: Ledger & Tracker]─ SQLite DB, Trade State Machine     │
+│  [A9: Eval Curator]   ── Signal Validation, Telegram Cards  │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 9-Agent Roles & Responsibilities:
+1. **A0 (Cognitive Orchestrator):** Shob agent-er NATS message routing ar heartbeat monitor kore. Kono agent 90s heartbeat miss korle instantly A4-ke signal pathiye system fail-closed kore.
+2. **A1 (Feed Steward):** `mcp-ccxt` adapter diye Binance Futures ar CoinDCX Spot-er L3 order book, depth, ar tickers pull kore. Stale data (60s+ old) hole automatic reject kore.
+3. **A2 (Alpha Researcher):** Closed-bar indicator data niye S1 theke S4 strategy scan kore `Candidate` struct emit kore.
+4. **A4 (Risk & Veto Architect):** 20-Gate deterministic gate stack chaliye candidate approve ba veto kore.
+5. **A5 (Cost Modeler & Execution):** Order execution friction, square-root market impact, 1% TDS, 31.2% VDA tax calculate kore. Paper ar Live (Limit/IOC only) execution handle kore.
+6. **A6 (Context Analyst):** `mcp-news` adapter diye US FOMC, Core CPI, RBI Repo rate decisions, FII/DII flows track kore. Blackout window (+/-20 min) active thakle trading halt kore.
+7. **A7 (SRE & Watchdog):** Process health, RSS memory (240MB soft / 320MB hard limit) samle rakhe.
+8. **A8 (Ledger & Trade Tracker):** SQLite-e trade lifecycle track kore (ACTIVE $\to$ TP1 $\to$ TP2 $\to$ SL $\to$ BE).
+9. **A9 (Eval Curator):** Telegram-e pathanor age candidate geometry validate kore, premium Markdown format ar interactive inline buttons (`⚡ Confirm Fill`, `🚫 Cancel`, `❌ Emergency Close`) generate kore.
+
+---
+
+## 2. Trade State Machine & Position Tracker (Agent A8)
+
+Amader system manual execution ar 1-Month Paper Trading phase-e cholche. Ekbar Telegram-e signal fire korle, Tracker agent (A8) oi trade-ke SQLite-e `ACTIVE` status-e register kore ar continuously live price monitor kore.
+
+### Trade State Lifecycle Diagram:
+```
+           ┌──────────┐
+           │  ACTIVE  │
+           └────┬─────┘
+                │
+     ┌──────────┴──────────┐
+     │ Price <= SL         │ Price >= TP1 (+1.5R)
+     ▼                     ▼
+┌──────────┐         ┌───────────┐
+│  SL_HIT  │         │  TP1_HIT  │ ──► [ACTION: Move SL to Breakeven (Entry)!]
+└──────────┘         └─────┬─────┘
+ (Loss = -1.0R)            │
+ (Closed)       ┌──────────┴──────────┐
+                │ Price <= Breakeven  │ Price >= TP2 (+3.0R)
+                ▼                     ▼
+          ┌──────────┐          ┌───────────┐
+          │  BE_HIT  │          │  TP2_HIT  │ ──► [ACTION: Trail SL to TP1 level]
+          └──────────┘          └─────┬─────┘
+          (0.0R Loss,                 │ Runner 20% Trails 1H EMA20
+           Capital Safe)              ▼
+                                ┌───────────┐
+                                │ FULL_EXIT │
+                                └───────────┘
+```
+
+### The Golden Rule: Breakeven Shift
+- **TP1 Hit (+1.5R Gain):** System 50% position book korar instruction dey ebong sathe sathe Stop-Loss-ke entry price-e (Breakeven) move kore dey!
+- **Zero Downside Guarantee:** TP1 hit hoye gele ei trade-e ar 1 taka-o loss hote pare na! Market jodi reverse-o kore, remaining position `0.0R` Breakeven-e close hobe. Trader-er initial profit 100% secure!
+- **TP2 Hit (+3.0R Gain):** Aro 30% position book kora hoy, ebong Stop-Loss-ke TP1-er level-e trail kora hoy. Remaining 20% runner 1H EMA20 trail kore chole.
+
+---
+
+## 3. Indian VDA Tax Regime & The 1.5% Move Math
 
 ### Keno Scalping Banned?
-India-te 2022 theke Crypto (Virtual Digital Assets / VDA)-r upor khub kothin tax rules ache:
-1. **30% Flat Tax + 4% Cess = 31.2% Tax:** Tumi profit korle 31.2% tax dite hobe.
-2. **NO LOSS OFFSET (Crucial Rule):** Ekti trade-e loss hole, onno trade-er profit theke oi loss deduct kora jaay na! Prottek winning trade-er gross profit-er upor 31.2% tax dite hobe.
-3. **1% TDS per transaction:** Entry ar exit-e 1% kore TDS cash freeze thake.
-4. **Exchange Taker Fee & Spread:** CoinDCX round trip $\approx 0.50\%$.
+India-te 2022 theke Crypto (Virtual Digital Assets / VDA)-r upor kothin tax law:
+1. **31.2% Flat Tax (30% VDA + 4% Cess):** Prottek winning trade-er gross gain-e 31.2% tax.
+2. **NO LOSS OFFSET (Crucial Invariant):** Winning trade theke losing trade-er loss minus kora allowed na!
+3. **1% TDS (Section 194S):** Exit proceeds-e 1% TDS freeze thake.
+4. **Exchange Taker Fee + Spread:** $\approx 0.50\%$ round-trip.
 
-### Result:
-Choto choto 0.3% ba 0.5% er scalping trade korle arithmetic hishebe tumi seshe tax ar fees-ei sob taka harabe!
-Tai amader system shudhu **1.5% theke 5.0%+ expected move** er swing/reversion trade-e entry ney (low frequency: shoptah-e matro 3–8 ti high-conviction trades).
+### Cost Modeler Mathematical Evaluation:
+$$E[\text{Gain}] = \text{Notional} \times \frac{|\text{TP1} - \text{Entry}|}{\text{Entry}}$$
+$$\text{Friction} = \text{Taker Fee} + \text{Spread} + \gamma \sqrt{\frac{\text{Notional}}{\text{ADV}}} + \text{TDS}$$
+$$\text{Tax Drag} = E[\text{Gain}] \times 0.312$$
+$$\text{Net EV} = E[\text{Gain}] - \text{Friction} - \text{Tax Drag}$$
+
+Jodi gross expected move $< 1.5\%$ hoy ba $\text{Net EV} \le 0$ hoy, Agent A5 oi candidate-ke reject kore dey!
 
 ---
 
-## 2. The 4 Proprietary Strategies (S1 - S4)
+## 4. The 4 Alpha Strategies (S1 - S4)
 
 ### S1: BASIS-SNAP (INR Cross-Venue Premium Reversion)
-- **Concept:** CoinDCX-e BTC/INR er dam Binance-er synthetic fair price ($\text{BTCUSDT} \times \text{USDTINR}$) theke onk shomoy local retail demand ba fiat rail friction-er jonno deviate hoye jaay. Deviations beyond 2 standard deviations ($\pm 2.0\sigma$) 6 theke 48 ghonta-r moddhe mean-revert kore!
-- **LONG Entry:** CoinDCX-e discount hole (`premium_z <= -2.0`) AND 4H trend UP thakle.
-- **SHORT Entry:** CoinDCX-e high premium hole (`premium_z >= +2.0`) AND 4H trend DOWN thakle.
-- **Targets:** TP1 at 1.5R, TP2 at 2.6R. SL: 1.5x ATR.
-
----
+- **Concept:** CoinDCX BTC/INR fair price theke deviate hole ($|z| \ge 2.0\sigma$), 6 theke 48 ghontar moddhe mean-reversion ashe.
+- **Entry:** Limit order at discount with HTF 4H trend confirmation.
 
 ### S2: SWEEP-FAIL (Liquidity Grab + Displacement FVG)
-- **Concept:** Obvious support/resistance pool (prior day high/low, equal lows)-er niche stop-loss hunt korar por price jodi abar pool-er bhetore close hoy (absorption), tokhon sharp reversal ashe.
-- **Trigger:**
-  1. Sweep candle: Wick pool-er baire jaay, body choto (<40% of range), kintu volume high (RVOL > 1.5).
-  2. Next candle: Strong displacement candle (body > 1.5x ATR) ekta Fair Value Gap (FVG) toiri kore.
-- **Entry:** Displacement candle-er FVG-r 50% retest-e limit order.
-- **SL:** Sweep wick-er niche, capped at 1.8% adverse.
-- **Targets:** TP1 1.5R (50%), TP2 3.0R (30%), runner 20% trail.
-
----
+- **Concept:** Support/resistance liquidity pool sweep kore displacement FVG toiri korle 50% retest-e limit entry.
+- **SL:** Sweep wick-er niche, max 1.8% risk.
 
 ### S3: COIL-RELEASE (Volatility Contraction Expansion)
-- **Concept:** Volatility shob shomoy cycle-e chole: high vol $\to$ low vol $\to$ high vol. Jokhon 20-bar dhore range khub tight hoye jaay (Bollinger bandwidth bottom 15th percentile), tarpor ekta massive directional expansion ashe.
-- **Trigger:** 1H bar 20-bar coil range-er baire close hoy strong body (>1.2x ATR) ar high volume (RVOL > 1.8) diye.
-- **Keno Perfect for Manual:** Bar confirmed close hoye geche, tai human trader relax hoye entry nite pare—latency-r kono pressure thake na.
-- **Targets:** TP1 = +1.0x coil height, TP2 = +2.0x coil height.
-
----
+- **Concept:** 20-bar Bollinger bandwidth bottom 15th percentile-e contraction-er por strong directional expansion candle close.
 
 ### S4: POSN-FADE (Leverage Crowding Fade)
-- **Concept:** Extreme positive funding ($z \ge +2.0$) ar open interest (OI) bere jaowa mane retail traders heavily leveraged long niye bose ache kintu price move korche na. Forced unwinds / liquidation cascade trigger hole price drop kore.
-- **SHORT Trigger:** Funding $z \ge +2.0$ AND 4-hour OI rising $\ge 5\%$ AND failed sweep of highs.
-- **Targets:** Reversion to neutral funding $\pm 0.5\sigma$, TP1 1.5R, TP2 3.0R.
+- **Concept:** Extreme positive funding ($z \ge +2.0$) ar open interest (OI) spike retail leverage trap fade kora.
 
 ---
 
-## 3. The Veto Layer (G0 - G6 Gates)
+## 5. Execution Engine (Agent A5) & Risk Rules
 
-Strategist candidate signal emit korleo, Veto Engine pass na korle kono din signal Telegram-e asbe na!
-
-```
-Candidate Signal
-       │
-       ▼
-[ G0: Hard Kill Gate ] ── Fail? ──► HARD REJECT (Killswitch, Clock Skew, Stale Feed)
-       │ Pass
-       ▼
-[ G1: Market State ]   ── Fail? ──► HARD REJECT (Extreme Vol, BTC Crash, Depeg)
-       │ Pass
-       ▼
-[ G2: Venue & Rail ]   ── Fail? ──► HARD REJECT (Thin Order Book, High Spread, Dead Zone)
-       │ Pass
-       ▼
-[ G3-G6: Penalty Ladder ] ── Apply Penalties (Crowded Funding, Unverified News)
-       │
-       ▼
-Calibrated Confidence >= 0.85?
-       ├── YES: FIRE_FULL (100% Size) ──► Telegram Broadcast
-       ├── 0.80 - 0.85: FIRE_HALF (50% Size) ──► Requires Manual /confirm
-       └── < 0.80: REJECT / WATCHLIST ──► Log to SQLite veto_log
-```
-
----
-
-## 4. After-Tax Quarter-Kelly Sizing
-
-Amra gambling kori na, math follow kori!
-- Formula: $b_{\text{net}} = b \times (1 - 0.312)$
-- Quarter-Kelly: $f_{\text{used}} = 0.25 \times f^*$
-- Default Risk per Trade: **1.0% of total capital**.
-- Hard Risk Cap: **2.0% maximum** (kokhono 2% er besi risk neya hoy na).
-- Daily Loss Limit: Day-te $-3\%$ loss hole shob signals 24h halt hoye jaay.
-- Weekly Loss Limit: $-6\%$.
-- Monthly Loss Limit: $-10\%$ (automatic full shutdown & human CA review).
-
-Ei strict risk rules amader capital 100% banchiye rakhe.
+1. **NO MARKET ORDERS:** System-e market order strictly banned (`MarketOrderProhibitedError`). Shob order Limit IOC hoye exchange-e jaay spread slip theke bachte.
+2. **-3% Daily Loss Killswitch:** Din-e total equity-r 3% loss hole system automatic halt hoye jaay.
+3. **Default Mode: "paper":** System safe paper mode-e execute kore. Live execution enabled korte chaile `config/edge.yaml`-e `execution_mode: "live"` set korte hobe.

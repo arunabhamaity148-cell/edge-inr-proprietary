@@ -29,6 +29,8 @@ class GateContext:
     clock_skew_s: float = 0.0
     db_writable: bool = True
     loss_limit_breached: bool = False
+    agent_heartbeat_dead: bool = False
+    dead_agents: list[str] = field(default_factory=list)
 
     # G1 Market State
     rvol_pctl: float = 0.50
@@ -80,6 +82,9 @@ class VetoEngine:
         # ----------------------------------------------------
         if ctx.kill_switch_active:
             reasons.append("G0_KILL_SWITCH_ACTIVE")
+        if ctx.agent_heartbeat_dead or ctx.dead_agents:
+            dead_str = ",".join(ctx.dead_agents) if ctx.dead_agents else "UNKNOWN"
+            reasons.append(f"G0_AGENT_HEARTBEAT_DEAD_{dead_str}")
         if ctx.feed_age_s > self.config.veto.feed_stale_max_s:
             reasons.append(f"G0_FEED_STALE_{ctx.feed_age_s:.1f}S")
         if ctx.clock_skew_s > self.config.veto.clock_skew_max_s:

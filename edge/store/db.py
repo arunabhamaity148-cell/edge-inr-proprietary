@@ -107,6 +107,18 @@ CREATE TABLE IF NOT EXISTS config (
     v TEXT NOT NULL,
     updated_at INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS trade_transitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sig_id TEXT NOT NULL,
+    prev_state TEXT NOT NULL,
+    new_state TEXT NOT NULL,
+    price REAL NOT NULL,
+    sl REAL NOT NULL,
+    r_multiple REAL NOT NULL,
+    message TEXT,
+    ts INTEGER NOT NULL
+);
 """
 
 
@@ -176,4 +188,66 @@ class Database:
         sql = "INSERT INTO metrics (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, conf_hist) VALUES (?, ?, ?, ?, ?, ?, ?);"
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(sql, (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, json.dumps(conf_hist or [])))
+            await db.commit()
+
+    async def update_signal_state(
+        self,
+        sig_id: str,
+        state: str,
+        sl: float | None = None,
+    ) -> None:
+        """Update trade state and optional revised stop loss."""
+        if sl is not None:
+            sql = "UPDATE signals SET state = ?, sl = ? WHERE sig_id = ?;"
+            params = (state, sl, sig_id)
+        else:
+            sql = "UPDATE signals SET state = ? WHERE sig_id = ?;"
+            params = (state, sig_id)
+
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(sql, params)
+            await db.commit()
+
+    async def get_active_signals(self) -> list[dict[str, Any]]:
+        """Fetch all signals currently in non-terminal tracked states."""
+        sql = """
+        SELECT sig_id, ts_utc, venue, pair, dir, strat_id, entry_lo, entry_hi,
+               sl, tp1, tp2, tp3, r_multiple, size_pct, ttl_s, state, created_at
+        FROM signals
+        WHERE state IN ('ACTIVE', 'TP1_HIT', 'TP2_HIT')
+        ORDER BY created_at ASC;
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(sql) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+
+    async def get_signal(self, sig_id: str) -> dict[str, Any] | None:
+        """Fetch a specific signal by ID."""
+        sql = "SELECT * FROM signals WHERE sig_id = ?;"
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(sql, (sig_id,)) as cursor:
+                row = await cursor.fetchone()
+                return dict(row) if row else None
+
+    async def insert_transition(
+        self,
+        sig_id: str,
+        prev_state: str,
+        new_state: str,
+        price: float,
+        sl: float,
+        r_multiple: float,
+        message: str,
+        ts: int,
+    ) -> None:
+        """Record an immutable state transition event."""
+        sql = """
+        INSERT INTO trade_transitions (sig_id, prev_state, new_state, price, sl, r_multiple, message, ts)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(sql, (sig_id, prev_state, new_state, price, sl, r_multiple, message, ts))
             await db.commit()

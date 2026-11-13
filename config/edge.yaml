@@ -1,5 +1,6 @@
 # EDGE/INR Default Configuration (Blueprint SSOT)
 env: "paper"
+execution_mode: "paper"
 node_id: "VPS-A"
 
 nats:

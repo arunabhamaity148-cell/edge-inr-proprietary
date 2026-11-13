@@ -129,6 +129,7 @@ class SystemResourceConfig:
 @dataclass(frozen=True)
 class EdgeConfig:
     env: str = "paper"  # "production" | "paper" | "test" | "backtest"
+    execution_mode: str = "paper"  # "paper" | "live"
     node_id: str = "VPS-A"  # "VPS-A" (edge-core) | "VPS-B" (gate)
     nats: NatsConfig = field(default_factory=NatsConfig)
     db: DatabaseConfig = field(default_factory=DatabaseConfig)
@@ -169,6 +170,10 @@ def validate_config(config: EdgeConfig) -> None:
     valid_envs = {"production", "paper", "test", "backtest"}
     if config.env not in valid_envs:
         raise ConfigValidationError(f"Invalid env '{config.env}'. Must be one of {valid_envs}")
+
+    valid_exec_modes = {"paper", "live"}
+    if config.execution_mode not in valid_exec_modes:
+        raise ConfigValidationError(f"Invalid execution_mode '{config.execution_mode}'. Must be one of {valid_exec_modes}")
 
     # Fail closed on Production requirements
     if config.env == "production":

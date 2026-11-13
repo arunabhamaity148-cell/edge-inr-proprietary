@@ -15,6 +15,9 @@ SUBJECT_HEALTH_BEAT: Final[str] = "edge.health.beat"
 SUBJECT_HEALTH_DEGRADED: Final[str] = "edge.health.degraded"
 SUBJECT_CMD_KILLSWITCH: Final[str] = "edge.cmd.killswitch"
 SUBJECT_JOURNAL_ACK: Final[str] = "edge.journal.ack"
+SUBJECT_TRACKER_EVENT: Final[str] = "edge.tracker.event"
+SUBJECT_EXECUTION_ORDER: Final[str] = "edge.execution.order"
+SUBJECT_EXECUTION_FILL: Final[str] = "edge.execution.fill"
 
 # JetStream Configuration (Blueprint §1.6)
 JETSTREAM_STREAM_NAME: Final[str] = "EDGE"
@@ -94,6 +97,30 @@ SUBJECT_MAP: Final[dict[str, SubjectMeta]] = {
         subscriber="P9:watchdog",
         jetstream=True,
         retention_s=2592000,  # 30 days
+    ),
+    SUBJECT_TRACKER_EVENT: SubjectMeta(
+        subject=SUBJECT_TRACKER_EVENT,
+        description="Trade state transitions (ACTIVE, TP1, TP2, SL, BE, EXPIRED)",
+        publisher="A8:tracker",
+        subscriber="A9:eval_curator, P8:tg.bot, A5:execution",
+        jetstream=True,
+        retention_s=604800,  # 7 days
+    ),
+    SUBJECT_EXECUTION_ORDER: SubjectMeta(
+        subject=SUBJECT_EXECUTION_ORDER,
+        description="Execution order requests (Limit/IOC)",
+        publisher="A4:veto, P8:tg.bot",
+        subscriber="A5:execution",
+        jetstream=True,
+        retention_s=86400,  # 24 hours
+    ),
+    SUBJECT_EXECUTION_FILL: SubjectMeta(
+        subject=SUBJECT_EXECUTION_FILL,
+        description="Execution order fill reports",
+        publisher="A5:execution",
+        subscriber="A8:tracker, P8:tg.bot",
+        jetstream=True,
+        retention_s=604800,  # 7 days
     ),
 }
 

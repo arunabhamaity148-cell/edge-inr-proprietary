@@ -174,6 +174,55 @@ class JournalAck(msgspec.Struct, frozen=True):
     version: str = SCHEMA_VERSION
 
 
+class TrackerEvent(msgspec.Struct, frozen=True):
+    """Trade state transition event emitted by A8 (Tracker Agent)."""
+
+    sig_id: str
+    state: str  # "ACTIVE" | "TP1_HIT" | "TP2_HIT" | "SL_HIT" | "BE_HIT" | "EXPIRED" | "CANCELLED"
+    symbol: str
+    dir: str  # "LONG" | "SHORT"
+    current_price: float
+    entry_price: float
+    current_sl: float
+    tp1: float
+    tp2: float
+    r_multiple: float
+    message: str
+    ts: int = 0
+    version: str = SCHEMA_VERSION
+
+
+class OrderRequest(msgspec.Struct, frozen=True):
+    """Order execution request for A5 (Execution Engine)."""
+
+    order_id: str
+    sig_id: str
+    symbol: str
+    venue: str  # "binance" | "coindcx"
+    side: str  # "buy" | "sell"
+    order_type: str  # "limit" | "ioc"
+    price: float
+    qty: float
+    ts: int = 0
+    version: str = SCHEMA_VERSION
+
+
+class OrderFill(msgspec.Struct, frozen=True):
+    """Order fill report emitted by A5 (Execution Engine)."""
+
+    order_id: str
+    sig_id: str
+    symbol: str
+    venue: str
+    fill_price: float
+    fill_qty: float
+    fee_inr: float = 0.0
+    status: str = "FILLED"  # "FILLED" | "PARTIAL" | "REJECTED" | "CANCELLED"
+    reason: str = ""
+    ts: int = 0
+    version: str = SCHEMA_VERSION
+
+
 # High-performance encoding and decoding helpers using msgspec.json
 _encoder = msgspec.json.Encoder()
 

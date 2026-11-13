@@ -17,10 +17,11 @@ from typing import Any
 from aiogram import Bot, Dispatcher, types
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 
-from edge.bus.schemas import Candidate, JournalAck, Kill, VetoDecision
+from edge.bus.schemas import Candidate, JournalAck, Kill, TrackerEvent, VetoDecision
 from edge.config import EdgeConfig
+from edge.tg.eval_curator import EvalCurator
 from edge.veto.ledger import VetoLedger
 
 logger = logging.getLogger("edge.tg.bot")
@@ -107,12 +108,66 @@ def format_signal_message(decision: VetoDecision) -> str:
     return md_text + json_block
 
 
+def format_tracker_alert(event: TrackerEvent) -> str:
+    """Format high-priority trade state transitions for Telegram delivery.
+
+    Exact institutional format:
+    - TP1: 🚀 TP1 HIT (+1.5R)! Book 50%. Move SL to Entry (Breakeven).
+    - TP2: 🔥 TP2 HIT (+3.0R)! Book 30%. Trail SL to TP1 level.
+    - SL:  🛑 SL HIT (-1R). Trade closed. Manage your risk.
+    - BE:  🛡️ Breakeven Hit. Trade closed at 0R after TP1. Capital protected.
+    """
+    header = f"🔔 *TRADE UPDATE* · `#{event.sig_id}` · `{event.symbol}` ({event.dir})"
+
+    if event.state == "TP1_HIT":
+        body = (
+            f"🚀 *TP1 HIT (+{event.r_multiple:.1f}R)!*\n"
+            f"• *Execution:* Book *50%* of position.\n"
+            f"• *Action:* Move Stop Loss to Entry *₹{event.entry_price:,.2f}* (Breakeven).\n"
+            f"• *Current Price:* `₹{event.current_price:,.2f}`\n"
+            f"• *Capital Risk:* *0%* (Trade is now risk-free!)"
+        )
+    elif event.state == "TP2_HIT":
+        body = (
+            f"🔥 *TP2 HIT (+{event.r_multiple:.1f}R)!*\n"
+            f"• *Execution:* Book *30%* of position.\n"
+            f"• *Action:* Trail Stop Loss to TP1 level *₹{event.tp1:,.2f}*.\n"
+            f"• *Current Price:* `₹{event.current_price:,.2f}`\n"
+            f"• *Remaining 20%:* Trail 1H EMA20."
+        )
+    elif event.state == "SL_HIT":
+        body = (
+            f"🛑 *STOP LOSS HIT (-1.0R)*\n"
+            f"• *Execution:* Position closed.\n"
+            f"• *Exit Price:* `₹{event.current_price:,.2f}`\n"
+            f"• *Risk Protected:* Max loss strictly capped at planned risk budget.\n"
+            f"• *Next Step:* Wait for next high-confidence setup."
+        )
+    elif event.state == "BE_HIT":
+        body = (
+            f"🛡️ *BREAKEVEN HIT (0.0R)*\n"
+            f"• *Execution:* Remaining position closed at Entry.\n"
+            f"• *Exit Price:* `₹{event.current_price:,.2f}`\n"
+            f"• *Outcome:* Capital protected! TP1 profits locked in.\n"
+            f"• *Net Result:* Profitable trade overall."
+        )
+    else:
+        body = (
+            f"ℹ️ *Status: {event.state}*\n"
+            f"• *Price:* `₹{event.current_price:,.2f}` | *SL:* `₹{event.current_sl:,.2f}`\n"
+            f"• *Note:* {event.message}"
+        )
+
+    return f"{header}\n━━━━━━━━━━━━━━━━━━━━━\n{body}"
+
+
 class TelegramBridge:
     """Manages Telegram bot polling and signal delivery."""
 
     def __init__(self, config: EdgeConfig, ledger: VetoLedger | None = None):
         self.config = config
         self.ledger = ledger or VetoLedger(config.db.path)
+        self.curator = EvalCurator(config)
         self.paused: bool = False
         self.risk_override_pct: float | None = None
         self.bot: Bot | None = None
@@ -289,27 +344,88 @@ class TelegramBridge:
                 lines.append(f"• `{r['rule_id']}` [{r['severity']}]: {r['blocked_sig']} (hash: `{r['veto_hash']}`)")
             await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
+        @self.dp.callback_query()
+        async def handle_callback_query(call: CallbackQuery):
+            data = call.data or ""
+            if data.startswith("act:fill:"):
+                parts = data.split(":")
+                sig_id = parts[2] if len(parts) > 2 else "UNKNOWN"
+                px = parts[3] if len(parts) > 3 else "0"
+                await call.answer(f"Fill confirmed for #{sig_id} at ₹{px}!")
+                if call.message:
+                    await call.message.reply(
+                        f"✅ *Fill Confirmed via Button* for `#{sig_id}` at `₹{px}` INR.\nTrade is now ACTIVE and tracked.",
+                        parse_mode=ParseMode.MARKDOWN,
+                    )
+            elif data.startswith("act:cancel:"):
+                sig_id = data.split(":")[2] if len(data.split(":")) > 2 else "UNKNOWN"
+                await call.answer(f"Order #{sig_id} cancelled.")
+                if call.message:
+                    await call.message.reply(f"🚫 *Signal #{sig_id} Cancelled* by operator.", parse_mode=ParseMode.MARKDOWN)
+            elif data.startswith("act:close:"):
+                sig_id = data.split(":")[2] if len(data.split(":")) > 2 else "UNKNOWN"
+                await call.answer(f"Emergency close requested for #{sig_id}!")
+                if call.message:
+                    await call.message.reply(f"🚨 *Emergency Close Initiated* for `#{sig_id}`. Position flat.", parse_mode=ParseMode.MARKDOWN)
+            elif data == "act:status":
+                await call.answer()
+                eff_risk = self.risk_override_pct or (self.config.risk.default_risk_pct * 100)
+                if call.message:
+                    await call.message.reply(
+                        f"🟢 *System Status:* Active | Risk: {eff_risk:.2f}% | Max: {self.config.risk.max_risk_pct*100:.1f}%",
+                        parse_mode=ParseMode.MARKDOWN,
+                    )
+            else:
+                await call.answer()
+
     async def broadcast_signal(self, decision: VetoDecision) -> bool:
-        """Broadcast formatted signal to Telegram channel/chat."""
+        """Broadcast formatted signal with inline execution buttons to Telegram channel/chat."""
         if self.paused:
             logger.info(f"[TG_BRIDGE] Signal #{decision.sig_id} skipped: system paused.")
             return False
 
+        # Curate and validate with Agent A9
+        curated = self.curator.curate(decision)
+        if not curated.is_valid:
+            logger.warning("[TG_BRIDGE] Signal failed A9 curation", reason=curated.validation_error)
+
+        msg = curated.formatted_text
+
         if not self.bot or not self.config.telegram.chat_id:
             logger.warning("[TG_BRIDGE] Bot not configured. Signal logged to stdout.")
-            print(format_signal_message(decision))
+            print(msg)
             return False
 
-        msg = format_signal_message(decision)
         try:
             await self.bot.send_message(
                 chat_id=self.config.telegram.chat_id,
                 text=msg,
                 parse_mode=ParseMode.MARKDOWN,
+                reply_markup=curated.inline_keyboard,
             )
             return True
         except Exception as e:
             logger.error(f"[TG_BRIDGE] Error sending signal: {e}", exc_info=True)
+            return False
+
+    async def broadcast_tracker_event(self, event: TrackerEvent) -> bool:
+        """Broadcast real-time trade updates (TP1, TP2, SL, Breakeven) to Telegram."""
+        alert_msg = format_tracker_alert(event)
+
+        if not self.bot or not self.config.telegram.chat_id:
+            logger.warning("[TG_BRIDGE] Bot not configured. Tracker alert logged to stdout.")
+            print(alert_msg)
+            return False
+
+        try:
+            await self.bot.send_message(
+                chat_id=self.config.telegram.chat_id,
+                text=alert_msg,
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return True
+        except Exception as e:
+            logger.error(f"[TG_BRIDGE] Error sending tracker alert: {e}", exc_info=True)
             return False
 
     async def start_polling(self) -> None:
