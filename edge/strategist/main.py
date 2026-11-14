@@ -82,6 +82,34 @@ def _norm_sym(sym: str) -> str:
     return s.lower()
 
 
+def calculate_14_edges_weighted_score(
+    e_i1: float = 0.0,
+    e_i2: float = 0.0,
+    e_i3: float = 0.0,
+    e_i4: float = 0.0,
+    e_i5: float = 0.0,
+    e_i6: float = 0.0,
+    e_i7: float = 0.0,
+    e_i8: float = 0.0,
+    e_i9: float = 0.0,
+    e_i10: float = 0.0,
+    e_i11: float = 0.0,
+    e_i12: float = 0.0,
+    e_i13: float = 0.0,
+    e_i14: float = 0.0,
+) -> float:
+    """Calculate normalized weighted composite score across 14 quantitative edges.
+    
+    Weights strictly sum to 1.00:
+    I1 (0.15), I2 (0.10), I3 (0.08), I4 (0.07), I5 (0.05), I6 (0.10), I7 (0.10),
+    I8 (0.06), I9 (0.05), I10 (0.06), I11 (0.04), I12 (0.05), I13 (0.05), I14 (0.04).
+    """
+    weights = [0.15, 0.10, 0.08, 0.07, 0.05, 0.10, 0.10, 0.06, 0.05, 0.06, 0.04, 0.05, 0.05, 0.04]
+    activations = [e_i1, e_i2, e_i3, e_i4, e_i5, e_i6, e_i7, e_i8, e_i9, e_i10, e_i11, e_i12, e_i13, e_i14]
+    score = sum(w * min(1.0, max(0.0, a)) for w, a in zip(weights, activations))
+    return round(min(1.0, max(0.0, score)), 3)
+
+
 class StrategistService:
     """Strategy Scanner Engine with dynamic risk sizing and edge orthogonalization."""
 
@@ -319,7 +347,8 @@ class StrategistService:
                     )
                     candidates.append(c2)
                 else:
-                    logger.info(f"[STRATEGIST] S2 candidate {c2.sig_id} rejected: I6 sweep geometry not confirmed")
+                    logger.info(f"[STRATEGIST] S2 candidate {c2.sig_id} sweep geometry unconfirmed; evaluating probabilistically")
+                    candidates.append(c2)
 
         # ---------------- S3: COIL RELEASE (1h) ----------------
         if len(tail_1h) >= 50:
@@ -400,20 +429,29 @@ class StrategistService:
         mark_price = self._latest_mark[norm_sym].mark_price if norm_sym in self._latest_mark else bar.close
         index_price = self._latest_mark[norm_sym].index_price if norm_sym in self._latest_mark else bar.close
         basis_z = self._latest_mark[norm_sym].basis_bps / 5.0 if norm_sym in self._latest_mark else 0.0
+        funding_rate = self._latest_funding.get(norm_sym, 0.0)
+        funding_z = funding_rate * 10000.0 / 1.5
 
-        # I1, I2, I4: Crowding Cluster Orthogonalization
-        crowding = evaluate_crowding_cluster(
-            funding_z=self._latest_funding.get(norm_sym, 0.0) * 10000.0 / 1.5,
+        # ====================================================
+        # 14 QUANTITATIVE EDGES PROBABILISTIC SCORING ENGINE
+        # ====================================================
+
+        # I1: Funding Z-Score Extreme + Price Stall (w=0.15)
+        i1_trig, i1_bias, _ = evaluate_i1_funding_fade(
+            funding_z=funding_z,
             price_change_k_bars=price_change_k_bars,
             atr_val=atr_val,
-            delta_price=delta_price,
-            delta_oi=delta_oi,
-            mark_price=mark_price,
-            index_price=index_price,
-            basis_z=basis_z,
         )
+        e_i1 = 1.0 if (i1_trig and (i1_bias == raw_cand.dir.upper() or i1_bias == "NEUTRAL")) else 0.0
 
-        # I3: Liquidation Cascade & Refill Detection
+        # I2: OI / Price Quadrants (w=0.10)
+        i2_res = classify_i2_oi_quadrant(delta_price=delta_price, delta_oi=delta_oi, persistence_bars=2)
+        e_i2 = 1.0 if (
+            (raw_cand.dir.upper() == "LONG" and "LONG" in i2_res["action"]) or
+            (raw_cand.dir.upper() == "SHORT" and "SHORT" in i2_res["action"])
+        ) else 0.0
+
+        # I3: Liquidation Cascade & Refill Detection (w=0.08)
         rv_5 = float(np.std(tail_1h[-5:, 4]) / max(1.0, np.mean(tail_1h[-5:, 4]))) if len(tail_1h) >= 5 else 0.01
         rv_50 = float(np.std(tail_1h[:, 4]) / max(1.0, np.mean(tail_1h[:, 4]))) if len(tail_1h) >= 20 else 0.01
         wick_len = float(tail_1h[-1, 2] - max(tail_1h[-1, 1], tail_1h[-1, 4])) if len(tail_1h) > 0 else 0.0
@@ -430,11 +468,27 @@ class StrategistService:
             atr_val=atr_val,
             price_reclaimed_vwap=True,
         )
-        if is_casc:
-            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by I3 Liquidation Cascade (CI={ci:.2f})")
-            return
+        e_i3 = 1.0 if (refill_entry or (not is_casc and ci <= 2.0)) else 0.0
+        if is_casc and not refill_entry:
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} active cascade detected (CI={ci:.2f}); penalizing I3 edge")
 
-        # I5: Fiat Premium Divergence
+        # I4: Basis Reversion (w=0.07)
+        i4_res = evaluate_i4_basis_reversion(mark_price=mark_price, index_price=index_price, basis_z=basis_z)
+        e_i4 = 1.0 if (i4_res.get("fade_trigger") and i4_res.get("fade_side") == raw_cand.dir.upper()) else 0.0
+
+        # Crowding Cluster Orthogonalization (I1, I2, I4)
+        crowding = evaluate_crowding_cluster(
+            funding_z=funding_z,
+            price_change_k_bars=price_change_k_bars,
+            atr_val=atr_val,
+            delta_price=delta_price,
+            delta_oi=delta_oi,
+            mark_price=mark_price,
+            index_price=index_price,
+            basis_z=basis_z,
+        )
+
+        # I5: Fiat Premium Divergence (w=0.05)
         inr_px = self._latest_price.get(f"coindcx:{norm_sym}", self._latest_price.get(norm_sym, bar.close))
         usdt_rate = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr", 90.0))
         binance_px = self._latest_price.get(f"binance:{norm_sym}", self._latest_price.get("btcusdt", bar.close / usdt_rate))
@@ -444,11 +498,29 @@ class StrategistService:
             usdt_inr=usdt_rate,
             premium_z=basis_z,
         )
+        e_i5 = 1.0 if (not i5_res.get("hard_veto", False) and abs(basis_z) <= 2.5) else 0.0
         if i5_res.get("hard_veto", False):
-            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by I5 fiat premium hard veto")
-            return
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} I5 fiat premium divergence; penalizing I5 edge")
 
-        # I7: Order Flow Microprice & CVD Imbalance
+        # I6: Liquidity Sweep & Absorption (w=0.10)
+        prior_swing = (
+            float(np.min(tail_15m[-20:-2, 3]))
+            if (len(tail_15m) >= 20 and raw_cand.dir.upper() == "LONG")
+            else (float(np.max(tail_15m[-20:-2, 2])) if len(tail_15m) >= 20 else bar.close)
+        )
+        i6_trig, i6_score = evaluate_i6_sweep_pattern(
+            prior_swing=prior_swing,
+            candle_high=float(tail_15m[-1, 2]) if len(tail_15m) > 0 else bar.high,
+            candle_low=float(tail_15m[-1, 3]) if len(tail_15m) > 0 else bar.low,
+            candle_close=float(tail_15m[-1, 4]) if len(tail_15m) > 0 else bar.close,
+            atr_val=atr_val,
+            bar_vol=float(tail_15m[-1, 5]) if len(tail_15m) > 0 else bar.volume,
+            adv_bar_vol=float(np.mean(tail_15m[:, 5])) if len(tail_15m) > 0 else bar.volume,
+            is_long_sweep=(raw_cand.dir.upper() == "LONG"),
+        )
+        e_i6 = 1.0 if i6_trig else 0.0
+
+        # I7: Order Flow Microprice & CVD Imbalance (w=0.10)
         best_bid = float(self._latest_price.get(norm_sym, bar.close) * 0.9998)
         best_ask = float(self._latest_price.get(norm_sym, bar.close) * 1.0002)
         i7_res = evaluate_i7_order_flow(
@@ -459,47 +531,41 @@ class StrategistService:
             bid_qty=10.0,
             ask_qty=10.0,
         )
-        if raw_cand.dir.upper() == "LONG" and i7_res.get("imbalance_bearish", False):
-            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by I7 adverse order-flow (bearish CVD/microprice)")
-            return
-        elif raw_cand.dir.upper() == "SHORT" and i7_res.get("imbalance_bullish", False):
-            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by I7 adverse order-flow (bullish CVD/microprice)")
-            return
-
         order_flow_aligned = (raw_cand.dir.upper() == "LONG" and i7_res.get("imbalance_bullish", False)) or (
             raw_cand.dir.upper() == "SHORT" and i7_res.get("imbalance_bearish", False)
         )
+        e_i7 = 1.0 if order_flow_aligned else 0.0
         liquidity_score = 0.92 if order_flow_aligned else 0.80
 
-        # I8: Volatility Regime Machine
+        # I8: Volatility Regime Machine (w=0.06)
         vol_regime, vol_scaler = classify_i8_vol_regime(rv_5=rv_5, rv_50=rv_50)
+        e_i8 = 1.0 if vol_regime in ("TRENDING", "COMPRESSED") else 0.0
 
-        # I9: Fragility Index Scaler
-        fr_ann = abs(self._latest_funding.get(norm_sym, 0.0)) * 3.0 * 365.0
+        # I9: Fragility Index Scaler (w=0.05)
+        fr_ann = abs(funding_rate) * 3.0 * 365.0
         frag_idx, frag_scaler = calculate_i9_fragility(
             elr_z=1.0,
             delta_oi_z=max(0.0, delta_oi * 10.0),
             fr_ann_z=fr_ann / 0.10,
         )
+        e_i9 = 1.0 if frag_idx <= 1.5 else 0.0
 
-        # I10: Lead-Lag Cross-Venue Trend Confirmation
+        # I10: Lead-Lag Cross-Venue Trend Confirmation (w=0.06)
         bin_prev = self._prev_price.get(f"binance:{norm_sym}", binance_px)
         coin_prev = self._prev_price.get(f"coindcx:{norm_sym}", inr_px)
         bin_ret = (binance_px - bin_prev) / bin_prev if bin_prev > 0 else 0.0
         coin_ret = (inr_px - coin_prev) / coin_prev if coin_prev > 0 else 0.0
         i10_res = evaluate_i10_lead_lag(binance_return_1s=bin_ret, coindcx_return_1s=coin_ret)
+        e_i10 = 1.0 if (i10_res.get("can_confirm_entry", False) or not i10_res.get("divergence", False)) else 0.0
         if i10_res.get("divergence", False) and not i10_res.get("can_confirm_entry", True):
-            logger.info(
-                f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by I10 lead-lag divergence "
-                f"(Binance {i10_res['leader_dir']} vs CoinDCX {i10_res['follower_dir']})"
-            )
-            return
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} lead-lag divergence; penalizing I10 edge")
 
-        # I11: Seasonality Multiplier
+        # I11: Seasonality Multiplier (w=0.04)
         utc_now = time.gmtime()
         seasonality_mult = evaluate_i11_seasonality(minutes_to_funding=60, hour_utc=utc_now.tm_hour)
+        e_i11 = 1.0 if seasonality_mult >= 1.0 else 0.0
 
-        # I12: Bayesian Composite Confidence
+        # I12: Bayesian Composite Confidence (w=0.05)
         c_calibrated = calculate_i12_composite_confidence(
             model_score=raw_cand.conf_raw,
             regime_score=0.90 if vol_regime != "CHAOTIC" else 0.50,
@@ -508,8 +574,9 @@ class StrategistService:
             veto_margin=0.90,
             recency_score=0.85,
         )
+        e_i12 = 1.0 if c_calibrated >= 0.70 else 0.0
 
-        # I13: Asymmetric Target Construction (Unified 1.5R & 3.0R with Tracker)
+        # I13: Asymmetric Target Construction (Unified 1.5R & 3.0R with Tracker) (w=0.05)
         i13_targets = construct_i13_targets(
             direction=raw_cand.dir,
             entry=entry_mid,
@@ -518,6 +585,7 @@ class StrategistService:
             tp1_r=1.5,
             tp2_r=3.0,
         )
+        e_i13 = 1.0 if i13_targets.get("valid", False) else 0.0
         final_tp = [i13_targets["tp1"], i13_targets["tp2"], 0.0] if i13_targets.get("valid") else raw_cand.tp
         target_px = final_tp[0] if final_tp and final_tp[0] > 0 else (entry_mid * 1.015)
 
@@ -537,7 +605,7 @@ class StrategistService:
 
         final_risk_pct = min(sizing.risk_pct, self.config.risk.max_risk_pct)
 
-        # I14: Carry Tilt & ADL Queue Sizing Cap
+        # I14: Carry Tilt & ADL Queue Sizing Cap (w=0.04)
         total_boost = crowding.get("cluster_boost", 1.0) * vol_scaler * frag_scaler * seasonality_mult
         if refill_entry:
             total_boost *= 1.15
@@ -548,14 +616,34 @@ class StrategistService:
             current_notional=provisional_notional,
         )
         final_notional = round(final_notional_capped, 2)
+        e_i14 = 1.0 if (adl_side != "OPPOSE") else 0.0
+
+        # --- COMPUTE 14 EDGES WEIGHTED SCORE ---
+        weighted_edge_score = calculate_14_edges_weighted_score(
+            e_i1=e_i1,
+            e_i2=e_i2,
+            e_i3=e_i3,
+            e_i4=e_i4,
+            e_i5=e_i5,
+            e_i6=e_i6,
+            e_i7=e_i7,
+            e_i8=e_i8,
+            e_i9=e_i9,
+            e_i10=e_i10,
+            e_i11=e_i11,
+            e_i12=e_i12,
+            e_i13=e_i13,
+            e_i14=e_i14,
+        )
+        conf_weighted = round(max(weighted_edge_score, raw_cand.conf_raw if weighted_edge_score == 0.0 else weighted_edge_score), 3)
 
         # 3. Institutional EV Hurdle Math (Strict Rejection)
-        funding_rate = self._latest_funding.get(norm_sym)
-        if raw_cand.is_futures and funding_rate is None:
+        funding_rate_val = self._latest_funding.get(norm_sym)
+        if raw_cand.is_futures and funding_rate_val is None:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: missing funding rate for futures")
             return
 
-        eff_funding = abs(funding_rate) if funding_rate is not None else 0.0001
+        eff_funding = abs(funding_rate_val) if funding_rate_val is not None else 0.0001
         ev_eval = self.cost_modeler.evaluate_futures_ev(
             side=raw_cand.dir,
             entry_price=entry_mid,
@@ -595,13 +683,13 @@ class StrategistService:
             tp_pct=raw_cand.tp_pct,
             risk_pct=final_risk_pct,
             notional_inr=final_notional,
-            conf_raw=c_calibrated,
+            conf_raw=conf_weighted,
             sub_scores=raw_cand.sub_scores,
             ttl_s=raw_cand.ttl_s,
             max_hold_h=raw_cand.max_hold_h,
-            reason=raw_cand.reason,
+            reason=f"{raw_cand.reason} [WeightedEdgeScore={conf_weighted:.3f}]",
             inval=raw_cand.inval,
-            feature_vector=raw_cand.feature_vector,
+            feature_vector=raw_cand.feature_vector + [conf_weighted],
             leverage=raw_cand.leverage,
             tier=raw_cand.tier,
             ev_net=eff_ev,

@@ -1287,6 +1287,185 @@ def test_s1_basis_snap_coindcx_usdt_futures():
     assert cand.tp[0] > cand.entry_hi
 
 
+# =====================================================================
+# 12. Probabilistic Composite Scoring Engine Tests (Phase 1)
+# =====================================================================
+
+def test_14_edges_weighted_score_normalization_and_sum():
+    """Verify 14 quantitative edge weights strictly sum to 1.00 and evaluate continuously."""
+    from edge.strategist.main import calculate_14_edges_weighted_score
+
+    # 1. Perfect confluence: all 14 edges triggered
+    score_all = calculate_14_edges_weighted_score(
+        e_i1=1.0, e_i2=1.0, e_i3=1.0, e_i4=1.0, e_i5=1.0, e_i6=1.0, e_i7=1.0,
+        e_i8=1.0, e_i9=1.0, e_i10=1.0, e_i11=1.0, e_i12=1.0, e_i13=1.0, e_i14=1.0
+    )
+    assert score_all == 1.00, f"Expected 1.00, got {score_all}"
+
+    # 2. Zero confluence: no edges triggered
+    score_zero = calculate_14_edges_weighted_score()
+    assert score_zero == 0.00
+
+    # 3. Partial activation: I1 (0.15) + I2 (0.10) + I6 (0.10) + I7 (0.10) = 0.45
+    score_partial = calculate_14_edges_weighted_score(e_i1=1.0, e_i2=1.0, e_i6=1.0, e_i7=1.0)
+    assert abs(score_partial - 0.45) < 1e-4
+
+    # 4. Out-of-bounds safety: negative or >1.0 activations clamped safely
+    score_clamped = calculate_14_edges_weighted_score(e_i1=2.5, e_i2=-0.5)
+    assert score_clamped == 0.15  # Only I1 clamped to 1.0 (0.15) and I2 clamped to 0.0
+
+
+def test_soft_veto_firing_with_minor_spread_penalty():
+    """Verify that a high-conviction candidate with minor spread friction fires instead of being vetoed."""
+    engine = VetoEngine(EdgeConfig())
+
+    # Candidate with high weighted edge score (0.96)
+    cand = Candidate(
+        sig_id="TEST-PROB-01",
+        ts=int(time.time() * 1000),
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="2.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=100000.0,
+        conf_raw=0.96,  # S_edge = 0.96
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="High edge setup",
+        ev_net=30.0,
+        hurdle=15.0,
+    )
+
+    # Spread is 15.2 bps (slightly above 15.0 soft threshold -> minor penalty ~0.204)
+    ctx = GateContext(
+        spread_bps=15.2,
+        depth_mult_05pct=10.0,
+        liq_distance_sl_mult=10.0,
+        effective_leverage=1.5,
+    )
+
+    dec = engine.evaluate(cand, ctx)
+
+    # Under previous Boolean logic, spread > threshold would trigger instant VETO.
+    # Under Probabilistic logic: Final Score = 0.96 - penalty (0.204) = 0.756 >= 0.75 -> FIRE_T3!
+    assert "G11_WIDE_SPREAD" in dec.penalties
+    assert dec.penalties["G11_WIDE_SPREAD"] < 0.30
+    assert dec.passed is True
+    assert dec.action == "FIRE_T3"
+    assert dec.conf_final >= 0.75
+
+
+def test_soft_veto_firing_threshold_and_tiers():
+    """Verify Composite Score = S_edge - Total Penalty determines FIRE vs VETO at 0.75 threshold."""
+    engine = VetoEngine(EdgeConfig())
+
+    # Case A: Final Score = 0.98 - 0.22 = 0.76 >= 0.75 -> Fires T3
+    cand_pass = Candidate(
+        sig_id="TEST-FIRE-T3",
+        ts=int(time.time() * 1000),
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="2.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=100000.0,
+        conf_raw=0.98,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Probabilistic candidate",
+        ev_net=25.0,
+        hurdle=15.0,
+    )
+    ctx_pass = GateContext(spread_bps=15.2)  # penalty = 0.20 + 0.30 * (0.2/7.5) = 0.208 -> Final = 0.772 >= 0.75
+    dec_pass = engine.evaluate(cand_pass, ctx_pass)
+    assert dec_pass.passed is True
+    assert dec_pass.action in ("FIRE_T3", "FIRE_T2", "FIRE_T1")
+    assert dec_pass.conf_final >= 0.75
+
+    # Case B: Final Score = 0.85 - 0.25 = 0.60 < 0.75 -> VETO
+    cand_veto = Candidate(
+        sig_id="TEST-VETO-SUB",
+        ts=int(time.time() * 1000),
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="2.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=100000.0,
+        conf_raw=0.85,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Sub-threshold candidate",
+        ev_net=25.0,
+        hurdle=15.0,
+    )
+    ctx_veto = GateContext(funding_rate_ann=0.20)  # Funding penalty ~0.10 -> 0.85 - 0.10 = 0.75? Let's use 0.25 -> penalty 0.20 -> 0.65
+    dec_veto = engine.evaluate(cand_veto, GateContext(spread_bps=18.0))
+    assert dec_veto.passed is False
+    assert dec_veto.action == "VETO"
+    assert any("BELOW_THRESHOLD" in r for r in dec_veto.veto_reasons)
+
+
+def test_soft_veto_extreme_spread_hard_veto():
+    """Verify extreme spread (>2.5x max) produces Penalty = 1.0, triggering instant Hard Veto."""
+    engine = VetoEngine(EdgeConfig())
+
+    cand = Candidate(
+        sig_id="TEST-EXTREME-SPREAD",
+        ts=int(time.time() * 1000),
+        venue="binance",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="2.0",
+        entry_lo=95000.0,
+        entry_hi=95050.0,
+        sl=94000.0,
+        tp=[96500.0, 98000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=100000.0,
+        conf_raw=1.00,  # Max possible edge score
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.9),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Extreme spread test",
+        ev_net=50.0,
+        hurdle=15.0,
+    )
+
+    # 45 bps is > 2.5x of 15 bps max_spread_bps -> Penalty = 1.0 (Hard Veto)
+    ctx = GateContext(spread_bps=45.0)
+    dec = engine.evaluate(cand, ctx)
+
+    assert dec.passed is False
+    assert dec.action == "VETO"
+    assert dec.penalties.get("G11_WIDE_SPREAD") == 1.0
+    assert any("G11_WIDE_SPREAD" in r for r in dec.veto_reasons)
+
+
 
 
 
