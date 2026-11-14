@@ -167,6 +167,11 @@ class TrackerService:
         except Exception as e:
             logger.error(f"[TRACKER] Killswitch decode error: {e}")
 
+    async def on_positions_request(self, raw_bytes: bytes) -> bytes:
+        """Handle request for current active tracked positions."""
+        trades = list(self.tracker._active_trades.values())
+        return json.dumps(trades).encode("utf-8")
+
 
 async def main() -> None:
     logger.info("[TRACKER] Starting EDGE Trade Tracker Service (Process A8)...")
@@ -229,7 +234,10 @@ async def main() -> None:
     # Subscribe to emergency killswitch
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
 
-    logger.info("[TRACKER] Subscribed to veto decisions, execution fills, journal acks, and killswitch.")
+    # Subscribe to positions queries for Telegram Bridge
+    await bus.subscribe("edge.tracker.positions", svc.on_positions_request)
+
+    logger.info("[TRACKER] Subscribed to veto decisions, execution fills, journal acks, killswitch, and positions queries.")
 
     tracker_task = asyncio.create_task(tracker.run())
 

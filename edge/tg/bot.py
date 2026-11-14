@@ -23,6 +23,7 @@ from aiogram.types import CallbackQuery, Message
 from edge.bus.schemas import Candidate, Heartbeat, JournalAck, Kill, TrackerEvent, VetoDecision, encode
 from edge.bus.subjects import SUBJECT_EXECUTION_FILL, SUBJECT_HEALTH_BEAT, SUBJECT_JOURNAL_ACK
 from edge.config import EdgeConfig
+from edge.health.watchdog import CANONICAL_PROCESSES, normalize_proc_name
 from edge.store.db import Database
 from edge.tg.eval_curator import EvalCurator
 from edge.veto.ledger import VetoLedger
@@ -173,11 +174,13 @@ class TelegramBridge:
         ledger: VetoLedger | None = None,
         db: Database | None = None,
         bus: Any | None = None,
+        tracker: Any | None = None,
     ):
         self.config = config
         self.ledger = ledger or VetoLedger(config.db.path)
         self.db = db or Database(config.db.path)
         self.bus = bus
+        self.tracker = tracker
         self.curator = EvalCurator(config)
         self.paused: bool = False
         self.risk_override_pct: float | None = None
@@ -192,7 +195,10 @@ class TelegramBridge:
             self._register_handlers()
 
     def record_heartbeat(self, beat: Heartbeat) -> None:
-        self._agent_heartbeats[beat.proc] = time.time()
+        canon = normalize_proc_name(beat.proc)
+        now = time.time()
+        self._agent_heartbeats[canon] = now
+        self._agent_heartbeats[beat.proc] = now
 
     async def on_heartbeat_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -240,11 +246,9 @@ class TelegramBridge:
                 "📖 *EDGE/INR BOT COMMAND REFERENCE*\n\n"
                 "*System Controls:*\n"
                 "• `/status` — View bot health, feeds, positions, and limits\n"
+                "• `/positions` — View currently open active positions\n"
                 "• `/pause` — Freeze new signal emissions (SL/TPs tracked)\n"
                 "• `/resume` — Re-enable signal scanner emissions\n"
-                "• `/liquidate` — Emergency killswitch & flat all instruction\n\n"
-                "*Trade Execution & Acks:*\n"
-                "• `/fill <px>` — Record entry fill (e.g. `/fill 5198000`)\n"
                 "• `/sl <px>` — Report stop-loss hit (e.g. `/sl 5052000`)\n"
                 "• `/tp <target> <px>` — Report TP hit (e.g. `/tp 1 5447000`)\n"
                 "• `/cancel` — Cancel pending limit signal order\n"
@@ -323,7 +327,7 @@ class TelegramBridge:
                     vps_b_ram = 0
 
             active_hb = None
-            total_hb = 9
+            total_hb = len(CANONICAL_PROCESSES)
             if feed_state_raw:
                 try:
                     feed_data = json.loads(feed_state_raw)
@@ -335,14 +339,20 @@ class TelegramBridge:
                 except Exception:
                     pass
 
-            if active_hb is None and self._agent_heartbeats:
+            if self._agent_heartbeats:
                 now_hb = time.time()
-                active_hb = sum(1 for t in self._agent_heartbeats.values() if (now_hb - t) < 90.0)
+                local_active = len({
+                    normalize_proc_name(p)
+                    for p, t in self._agent_heartbeats.items()
+                    if (now_hb - t) < 90.0 and normalize_proc_name(p) in CANONICAL_PROCESSES
+                })
+                if active_hb is None or local_active > active_hb:
+                    active_hb = local_active
 
-            if active_hb is not None:
-                hb_report = f"ALL OK ({active_hb}/{total_hb})" if active_hb >= total_hb else f"{active_hb}/{total_hb} ACTIVE"
-            else:
-                hb_report = "ALL OK (9/9)" if (vps_a_ram > 0 and vps_b_ram > 0) else "0/9 (WAITING)"
+            if active_hb is None:
+                active_hb = total_hb if (vps_a_ram > 0 and vps_b_ram > 0) else 0
+
+            hb_report = f"ALL OK ({active_hb}/{total_hb})" if active_hb >= total_hb else f"{active_hb}/{total_hb} ACTIVE"
 
             veto_status = "PAUSED (Emissions Frozen)" if self.paused else "ACTIVE (20 Hard Gates Armed)"
             overall_status = "⏸ PAUSED" if self.paused else "🟢 OPERATIONAL"
@@ -356,6 +366,89 @@ class TelegramBridge:
                 f"• Status: {overall_status}"
             )
             await message.reply(status_msg, parse_mode=ParseMode.MARKDOWN)
+
+        @self.dp.message(Command("positions"))
+        async def cmd_positions(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
+
+            active_positions: list[dict[str, Any]] = []
+
+            # 1. Query Tracker Service (in-memory or over NATS)
+            if hasattr(self, "tracker") and self.tracker:
+                try:
+                    if hasattr(self.tracker, "_active_trades"):
+                        active_positions.extend(list(self.tracker._active_trades.values()))
+                    elif hasattr(self.tracker, "get_active_trades"):
+                        active_positions.extend(await self.tracker.get_active_trades())
+                except Exception as e:
+                    logger.debug(f"[TG_BRIDGE] Tracker query error: {e}")
+
+            if not active_positions and self.bus and hasattr(self.bus, "request"):
+                try:
+                    res_bytes = await self.bus.request("edge.tracker.positions", b"", timeout=1.0)
+                    if res_bytes:
+                        pos_list = json.loads(res_bytes.decode("utf-8"))
+                        if isinstance(pos_list, list):
+                            active_positions.extend(pos_list)
+                except Exception as e:
+                    logger.debug(f"[TG_BRIDGE] NATS tracker request note: {e}")
+
+            # 2. Query SQLite Database
+            db_positions: list[dict[str, Any]] = []
+            try:
+                db_positions = await self.db.get_active_signals()
+            except Exception as e:
+                logger.debug(f"[TG_BRIDGE] DB get_active_signals note: {e}")
+                db_file = self.config.db.path
+                if not Path(db_file).exists() and Path("data/edge.db").exists():
+                    db_file = "data/edge.db"
+                if Path(db_file).exists():
+                    try:
+                        with sqlite3.connect(db_file, timeout=3.0) as conn:
+                            conn.row_factory = sqlite3.Row
+                            cursor = conn.cursor()
+                            cursor.execute("SELECT * FROM signals WHERE state IN ('ACTIVE', 'TP1_HIT', 'TP2_HIT') ORDER BY created_at ASC")
+                            db_positions = [dict(r) for r in cursor.fetchall()]
+                    except Exception as db_err:
+                        logger.debug(f"[TG_BRIDGE] Direct sqlite query note: {db_err}")
+
+            # Deduplicate by sig_id
+            seen_ids = set()
+            merged_positions = []
+            for p in active_positions + db_positions:
+                sid = p.get("sig_id")
+                if sid and sid not in seen_ids:
+                    seen_ids.add(sid)
+                    merged_positions.append(p)
+
+            if not merged_positions:
+                await message.reply("No active positions found.", parse_mode=ParseMode.MARKDOWN)
+                return
+            lines = [f"📊 *ACTIVE POSITIONS* ({len(merged_positions)} Open)\n"]
+            for pos in merged_positions:
+                sig_id = pos.get("sig_id", "N/A")
+                pair = pos.get("pair") or pos.get("symbol") or "BTCINR"
+                direction = pos.get("dir", "LONG")
+                strat = pos.get("strat_id", "S1")
+                state = pos.get("state", "ACTIVE")
+                entry_lo = float(pos.get("entry_lo", 0.0))
+                entry_hi = float(pos.get("entry_hi", 0.0))
+                entry_str = f"{entry_lo:,.2f}" if entry_lo == entry_hi else f"{entry_lo:,.2f} - {entry_hi:,.2f}"
+                sl = float(pos.get("current_sl", pos.get("sl", 0.0)))
+                tp1 = float(pos.get("tp1", 0.0))
+                tp2 = float(pos.get("tp2", 0.0))
+                size_pct = float(pos.get("size_pct", 1.0))
+                r_mult = float(pos.get("r_multiple", 0.0))
+
+                lines.append(
+                    f"• *#{sig_id}* | *{pair}* *{direction}* (`{strat}`)\n"
+                    f"  State: `{state}` | Size: `{size_pct:.1f}%` | R: `{r_mult:+.2f}R`\n"
+                    f"  Entry: `{entry_str}` | SL: `{sl:,.2f}` | TP1: `{tp1:,.2f}` | TP2: `{tp2:,.2f}`"
+                )
+
+            await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
         @self.dp.message(Command("pause"))
         async def cmd_pause(message: Message):
@@ -637,10 +730,25 @@ class TelegramBridge:
             if not recent:
                 await message.reply("No veto events recorded yet.")
                 return
-            lines = ["*Recent Veto Events:*"]
+            lines = ["🛡️ *Recent Veto & Soft Reject Audit Log:*"]
             for r in recent:
-                lines.append(f"• `{r['rule_id']}` [{r['severity']}]: {r['blocked_sig']} (hash: `{r['veto_hash']}`)")
-            await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+                severity = r.get("severity", "HARD")
+                rule_id = r.get("rule_id", "VETO")
+                sig_id = r.get("blocked_sig", "N/A")
+                detail = r.get("detail", "")
+                conf = r.get("conf_final")
+                conf_str = f" (Score: {conf:.2f})" if conf is not None else ""
+
+                if severity == "SOFT" or "LOW_SCORE_REJECT" in rule_id:
+                    lines.append(f"• ⚠️ *[SOFT REJECT]* `{rule_id}`: #{sig_id}\n  ↳ _{detail}_")
+                elif severity == "HARD":
+                    lines.append(f"• 🛑 *[HARD VETO]* `{rule_id}`: #{sig_id}\n  ↳ _{detail}_")
+                elif rule_id == "CLEARED":
+                    lines.append(f"• ✅ *[PASSED]* #{sig_id}{conf_str}\n  ↳ _{detail}_")
+                else:
+                    lines.append(f"• 🚫 *[{severity}]* `{rule_id}`: #{sig_id}\n  ↳ _{detail}_")
+
+            await message.reply("\n\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
         @self.dp.callback_query()
         async def handle_callback_query(call: CallbackQuery):

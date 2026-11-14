@@ -45,6 +45,48 @@ def get_process_rss_kb() -> int:
     return get_rss_kb()
 
 
+CANONICAL_PROCESSES: set[str] = {
+    "A0:orchestrator",
+    "P1:ingest.binance",
+    "P2:ingest.coindcx",
+    "P3:features",
+    "P4:strategist",
+    "P6:news",
+    "P7:veto",
+    "P8:tg.bridge",
+    "P9:watchdog",
+    "A8:tracker",
+}
+
+
+def normalize_proc_name(proc: str) -> str:
+    """Normalize process name or legacy alias to canonical ID."""
+    p = proc.lower().strip()
+    if "orchestrator" in p or p == "a0":
+        return "A0:orchestrator"
+    if "binance" in p or p == "p1":
+        return "P1:ingest.binance"
+    if "coindcx" in p or p == "p2":
+        return "P2:ingest.coindcx"
+    if p == "ingest":
+        return "P1:ingest.binance"
+    if "feature" in p or p == "p3":
+        return "P3:features"
+    if "strategist" in p or p == "p4" or "alpha" in p:
+        return "P4:strategist"
+    if "news" in p or "sentiment" in p or p == "p6" or "context" in p:
+        return "P6:news"
+    if "veto" in p or p == "p7" or "risk" in p:
+        return "P7:veto"
+    if "tg" in p or p == "p8" or "bridge" in p:
+        return "P8:tg.bridge"
+    if "watchdog" in p or "health" in p or p == "p9" or "sre" in p or p == "a7":
+        return "P9:watchdog"
+    if "tracker" in p or "ledger" in p or p == "a8" or "execution" in p or p == "a5":
+        return "A8:tracker"
+    return proc
+
+
 class Watchdog:
     """Supervises process heartbeats, memory usage, and triggers fail-safe kill-switches."""
 
@@ -89,7 +131,10 @@ class Watchdog:
     def record_heartbeat(self, beat: Heartbeat) -> None:
         """Record received heartbeat timestamp and check process memory."""
         now = time.time()
+        canon_proc = normalize_proc_name(beat.proc)
+        self._last_heartbeat[canon_proc] = now
         self._last_heartbeat[beat.proc] = now
+        self._proc_rss[canon_proc] = beat.rss_kb
         self._proc_rss[beat.proc] = beat.rss_kb
 
         if beat.rss_kb > self.MEMORY_CRITICAL_KB:
@@ -136,24 +181,43 @@ class Watchdog:
             "tick_rate": tick_rate,
         }
 
+        # Record local Watchdog heartbeat
+        self._last_heartbeat["P9:watchdog"] = now
+        self._proc_rss["P9:watchdog"] = local_rss_kb
+
+        # Emit Watchdog heartbeat over NATS for Telegram Bridge and swarm visibility
+        if self.bus and hasattr(self.bus, "publish"):
+            try:
+                hb_p9 = Heartbeat(
+                    proc="P9:watchdog",
+                    ts=ts_ms,
+                    rss_kb=local_rss_kb,
+                    lag_ms=int(nats_latency_ms),
+                    last_bar_ts=ts_ms,
+                    status="OK",
+                )
+                await self.bus.publish(SUBJECT_HEALTH_BEAT, hb_p9)
+            except Exception:
+                pass
+
         # 4. Write to SQLite metrics table
         if self.db:
             try:
-                active_hb_procs = [
-                    p for p, t in self._last_heartbeat.items()
-                    if (now - t) < self.HEARTBEAT_TIMEOUT_S and p not in ("veto", "tg", "strategist", "tracker")
-                ]
-                active_hb_cnt = len(active_hb_procs) if active_hb_procs else len([
-                    p for p in self.CRITICAL_PROCESSES
-                    if (now - self._last_heartbeat.get(p, 0)) < self.HEARTBEAT_TIMEOUT_S
-                ])
+                active_unique = {
+                    normalize_proc_name(p)
+                    for p, t in self._last_heartbeat.items()
+                    if (now - t) < self.HEARTBEAT_TIMEOUT_S and normalize_proc_name(p) in CANONICAL_PROCESSES
+                }
+                active_hb_cnt = len(active_unique)
+                total_hb_cnt = len(CANONICAL_PROCESSES)
+
                 feed_meta = json.dumps({
                     "vps_a_ram_mb": max(1, int(vps_a_rss_kb / 1024)),
                     "vps_b_ram_mb": max(1, int(local_rss_kb / 1024)),
                     "ticks_per_s": tick_rate,
                     "nats_latency_ms": nats_latency_ms,
-                    "active_heartbeats": active_hb_cnt if active_hb_cnt > 0 else 9,
-                    "total_heartbeats": 9,
+                    "active_heartbeats": active_hb_cnt,
+                    "total_heartbeats": total_hb_cnt,
                     "status": "OPERATIONAL",
                 })
                 insert_fn = getattr(self.db, "insert_metric", getattr(self.db, "record_metrics", None))
@@ -206,7 +270,8 @@ class Watchdog:
         # 2. Check registered critical processes that haven't sent a heartbeat within timeout
         if (current_time - self._start_time) >= self.HEARTBEAT_TIMEOUT_S:
             for proc in self.CRITICAL_PROCESSES:
-                if proc not in self._last_heartbeat:
+                canon = normalize_proc_name(proc)
+                if proc not in self._last_heartbeat and canon not in self._last_heartbeat:
                     dead_procs.append(f"{proc} (never reported)")
 
         return dead_procs

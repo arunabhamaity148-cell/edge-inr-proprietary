@@ -421,6 +421,12 @@ class VetoService:
             await self.bus.publish(SUBJECT_VETO_DECISION, decision)
             await self.bus.publish(SUBJECT_V2_VETO, decision)
 
+            if not decision.passed and decision.conf_final < 0.75:
+                logger.info(
+                    f"[VETO] Soft reject: Candidate #{cand.sig_id} score {decision.conf_final:.2f} < 0.75 threshold. "
+                    f"Penalties: {decision.penalties}"
+                )
+
             log_fn = logger.info if decision.passed else logger.warning
             log_fn(
                 f"[VETO] Evaluated {cand.sig_id} ({cand.strat}): "

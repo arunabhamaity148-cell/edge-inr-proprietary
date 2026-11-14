@@ -55,8 +55,43 @@ class VetoLedger:
             with sqlite3.connect(self.db_path, timeout=5.0) as conn:
                 now_ts = int(time.time() * 1000)
                 if not decision.passed:
+                    # 1. Soft Reject Logging when Final Score < 0.75
+                    if decision.conf_final < 0.75:
+                        penalty_reasons = []
+                        if decision.penalties:
+                            sorted_penalties = sorted(
+                                [(k, v) for k, v in decision.penalties.items() if v > 0],
+                                key=lambda item: item[1],
+                                reverse=True,
+                            )
+                            for k, v in sorted_penalties:
+                                clean_k = k.replace("_", " ").title()
+                                penalty_reasons.append(f"{clean_k} (-{v:.2f})")
+                        
+                        why_str = ", ".join(penalty_reasons[:2]) if penalty_reasons else "Score below 0.75 threshold"
+                        soft_detail = f"Score {decision.conf_final:.2f} due to {why_str}"
+                        
+                        conn.execute(
+                            """
+                            INSERT INTO veto_log (ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash)
+                            VALUES (?, ?, ?, ?, ?, ?, ?);
+                            """,
+                            (
+                                now_ts,
+                                f"LOW_SCORE_REJECT (Score: {decision.conf_final:.2f})",
+                                "SOFT",
+                                soft_detail,
+                                decision.sig_id,
+                                decision.conf_final,
+                                decision.veto_hash,
+                            ),
+                        )
+
+                    # 2. Hard & specific gate veto logging
                     for rule in decision.veto_reasons:
-                        severity = "HARD" if any(rule.startswith(g) for g in ["G0", "G1", "G2"]) else "PENALTY"
+                        if "FINAL_SCORE_BELOW_THRESHOLD" in rule:
+                            continue  # Handled above by LOW_SCORE_REJECT
+                        severity = "HARD" if any(rule.startswith(g) for g in ["G0", "G1", "G2", "VETO_"]) else "PENALTY"
                         conn.execute(
                             """
                             INSERT INTO veto_log (ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash)

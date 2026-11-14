@@ -1466,6 +1466,241 @@ def test_soft_veto_extreme_spread_hard_veto():
     assert any("G11_WIDE_SPREAD" in r for r in dec.veto_reasons)
 
 
+# =====================================================================
+# 13. Bug Fixes & Telemetry Tests: /positions, 10/10 Heartbeats, Soft Reject
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_telegram_positions_command_empty_and_active(tmp_path):
+    """Verify /positions returns 'No active positions found.' when empty, and lists open trades when active."""
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+    from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig
+    from edge.store.db import Database
+    from edge.tg.bot import TelegramBridge
+
+    db_path = tmp_path / "edge_pos_test.db"
+    db = Database(str(db_path))
+    await db.init_schema()
+
+    cfg = EdgeConfig(
+        telegram=TelegramConfig(enabled=True, bot_token="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", admin_chat_ids=[99999]),
+        db=DatabaseConfig(path=str(db_path)),
+    )
+    bridge = TelegramBridge(cfg, db=db)
+    cmd_positions = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_positions"][0]
+
+    # 1. Empty positions
+    msg = MagicMock()
+    msg.from_user.id = 99999
+    msg.chat.id = 99999
+    msg.reply = AsyncMock()
+
+    await cmd_positions(msg)
+    reply_empty = msg.reply.call_args[0][0]
+    assert reply_empty == "No active positions found."
+
+    # 2. Insert active position into SQLite DB
+    sig_data = {
+        "sig_id": "POS-TEST-001",
+        "ts_utc": int(time.time() * 1000),
+        "venue": "coindcx",
+        "pair": "BTCINR",
+        "dir": "LONG",
+        "strat_id": "S1-BASIS",
+        "entry_lo": 5200000.0,
+        "entry_hi": 5210000.0,
+        "sl": 5050000.0,
+        "tp1": 5350000.0,
+        "tp2": 5500000.0,
+        "tp3": 5600000.0,
+        "r_multiple": 0.5,
+        "size_pct": 1.5,
+        "conf_raw": 0.88,
+        "conf_cal": 0.85,
+        "conf_final": 0.82,
+        "sub_scores": "{}",
+        "veto_hash": "hash123",
+        "news_clearance_id": "PASS",
+        "ttl_s": 300,
+        "state": "ACTIVE",
+        "created_at": int(time.time() * 1000),
+    }
+    await db.insert_signal(sig_data)
+
+    msg.reply.reset_mock()
+    await cmd_positions(msg)
+    reply_active = msg.reply.call_args[0][0]
+
+    assert "ACTIVE POSITIONS" in reply_active
+    assert "#POS-TEST-001" in reply_active
+    assert "BTCINR" in reply_active
+    assert "LONG" in reply_active
+    assert "S1-BASIS" in reply_active
+    assert "5,200,000.00 - 5,210,000.00" in reply_active
+    assert "5,050,000.00" in reply_active
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_deduplication_and_10_of_10(tmp_path):
+    """Verify alias deduplication maps all processes to 10 canonical IDs and shows 10/10."""
+    from unittest.mock import AsyncMock, MagicMock
+    from edge.bus.schemas import Heartbeat
+    from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig
+    from edge.health.watchdog import CANONICAL_PROCESSES, Watchdog
+    from edge.store.db import Database
+    from edge.tg.bot import TelegramBridge
+
+    assert len(CANONICAL_PROCESSES) == 10
+
+    db_path = tmp_path / "edge_hb_test.db"
+    db = Database(str(db_path))
+    await db.init_schema()
+
+    cfg = EdgeConfig(
+        telegram=TelegramConfig(enabled=True, bot_token="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", admin_chat_ids=[99999]),
+        db=DatabaseConfig(path=str(db_path)),
+    )
+    bridge = TelegramBridge(cfg, db=db)
+    watchdog = Watchdog(db=db)
+
+    # Emit all 10 canonical processes PLUS multiple legacy aliases (e.g. 'ingest', 'tg', 'features', etc.)
+    emitted_procs = [
+        "A0:orchestrator",
+        "P1:ingest.binance",
+        "P2:ingest.coindcx",
+        "ingest",                # Alias for P1
+        "P3:features",
+        "features",              # Alias for P3
+        "P4:strategist",
+        "strategist",            # Alias for P4
+        "P6:news",
+        "P6:sentiment",          # Alias for P6
+        "news",                  # Alias for P6
+        "P7:veto",
+        "veto",                  # Alias for P7
+        "P8:tg.bridge",
+        "tg",                    # Alias for P8
+        "A8:tracker",
+        "tracker",               # Alias for A8
+        "P9:watchdog",
+    ]
+
+    now = time.time()
+    for proc in emitted_procs:
+        hb = Heartbeat(
+            proc=proc,
+            ts=int(now * 1000),
+            rss_kb=45000,
+            lag_ms=5,
+            last_bar_ts=int(now * 1000),
+            status="OK",
+        )
+        watchdog.record_heartbeat(hb)
+        bridge.record_heartbeat(hb)
+
+    # 1. Watchdog samples telemetry and persists to SQLite
+    metrics = await watchdog.sample_telemetry()
+    assert metrics["ts"] > 0
+
+    # 2. Check /status in TelegramBridge
+    cmd_status = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_status"][0]
+    msg = MagicMock()
+    msg.from_user.id = 99999
+    msg.chat.id = 99999
+    msg.reply = AsyncMock()
+
+    await cmd_status(msg)
+    reply_status = msg.reply.call_args[0][0]
+
+    # MUST show 10/10 and NOT 12/9
+    assert "Heartbeats: ALL OK (10/10)" in reply_status
+    assert "12/9" not in reply_status
+    assert "9/9" not in reply_status
+
+
+@pytest.mark.asyncio
+async def test_soft_reject_logging_and_vetolog_display(tmp_path):
+    """Verify Final Score < 0.75 logs LOW_SCORE_REJECT in veto_log and /vetolog displays reason."""
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+    from edge.bus.schemas import Candidate, SubScores
+    from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig
+    from edge.tg.bot import TelegramBridge
+    from edge.veto.gates import GateContext, VetoEngine
+    from edge.veto.ledger import VetoLedger
+
+    db_path = tmp_path / "edge_veto_log_test.db"
+    ledger = VetoLedger(str(db_path))
+
+    cfg = EdgeConfig(
+        telegram=TelegramConfig(enabled=True, bot_token="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", admin_chat_ids=[99999]),
+        db=DatabaseConfig(path=str(db_path)),
+    )
+    bridge = TelegramBridge(cfg, ledger=ledger)
+    engine = VetoEngine(cfg)
+
+    # Candidate with Score = 0.85, but wide spread incurs penalty of ~0.20 -> Final Score = 0.65 < 0.75
+    cand = Candidate(
+        sig_id="SOFT-REJECT-001",
+        ts=int(time.time() * 1000),
+        venue="coindcx",
+        pair="BTCINR",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="2.0",
+        entry_lo=5200000.0,
+        entry_hi=5210000.0,
+        sl=5050000.0,
+        tp=[5350000.0, 5500000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=100000.0,
+        conf_raw=0.85,
+        sub_scores=SubScores(0.85, 0.85, 0.85, 0.85, 0.85),
+        ttl_s=300,
+        max_hold_h=12,
+        reason="Soft reject candidate",
+        ev_net=20.0,
+        hurdle=15.0,
+    )
+    ctx = GateContext(spread_bps=17.5)  # Spread penalty ~0.20
+    dec = engine.evaluate(cand, ctx)
+
+    assert dec.passed is False
+    assert dec.conf_final < 0.75
+
+    # Record in ledger
+    ledger.record(dec)
+
+    # Check rows in veto_log table
+    recent = ledger.get_recent_vetoes(limit=5)
+    soft_records = [r for r in recent if "LOW_SCORE_REJECT" in r["rule_id"]]
+    assert len(soft_records) >= 1
+    assert soft_records[0]["severity"] == "SOFT"
+    assert "Score" in soft_records[0]["detail"]
+    assert "G11 Wide Spread" in soft_records[0]["detail"]
+
+    # Check /vetolog in TelegramBridge
+    cmd_vetolog = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_vetolog"][0]
+    msg = MagicMock()
+    msg.from_user.id = 99999
+    msg.chat.id = 99999
+    msg.reply = AsyncMock()
+    command_obj = MagicMock()
+    command_obj.command = "vetolog"
+    command_obj.args = None
+
+    await cmd_vetolog(msg, command_obj)
+    reply_veto = msg.reply.call_args[0][0]
+
+    assert "[SOFT REJECT]" in reply_veto
+    assert "LOW_SCORE_REJECT" in reply_veto
+    assert "#SOFT-REJECT-001" in reply_veto
+    assert "G11 Wide Spread" in reply_veto
+
+
+
 
 
 
