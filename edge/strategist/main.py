@@ -632,6 +632,10 @@ async def main() -> None:
         logger.info("[STRATEGIST] Heartbeat loop started (proc=P4:strategist)")
         while True:
             try:
+                if not getattr(bus, "is_connected", False):
+                    await asyncio.sleep(0.2)
+                    continue
+
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()
                 cur_event_ts = getattr(svc, "_last_event_ts", last_event_ts) if svc is not None else last_event_ts
@@ -667,8 +671,21 @@ async def main() -> None:
 
     heartbeat_loop = _heartbeat_loop
 
-    await bus.connect()
+    # Launch heartbeat loop task BEFORE connecting to bus so it is scheduled immediately
     hb_task = asyncio.create_task(_heartbeat_loop())
+    logger.info("[STRATEGIST] Heartbeat task scheduled successfully.")
+
+    def _on_hb_done(task: asyncio.Task) -> None:
+        try:
+            exc = task.exception()
+            if exc and not isinstance(exc, asyncio.CancelledError):
+                logger.error(f"[STRATEGIST] Heartbeat task failed unexpectedly: {exc}", exc_info=exc)
+        except asyncio.CancelledError:
+            pass
+
+    hb_task.add_done_callback(_on_hb_done)
+
+    await bus.connect()
 
     svc = StrategistService(bus, cfg)
 
