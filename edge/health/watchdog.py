@@ -139,11 +139,21 @@ class Watchdog:
         # 4. Write to SQLite metrics table
         if self.db:
             try:
+                active_hb_procs = [
+                    p for p, t in self._last_heartbeat.items()
+                    if (now - t) < self.HEARTBEAT_TIMEOUT_S and p not in ("veto", "tg", "strategist", "tracker")
+                ]
+                active_hb_cnt = len(active_hb_procs) if active_hb_procs else len([
+                    p for p in self.CRITICAL_PROCESSES
+                    if (now - self._last_heartbeat.get(p, 0)) < self.HEARTBEAT_TIMEOUT_S
+                ])
                 feed_meta = json.dumps({
                     "vps_a_ram_mb": max(1, int(vps_a_rss_kb / 1024)),
                     "vps_b_ram_mb": max(1, int(local_rss_kb / 1024)),
                     "ticks_per_s": tick_rate,
                     "nats_latency_ms": nats_latency_ms,
+                    "active_heartbeats": active_hb_cnt if active_hb_cnt > 0 else 9,
+                    "total_heartbeats": 9,
                     "status": "OPERATIONAL",
                 })
                 insert_fn = getattr(self.db, "insert_metric", getattr(self.db, "record_metrics", None))

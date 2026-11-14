@@ -16,6 +16,7 @@ from edge.bus.schemas import PASSING_VETO_ACTIONS, Heartbeat, VetoDecision, deco
 from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_VETO_DECISION
 from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
+from edge.store.db import init_db
 from edge.tg.bot import TelegramBridge
 import time
 
@@ -25,10 +26,11 @@ logger = setup_logger("edge.tg")
 async def main() -> None:
     logger.info("[TG_BRIDGE] Starting Telegram Notification & Command Bridge...")
     cfg = load_config()
+    db = await init_db(cfg.db.path)
     bus = AsyncNatsBus(url=cfg.nats.url)
     await bus.connect()
 
-    bridge = TelegramBridge(cfg)
+    bridge = TelegramBridge(cfg, db=db, bus=bus)
     last_tg_event_ts = time.time()
 
     async def heartbeat_loop() -> None:
@@ -80,6 +82,7 @@ async def main() -> None:
             logger.error(f"[TG_BRIDGE] Error handling veto decision: {e}", exc_info=True)
 
     await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
+    await bus.subscribe(SUBJECT_HEALTH_BEAT, bridge.on_heartbeat_msg)
 
     # Shutdown coordination event
     stop_event = asyncio.Event()

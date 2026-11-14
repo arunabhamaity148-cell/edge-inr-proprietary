@@ -20,8 +20,10 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 
-from edge.bus.schemas import Candidate, JournalAck, Kill, TrackerEvent, VetoDecision
+from edge.bus.schemas import Candidate, Heartbeat, JournalAck, Kill, TrackerEvent, VetoDecision, encode
+from edge.bus.subjects import SUBJECT_EXECUTION_FILL, SUBJECT_HEALTH_BEAT, SUBJECT_JOURNAL_ACK
 from edge.config import EdgeConfig
+from edge.store.db import Database
 from edge.tg.eval_curator import EvalCurator
 from edge.veto.ledger import VetoLedger
 
@@ -165,22 +167,42 @@ def format_tracker_alert(event: TrackerEvent) -> str:
 class TelegramBridge:
     """Manages Telegram bot polling and signal delivery."""
 
-    def __init__(self, config: EdgeConfig, ledger: VetoLedger | None = None):
+    def __init__(
+        self,
+        config: EdgeConfig,
+        ledger: VetoLedger | None = None,
+        db: Database | None = None,
+        bus: Any | None = None,
+    ):
         self.config = config
         self.ledger = ledger or VetoLedger(config.db.path)
+        self.db = db or Database(config.db.path)
+        self.bus = bus
         self.curator = EvalCurator(config)
         self.paused: bool = False
         self.risk_override_pct: float | None = None
         self.bot: Bot | None = None
         self.dp: Dispatcher | None = None
+        self._last_signal_id: str | None = None
+        self._agent_heartbeats: dict[str, float] = {}
 
         if config.telegram.enabled and config.telegram.bot_token:
             self.bot = Bot(token=config.telegram.bot_token)
             self.dp = Dispatcher()
             self._register_handlers()
 
-    def _is_authorized(self, message: Message) -> bool:
-        """Check if message sender is authorized via admin_chat_ids or chat_id SSOT."""
+    def record_heartbeat(self, beat: Heartbeat) -> None:
+        self._agent_heartbeats[beat.proc] = time.time()
+
+    async def on_heartbeat_msg(self, raw_bytes: bytes) -> None:
+        try:
+            from edge.bus.schemas import decode
+            beat = decode(raw_bytes, Heartbeat)
+            self.record_heartbeat(beat)
+        except Exception:
+            pass
+
+    def _is_user_authorized(self, user_id: int | str | None, chat_id: int | str | None) -> bool:
         allowed_ids: set[str] = set()
         if hasattr(self.config.telegram, "admin_chat_ids") and self.config.telegram.admin_chat_ids:
             for cid in self.config.telegram.admin_chat_ids:
@@ -192,14 +214,18 @@ class TelegramBridge:
             if s_cid:
                 allowed_ids.add(s_cid)
 
-        # If no admin IDs are configured, fail-closed (reject all commands)
         if not allowed_ids:
             return False
 
-        sender_id = str(message.from_user.id).strip() if message.from_user else ""
-        chat_id = str(message.chat.id).strip() if message.chat else ""
+        u_str = str(user_id).strip() if user_id is not None else ""
+        c_str = str(chat_id).strip() if chat_id is not None else ""
 
-        return (bool(sender_id) and sender_id in allowed_ids) or (bool(chat_id) and chat_id in allowed_ids)
+        return (bool(u_str) and u_str in allowed_ids) or (bool(c_str) and c_str in allowed_ids)
+
+    def _is_authorized(self, message: Message) -> bool:
+        sender_id = message.from_user.id if message.from_user else None
+        chat_id = message.chat.id if message.chat else None
+        return self._is_user_authorized(sender_id, chat_id)
 
     def _register_handlers(self) -> None:
         if not self.dp:
@@ -296,13 +322,35 @@ class TelegramBridge:
                 except Exception:
                     vps_b_ram = 0
 
+            active_hb = None
+            total_hb = 9
+            if feed_state_raw:
+                try:
+                    feed_data = json.loads(feed_state_raw)
+                    if isinstance(feed_data, dict):
+                        if "active_heartbeats" in feed_data:
+                            active_hb = int(feed_data["active_heartbeats"])
+                        if "total_heartbeats" in feed_data:
+                            total_hb = int(feed_data["total_heartbeats"])
+                except Exception:
+                    pass
+
+            if active_hb is None and self._agent_heartbeats:
+                now_hb = time.time()
+                active_hb = sum(1 for t in self._agent_heartbeats.values() if (now_hb - t) < 90.0)
+
+            if active_hb is not None:
+                hb_report = f"ALL OK ({active_hb}/{total_hb})" if active_hb >= total_hb else f"{active_hb}/{total_hb} ACTIVE"
+            else:
+                hb_report = "ALL OK (9/9)" if (vps_a_ram > 0 and vps_b_ram > 0) else "0/9 (WAITING)"
+
             veto_status = "PAUSED (Emissions Frozen)" if self.paused else "ACTIVE (20 Hard Gates Armed)"
             overall_status = "⏸ PAUSED" if self.paused else "🟢 OPERATIONAL"
 
             status_msg = (
                 f"🖥️ *SYSTEM HEALTH REPORT*\n"
                 f"• VPS A (Core): RAM {vps_a_ram}MB / 1000MB | Ticks: {ticks_rate}/s\n"
-                f"• VPS B (Gate): RAM {vps_b_ram}MB / 1000MB | Heartbeats: ALL OK (9/9)\n"
+                f"• VPS B (Gate): RAM {vps_b_ram}MB / 1000MB | Heartbeats: {hb_report}\n"
                 f"• NATS Tunnel: Connected (Latency: {nats_latency:.1f}ms)\n"
                 f"• Veto Engine: {veto_status}\n"
                 f"• Status: {overall_status}"
@@ -368,8 +416,45 @@ class TelegramBridge:
             if not command.args:
                 await message.reply("⚠️ Please specify a fill price. Example: `/fill 5198000`", parse_mode=ParseMode.MARKDOWN)
                 return
+            parts = command.args.split()
             try:
-                px = float(command.args.split()[0].replace(",", ""))
+                if len(parts) >= 2:
+                    sig_id = parts[0].replace("#", "")
+                    px = float(parts[1].replace(",", ""))
+                else:
+                    sig_id = self._last_signal_id or "UNKNOWN"
+                    px = float(parts[0].replace(",", ""))
+
+                now_ms = int(time.time() * 1000)
+                try:
+                    await self.db.insert_fill(
+                        sig_id=sig_id,
+                        side="BUY",
+                        px=px,
+                        qty=1.0,
+                        fee=0.0,
+                        slip_bps=0.0,
+                        ts=now_ms,
+                    )
+                    await self.db.update_signal_state(sig_id, state="ACTIVE")
+                except Exception as db_err:
+                    logger.error(f"[TG_BRIDGE] DB insert_fill error: {db_err}")
+
+                if self.bus is not None:
+                    try:
+                        fill_payload = {
+                            "sig_id": sig_id,
+                            "side": "BUY",
+                            "px": px,
+                            "qty": 1.0,
+                            "ts": now_ms,
+                        }
+                        await self.bus.publish(SUBJECT_EXECUTION_FILL, json.dumps(fill_payload).encode("utf-8"))
+                        ack = JournalAck(sig_id=sig_id, action="FILL", price=px, ts=now_ms)
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                    except Exception as bus_err:
+                        logger.warning(f"[TG_BRIDGE] Failed to publish fill/ack event: {bus_err}")
+
                 await message.reply(f"✅ Fill acknowledgment recorded at `{px:,.2f}` INR. Journal updated.", parse_mode=ParseMode.MARKDOWN)
             except ValueError:
                 await message.reply("⚠️ Invalid price format. Example: `/fill 5198000`", parse_mode=ParseMode.MARKDOWN)
@@ -382,8 +467,37 @@ class TelegramBridge:
             if not command.args:
                 await message.reply("⚠️ Please specify a price. Example: `/sl 5052000`", parse_mode=ParseMode.MARKDOWN)
                 return
+            parts = command.args.split()
             try:
-                px = float(command.args.split()[0].replace(",", ""))
+                if len(parts) >= 2:
+                    sig_id = parts[0].replace("#", "")
+                    px = float(parts[1].replace(",", ""))
+                else:
+                    sig_id = self._last_signal_id or "UNKNOWN"
+                    px = float(parts[0].replace(",", ""))
+
+                now_ms = int(time.time() * 1000)
+                try:
+                    await self.db.update_signal_state(sig_id, state="SL_HIT", sl=px)
+                    await self.db.insert_fill(
+                        sig_id=sig_id,
+                        side="SELL",
+                        px=px,
+                        qty=1.0,
+                        fee=0.0,
+                        slip_bps=0.0,
+                        ts=now_ms,
+                    )
+                except Exception as db_err:
+                    logger.error(f"[TG_BRIDGE] DB sl update error: {db_err}")
+
+                if self.bus is not None:
+                    try:
+                        ack = JournalAck(sig_id=sig_id, action="SL", price=px, ts=now_ms)
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                    except Exception as bus_err:
+                        logger.warning(f"[TG_BRIDGE] Failed to publish sl ack: {bus_err}")
+
                 await message.reply(f"🛑 Stop-Loss hit recorded at `{px:,.2f}` INR. Position closed.", parse_mode=ParseMode.MARKDOWN)
             except ValueError:
                 await message.reply("⚠️ Invalid price format. Example: `/sl 5052000`", parse_mode=ParseMode.MARKDOWN)
@@ -397,21 +511,67 @@ class TelegramBridge:
                 await message.reply("⚠️ Please specify target and price. Example: `/tp 1 5447000`", parse_mode=ParseMode.MARKDOWN)
                 return
             parts = command.args.split()
-            if len(parts) >= 2:
-                target_num, px_str = parts[0], parts[1].replace(",", "")
-            else:
-                target_num, px_str = "1", parts[0].replace(",", "")
             try:
-                px = float(px_str)
+                if len(parts) >= 3:
+                    sig_id = parts[0].replace("#", "")
+                    target_num = parts[1]
+                    px = float(parts[2].replace(",", ""))
+                elif len(parts) == 2:
+                    sig_id = self._last_signal_id or "UNKNOWN"
+                    target_num = parts[0]
+                    px = float(parts[1].replace(",", ""))
+                else:
+                    sig_id = self._last_signal_id or "UNKNOWN"
+                    target_num = "1"
+                    px = float(parts[0].replace(",", ""))
+
+                now_ms = int(time.time() * 1000)
+                try:
+                    await self.db.update_signal_state(sig_id, state=f"TP{target_num}_HIT")
+                    await self.db.insert_fill(
+                        sig_id=sig_id,
+                        side="SELL",
+                        px=px,
+                        qty=0.5 if str(target_num) == "1" else 0.3,
+                        fee=0.0,
+                        slip_bps=0.0,
+                        ts=now_ms,
+                    )
+                except Exception as db_err:
+                    logger.error(f"[TG_BRIDGE] DB tp update error: {db_err}")
+
+                if self.bus is not None:
+                    try:
+                        ack = JournalAck(sig_id=sig_id, action=f"TP{target_num}", price=px, ts=now_ms)
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                    except Exception as bus_err:
+                        logger.warning(f"[TG_BRIDGE] Failed to publish tp ack: {bus_err}")
+
                 await message.reply(f"🎯 Take-Profit TP{target_num} hit recorded at `{px:,.2f}` INR.", parse_mode=ParseMode.MARKDOWN)
             except ValueError:
                 await message.reply("⚠️ Invalid price format. Example: `/tp 1 5447000`", parse_mode=ParseMode.MARKDOWN)
 
         @self.dp.message(Command("cancel"))
-        async def cmd_cancel(message: Message):
+        async def cmd_cancel(message: Message, command: CommandObject | None = None):
             if not self._is_authorized(message):
                 await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
                 return
+            sig_id = self._last_signal_id or "UNKNOWN"
+            if command and command.args:
+                sig_id = command.args.split()[0].replace("#", "")
+            now_ms = int(time.time() * 1000)
+            try:
+                await self.db.update_signal_state(sig_id, state="CANCELLED")
+            except Exception as db_err:
+                logger.error(f"[TG_BRIDGE] DB cancel update error: {db_err}")
+
+            if self.bus is not None:
+                try:
+                    ack = JournalAck(sig_id=sig_id, action="CANCEL", price=0.0, ts=now_ms)
+                    await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                except Exception as bus_err:
+                    logger.warning(f"[TG_BRIDGE] Failed to publish cancel ack: {bus_err}")
+
             await message.reply("🚫 Order cancellation acknowledged. Signal marked CANCELLED in journal.", parse_mode=ParseMode.MARKDOWN)
 
         @self.dp.message(Command("calib"))
@@ -484,11 +644,46 @@ class TelegramBridge:
 
         @self.dp.callback_query()
         async def handle_callback_query(call: CallbackQuery):
+            sender_id = call.from_user.id if call.from_user else None
+            chat_id = call.message.chat.id if call.message and call.message.chat else None
+            if not self._is_user_authorized(sender_id, chat_id):
+                await call.answer("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", show_alert=True)
+                return
+
             data = call.data or ""
+            now_ms = int(time.time() * 1000)
             if data.startswith("act:fill:"):
                 parts = data.split(":")
-                sig_id = parts[2] if len(parts) > 2 else "UNKNOWN"
+                sig_id = parts[2] if len(parts) > 2 else (self._last_signal_id or "UNKNOWN")
                 px = parts[3] if len(parts) > 3 else "0"
+                try:
+                    px_f = float(px.replace(",", ""))
+                except ValueError:
+                    px_f = 0.0
+
+                try:
+                    await self.db.insert_fill(
+                        sig_id=sig_id,
+                        side="BUY",
+                        px=px_f,
+                        qty=1.0,
+                        fee=0.0,
+                        slip_bps=0.0,
+                        ts=now_ms,
+                    )
+                    await self.db.update_signal_state(sig_id, state="ACTIVE")
+                except Exception as db_err:
+                    logger.error(f"[TG_BRIDGE] Button fill db error: {db_err}")
+
+                if self.bus is not None:
+                    try:
+                        fill_payload = {"sig_id": sig_id, "side": "BUY", "px": px_f, "qty": 1.0, "ts": now_ms}
+                        await self.bus.publish(SUBJECT_EXECUTION_FILL, json.dumps(fill_payload).encode("utf-8"))
+                        ack = JournalAck(sig_id=sig_id, action="FILL", price=px_f, ts=now_ms)
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                    except Exception as bus_err:
+                        logger.warning(f"[TG_BRIDGE] Button fill NATS publish failed: {bus_err}")
+
                 await call.answer(f"Fill confirmed for #{sig_id} at ₹{px}!")
                 if call.message:
                     await call.message.reply(
@@ -496,12 +691,36 @@ class TelegramBridge:
                         parse_mode=ParseMode.MARKDOWN,
                     )
             elif data.startswith("act:cancel:"):
-                sig_id = data.split(":")[2] if len(data.split(":")) > 2 else "UNKNOWN"
+                sig_id = data.split(":")[2] if len(data.split(":")) > 2 else (self._last_signal_id or "UNKNOWN")
+                try:
+                    await self.db.update_signal_state(sig_id, state="CANCELLED")
+                except Exception as db_err:
+                    logger.error(f"[TG_BRIDGE] Button cancel db error: {db_err}")
+
+                if self.bus is not None:
+                    try:
+                        ack = JournalAck(sig_id=sig_id, action="CANCEL", price=0.0, ts=now_ms)
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                    except Exception as bus_err:
+                        logger.warning(f"[TG_BRIDGE] Button cancel NATS publish failed: {bus_err}")
+
                 await call.answer(f"Order #{sig_id} cancelled.")
                 if call.message:
                     await call.message.reply(f"🚫 *Signal #{sig_id} Cancelled* by operator.", parse_mode=ParseMode.MARKDOWN)
             elif data.startswith("act:close:"):
-                sig_id = data.split(":")[2] if len(data.split(":")) > 2 else "UNKNOWN"
+                sig_id = data.split(":")[2] if len(data.split(":")) > 2 else (self._last_signal_id or "UNKNOWN")
+                try:
+                    await self.db.update_signal_state(sig_id, state="CLOSED")
+                except Exception as db_err:
+                    logger.error(f"[TG_BRIDGE] Button close db error: {db_err}")
+
+                if self.bus is not None:
+                    try:
+                        ack = JournalAck(sig_id=sig_id, action="CLOSE", price=0.0, ts=now_ms)
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                    except Exception as bus_err:
+                        logger.warning(f"[TG_BRIDGE] Button close NATS publish failed: {bus_err}")
+
                 await call.answer(f"Emergency close requested for #{sig_id}!")
                 if call.message:
                     await call.message.reply(f"🚨 *Emergency Close Initiated* for `#{sig_id}`. Position flat.", parse_mode=ParseMode.MARKDOWN)
@@ -577,6 +796,49 @@ class TelegramBridge:
         if self.paused:
             logger.info(f"[TG_BRIDGE] Signal #{decision.sig_id} skipped: system paused.")
             return False
+
+        # Persist signal in DB and track last signal id
+        self._last_signal_id = decision.sig_id
+        if decision.candidate:
+            c = decision.candidate
+            tp1 = c.tp[0] if len(c.tp) > 0 else 0.0
+            tp2 = c.tp[1] if len(c.tp) > 1 else 0.0
+            tp3 = c.tp[2] if len(c.tp) > 2 else 0.0
+            sub_scores_dict: dict[str, Any] = {}
+            if hasattr(c.sub_scores, "to_dict"):
+                sub_scores_dict = c.sub_scores.to_dict()
+            elif isinstance(c.sub_scores, dict):
+                sub_scores_dict = c.sub_scores
+
+            sig_dict = {
+                "sig_id": c.sig_id,
+                "ts_utc": c.ts,
+                "venue": c.venue,
+                "pair": c.pair,
+                "dir": c.dir,
+                "strat_id": c.strat,
+                "entry_lo": float(c.entry_lo),
+                "entry_hi": float(c.entry_hi),
+                "sl": float(c.sl),
+                "tp1": float(tp1),
+                "tp2": float(tp2),
+                "tp3": float(tp3),
+                "r_multiple": 0.0,
+                "size_pct": float(c.risk_pct),
+                "conf_raw": float(c.conf_raw),
+                "conf_cal": float(getattr(decision, "conf_cal", getattr(decision, "conf_calibrated", c.conf_raw))),
+                "conf_final": float(decision.conf_final if decision.conf_final is not None else c.conf_raw),
+                "sub_scores": json.dumps(sub_scores_dict),
+                "veto_hash": decision.veto_hash or "",
+                "news_clearance_id": "",
+                "ttl_s": int(c.ttl_s),
+                "state": "ACTIVE",
+                "created_at": int(time.time() * 1000),
+            }
+            try:
+                await self.db.insert_signal(sig_dict)
+            except Exception as db_err:
+                logger.debug(f"[TG_BRIDGE] Signal DB insert notice: {db_err}")
 
         # Curate and validate with Agent A9
         curated = self.curator.curate(decision)

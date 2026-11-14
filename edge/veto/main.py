@@ -12,9 +12,12 @@ Blueprint §1.6, §3.1, §3.6 & Institutional Fail-Closed Upgrade:
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import gc
+import hashlib
 import logging
 import time
+import numpy as np
 
 try:
     import uvloop
@@ -27,6 +30,7 @@ from edge.bus.schemas import (
     Candidate,
     FundingEvent,
     Heartbeat,
+    Kill,
     LiquidationEvent,
     MarkPriceEvent,
     NewsEvent,
@@ -36,6 +40,7 @@ from edge.bus.schemas import (
     decode,
 )
 from edge.bus.subjects import (
+    SUBJECT_CMD_KILLSWITCH,
     SUBJECT_HEALTH_BEAT,
     SUBJECT_NEWS_EVENT,
     SUBJECT_SIGNAL_CANDIDATE,
@@ -74,9 +79,16 @@ class VetoService:
         self._latest_spread_bps: dict[str, float] = {}
         self._latest_depth_mult: dict[str, float] = {}
         self._latest_oi: dict[str, float] = {}
+        self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm -> [(ts_s, oi)]
         self._latest_cascade_intensity: dict[str, float] = {}
         self._has_adverse_news: bool = False
         self._news_clearance_ts: float = 0.0
+        self._macro_blackout_until: float = 0.0
+
+        # Health & killswitch tracking
+        self._agent_heartbeats: dict[str, float] = {}  # proc -> last_beat_ts_s
+        self._kill_switch_active: bool = False
+        self.paused: bool = False
 
         self._last_event_ts: float = time.time()
 
@@ -128,8 +140,14 @@ class VetoService:
         try:
             oi = decode(raw_bytes, OpenInterestEvent)
             norm = _norm_sym(oi.symbol)
+            now = time.time()
             self._latest_oi[norm] = oi.open_interest
-            self._last_event_ts = time.time()
+            if norm not in self._oi_history:
+                self._oi_history[norm] = []
+            self._oi_history[norm].append((now, oi.open_interest))
+            cutoff = now - 7200.0
+            self._oi_history[norm] = [item for item in self._oi_history[norm] if item[0] >= cutoff]
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[VETO] OI decode error: {e}")
 
@@ -154,21 +172,84 @@ class VetoService:
     async def on_news_msg(self, raw_bytes: bytes) -> None:
         try:
             news = decode(raw_bytes, NewsEvent)
+            now = time.time()
             if news.impact == "structural_adverse" or news.pol <= -0.60:
                 self._has_adverse_news = True
-                self._news_clearance_ts = time.time() + (news.ttl_min * 60.0)
+                self._news_clearance_ts = now + (news.ttl_min * 60.0)
                 logger.warning(f"[VETO] Structural adverse news received for {news.asset}: {news.title}")
-            self._last_event_ts = time.time()
+            if getattr(news, "tier", "") in ("T1", "HIGH", "CRITICAL") or news.impact in ("macro_blackout", "structural_adverse"):
+                ttl_s = (news.ttl_min * 60.0) if news.ttl_min > 0 else 1200.0
+                self._macro_blackout_until = now + ttl_s
+                logger.warning(f"[VETO] Macro blackout armed until +{ttl_s:.0f}s: {news.title}")
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[VETO] News decode error: {e}")
+
+    async def on_heartbeat_msg(self, raw_bytes: bytes) -> None:
+        try:
+            beat = decode(raw_bytes, Heartbeat)
+            self._agent_heartbeats[beat.proc] = time.time()
+        except Exception as e:
+            logger.debug(f"[VETO] Heartbeat decode error: {e}")
+
+    async def on_killswitch_msg(self, raw_bytes: bytes) -> None:
+        try:
+            kill = decode(raw_bytes, Kill)
+            is_halt = kill.state or (getattr(kill, "action", "").upper() in ("HALT", "KILL", "PAUSE"))
+            if is_halt:
+                self._kill_switch_active = True
+                self.paused = True
+                logger.critical(f"[VETO] 🛑 Emergency killswitch activated: {kill.reason}")
+            else:
+                self._kill_switch_active = False
+                self.paused = False
+                logger.info("[VETO] ▶️ Killswitch deactivated (RESUME). Resuming normal operations.")
+        except Exception as e:
+            logger.error(f"[VETO] Killswitch decode error: {e}")
 
     def _build_context(self, candidate: Candidate) -> GateContext:
         """Construct real GateContext from live feeds. Strictly fail-closed if data is missing or stale."""
         now = time.time()
         norm = _norm_sym(candidate.pair)
 
-        # Check adverse news expiry
+        # 1. IST Dead Zone check (23:00 - 04:00 IST)
+        IST = timezone(timedelta(hours=5, minutes=30))
+        now_ist = datetime.now(IST)
+        is_dead_zone = (now_ist.hour >= 23 or now_ist.hour < 4)
+
+        # 2. Macro blackout check
+        is_macro_blackout = (now < self._macro_blackout_until)
         adverse_news_active = self._has_adverse_news and (now < self._news_clearance_ts)
+
+        # 3. Agent heartbeats check (90s threshold for critical processes)
+        critical_procs = ["P1:ingest.binance", "P2:ingest.coindcx", "P3:features", "P4:strategist", "P7:veto"]
+        dead_agents: list[str] = []
+        if self._agent_heartbeats:
+            for p in critical_procs:
+                last_beat = self._agent_heartbeats.get(p)
+                if last_beat is not None and (now - last_beat) > 90.0:
+                    dead_agents.append(p)
+        agent_heartbeat_dead = len(dead_agents) > 0
+
+        # 4. Open Interest 15m delta Z-score calculation
+        oi_delta_15m_z = 0.0
+        hist = self._oi_history.get(norm, [])
+        if len(hist) >= 2:
+            cur_oi = hist[-1][1]
+            cutoff_15m = now - 900.0
+            past_samples = [oi for ts, oi in hist if ts <= cutoff_15m]
+            ref_oi = past_samples[-1] if past_samples else hist[0][1]
+            delta_oi = cur_oi - ref_oi
+
+            all_ois = [oi for _, oi in hist]
+            if len(all_ois) >= 4:
+                std_oi = float(np.std(all_ois))
+                mean_oi = float(np.mean(all_ois))
+                if std_oi > 1e-4:
+                    oi_delta_15m_z = round((cur_oi - mean_oi) / std_oi, 2)
+            elif ref_oi > 0:
+                pct = (delta_oi / ref_oi) * 100.0
+                oi_delta_15m_z = round(pct / 2.0, 2)
 
         last_tick = self._last_tick_ts.get(norm)
         if last_tick is None:
@@ -181,6 +262,12 @@ class VetoService:
                 spread_bps=None,
                 depth_mult_05pct=None,
                 ev_net_bps=0.0,
+                is_dead_zone=is_dead_zone,
+                is_macro_blackout=is_macro_blackout,
+                agent_heartbeat_dead=agent_heartbeat_dead,
+                dead_agents=dead_agents,
+                kill_switch_active=self._kill_switch_active,
+                oi_delta_15m_z=oi_delta_15m_z,
             )
 
         feed_age = now - last_tick
@@ -223,6 +310,12 @@ class VetoService:
                 min_ev_hurdle_bps=candidate.hurdle if candidate.hurdle > 0 else 15.0,
                 mark_index_dislocation_bps=abs(basis_bps) if basis_bps is not None else 0.0,
                 has_structural_adverse_news=adverse_news_active,
+                is_dead_zone=is_dead_zone,
+                is_macro_blackout=is_macro_blackout,
+                agent_heartbeat_dead=agent_heartbeat_dead,
+                dead_agents=dead_agents,
+                kill_switch_active=self._kill_switch_active,
+                oi_delta_15m_z=oi_delta_15m_z,
                 liq_distance_sl_mult=round(liq_distance_sl_mult, 2),
                 effective_leverage=candidate.leverage,
                 adv_participation_ratio=round(adv_ratio, 4),
@@ -251,6 +344,12 @@ class VetoService:
                 min_ev_hurdle_bps=candidate.hurdle if candidate.hurdle > 0 else 15.0,
                 mark_index_dislocation_bps=abs(basis_bps) if basis_bps is not None else 0.0,
                 has_structural_adverse_news=adverse_news_active,
+                is_dead_zone=is_dead_zone,
+                is_macro_blackout=is_macro_blackout,
+                agent_heartbeat_dead=agent_heartbeat_dead,
+                dead_agents=dead_agents,
+                kill_switch_active=self._kill_switch_active,
+                oi_delta_15m_z=oi_delta_15m_z,
                 liq_distance_sl_mult=round(liq_distance_sl_mult, 2),
                 effective_leverage=candidate.leverage,
                 adv_participation_ratio=round(adv_ratio, 4),
@@ -263,6 +362,7 @@ class VetoService:
         return GateContext(
             is_context_initialized=True,
             missing_data=False,
+            kill_switch_active=self._kill_switch_active,
             feed_age_s=round(feed_age, 2),
             funding_rate_ann=round(funding_ann, 4) if funding_ann is not None else 0.0,
             spread_bps=round(spread_bps, 2),
@@ -271,6 +371,11 @@ class VetoService:
             min_ev_hurdle_bps=candidate.hurdle if candidate.hurdle > 0 else 15.0,
             mark_index_dislocation_bps=abs(basis_bps) if basis_bps is not None else 0.0,
             has_structural_adverse_news=adverse_news_active,
+            is_dead_zone=is_dead_zone,
+            is_macro_blackout=is_macro_blackout,
+            agent_heartbeat_dead=agent_heartbeat_dead,
+            dead_agents=dead_agents,
+            oi_delta_15m_z=oi_delta_15m_z,
             cascade_intensity=cascade_intensity,
             liq_distance_sl_mult=round(liq_distance_sl_mult, 2),
             effective_leverage=candidate.leverage,
@@ -282,11 +387,35 @@ class VetoService:
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
         try:
             cand = decode(raw_bytes, Candidate)
+            if self.paused or self._kill_switch_active:
+                logger.warning(f"[VETO] 🛑 Vetoing candidate #{cand.sig_id}: Killswitch active / Service paused.")
+                decision = VetoDecision(
+                    sig_id=cand.sig_id,
+                    ts=int(time.time() * 1000),
+                    passed=False,
+                    action="VETO",
+                    conf_raw=cand.conf_raw,
+                    conf_cal=0.0,
+                    conf_final=0.0,
+                    sub_scores=cand.sub_scores,
+                    candidate=cand,
+                    veto_reasons=["G18_LOSS_LIMIT_OR_KILLSWITCH_ACTIVE"],
+                    veto_hash=hashlib.sha256(f"{cand.sig_id}:KILLSWITCH".encode()).hexdigest(),
+                )
+                rec_res = self.ledger.record(decision)
+                if asyncio.iscoroutine(rec_res):
+                    await rec_res
+                await self.bus.publish(SUBJECT_VETO_DECISION, decision)
+                await self.bus.publish(SUBJECT_V2_VETO, decision)
+                return
+
             ctx = self._build_context(cand)
             decision = self.engine.evaluate(cand, ctx)
 
             # Record in SQLite audit ledger
-            self.ledger.record(decision)
+            rec_res = self.ledger.record(decision)
+            if asyncio.iscoroutine(rec_res):
+                await rec_res
 
             # Publish to JetStream subjects
             await self.bus.publish(SUBJECT_VETO_DECISION, decision)
@@ -364,7 +493,9 @@ async def main() -> None:
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.liq.>", svc.on_liq_msg)
     await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
-    logger.info("[VETO] Armed. Subscribed to candidate and market context streams.")
+    await bus.subscribe(SUBJECT_HEALTH_BEAT, svc.on_heartbeat_msg)
+    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
+    logger.info("[VETO] Armed. Subscribed to candidate, market context, heartbeat, and killswitch streams.")
 
     try:
         while True:

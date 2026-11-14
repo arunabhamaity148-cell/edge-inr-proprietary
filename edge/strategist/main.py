@@ -31,6 +31,7 @@ from edge.bus.schemas import (
     FeatureEvent,
     FundingEvent,
     Heartbeat,
+    Kill,
     MarkPriceEvent,
     OpenInterestEvent,
     SubScores,
@@ -38,6 +39,7 @@ from edge.bus.schemas import (
     decode,
 )
 from edge.bus.subjects import (
+    SUBJECT_CMD_KILLSWITCH,
     SUBJECT_HEALTH_BEAT,
     SUBJECT_SIGNAL_CANDIDATE,
     SUBJECT_V2_SIGNAL,
@@ -132,8 +134,22 @@ class StrategistService:
         self._latest_oi: dict[str, float] = {}
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm_sym -> list of (ts, oi)
         self._premium_history: dict[str, Ring] = {}
+        self.paused: bool = False
 
         self._last_event_ts = time.time()
+
+    async def on_killswitch_msg(self, raw_bytes: bytes) -> None:
+        try:
+            kill = decode(raw_bytes, Kill)
+            is_halt = kill.state or (getattr(kill, "action", "").upper() in ("HALT", "KILL", "PAUSE"))
+            if is_halt:
+                self.paused = True
+                logger.critical(f"[STRATEGIST] 🛑 Killswitch triggered: {kill.reason}. Freezing candidate scanning.")
+            else:
+                self.paused = False
+                logger.info("[STRATEGIST] ▶️ Killswitch deactivated (RESUME). Resuming candidate scanning.")
+        except Exception as e:
+            logger.error(f"[STRATEGIST] Killswitch msg decode error: {e}")
 
     def _get_bar_ring(self, key: str) -> Ring:
         if key not in self._bar_rings:
@@ -203,6 +219,10 @@ class StrategistService:
     async def on_bar_msg(self, raw_bytes: bytes) -> None:
         """On closed bar, update history and evaluate S1-S4 scanners."""
         try:
+            if self.paused:
+                logger.debug("[STRATEGIST] Candidate scanning paused due to killswitch.")
+                return
+
             bar = decode(raw_bytes, Bar)
             self._last_event_ts = time.time()
 
@@ -785,7 +805,8 @@ async def main() -> None:
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.tick.>", svc.on_tick_msg)
-    logger.info("[STRATEGIST] Scanners active. Subscribed to bars, features, funding, mark, OI, ticks.")
+    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
+    logger.info("[STRATEGIST] Scanners active. Subscribed to bars, features, funding, mark, OI, ticks, killswitch.")
 
     stop_event = asyncio.Event()
 
