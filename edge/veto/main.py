@@ -314,21 +314,8 @@ async def main() -> None:
     ledger = VetoLedger(cfg.db.path)
     svc = VetoService(engine, ledger, bus)
 
-    # Subscribe to candidate signal streams
-    await bus.subscribe(SUBJECT_SIGNAL_CANDIDATE, svc.on_candidate_msg)
-    await bus.subscribe(SUBJECT_V2_SIGNAL, svc.on_candidate_msg)
-
-    # Subscribe to live market context feeds
-    await bus.subscribe("v2.tick.>", svc.on_tick_msg)
-    await bus.subscribe("v2.depth.>", svc.on_depth_msg)
-    await bus.subscribe("v2.funding.>", svc.on_funding_msg)
-    await bus.subscribe("v2.mark.>", svc.on_mark_msg)
-    await bus.subscribe("v2.oi.>", svc.on_oi_msg)
-    await bus.subscribe("v2.liq.>", svc.on_liq_msg)
-    await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
-    logger.info("[VETO] Armed. Subscribed to candidate and market context streams.")
-
     async def heartbeat_loop() -> None:
+        logger.info("[VETO] Heartbeat loop started (proc=P7:veto).")
         while True:
             try:
                 now_ms = int(time.time() * 1000)
@@ -344,7 +331,7 @@ async def main() -> None:
                     last_bar_ts=last_bar,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_p7)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_p7), timeout=3.0)
 
                 hb_legacy = Heartbeat(
                     proc="veto",
@@ -354,16 +341,30 @@ async def main() -> None:
                     last_bar_ts=last_bar,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy), timeout=3.0)
 
                 await asyncio.sleep(30.0)
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.debug(f"[VETO] Heartbeat error: {e}")
+                logger.error(f"[VETO] Heartbeat emission error: {e}")
                 await asyncio.sleep(5.0)
 
     hb_task = asyncio.create_task(heartbeat_loop())
+
+    # Subscribe to candidate signal streams
+    await bus.subscribe(SUBJECT_SIGNAL_CANDIDATE, svc.on_candidate_msg)
+    await bus.subscribe(SUBJECT_V2_SIGNAL, svc.on_candidate_msg)
+
+    # Subscribe to live market context feeds
+    await bus.subscribe("v2.tick.>", svc.on_tick_msg)
+    await bus.subscribe("v2.depth.>", svc.on_depth_msg)
+    await bus.subscribe("v2.funding.>", svc.on_funding_msg)
+    await bus.subscribe("v2.mark.>", svc.on_mark_msg)
+    await bus.subscribe("v2.oi.>", svc.on_oi_msg)
+    await bus.subscribe("v2.liq.>", svc.on_liq_msg)
+    await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
+    logger.info("[VETO] Armed. Subscribed to candidate and market context streams.")
 
     try:
         while True:

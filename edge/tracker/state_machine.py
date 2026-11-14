@@ -43,12 +43,13 @@ class TransitionResult:
 class TradeStateMachine:
     """Deterministic trade state transition evaluator for Futures."""
 
-    DEFAULT_BE_EPSILON: float = 0.0055  # 55 bps breakeven buffer covering CoinDCX spot fees & carry
+    DEFAULT_BE_EPSILON: float = 0.0015  # 15 bps breakeven buffer covering Futures fees & slippage
     VENUE_FEE_EPSILON: dict[str, float] = {
-        "binance": 0.0015,         # 15 bps: covers Binance USD-M futures round-trip (5 bps taker * 2) + slippage
+        "binance": 0.0015,         # 15 bps: covers Binance USDT-M futures round-trip (5 bps taker * 2) + slippage
         "binance_futures": 0.0015,
-        "coindcx": 0.0055,         # 55 bps: covers CoinDCX spot round-trip (20-25 bps * 2) + TDS/spread
-        "coindcx_spot": 0.0055,
+        "coindcx": 0.0015,         # 15 bps: covers CoinDCX USDT-M futures round-trip (fee + slippage)
+        "coindcx_futures": 0.0015,
+        "coindcx_spot": 0.0055,    # Legacy spot fallback
     }
 
     @classmethod
@@ -57,9 +58,11 @@ class TradeStateMachine:
         if not venue:
             return cls.DEFAULT_BE_EPSILON
         v = venue.lower().strip()
-        for k, eps in cls.VENUE_FEE_EPSILON.items():
+        if v in cls.VENUE_FEE_EPSILON:
+            return cls.VENUE_FEE_EPSILON[v]
+        for k in sorted(cls.VENUE_FEE_EPSILON.keys(), key=len, reverse=True):
             if k in v:
-                return eps
+                return cls.VENUE_FEE_EPSILON[k]
         return cls.DEFAULT_BE_EPSILON
 
     @staticmethod

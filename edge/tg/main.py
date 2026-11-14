@@ -31,19 +31,8 @@ async def main() -> None:
     bridge = TelegramBridge(cfg)
     last_tg_event_ts = time.time()
 
-    async def on_veto_decision_msg(raw_bytes: bytes) -> None:
-        nonlocal last_tg_event_ts
-        last_tg_event_ts = time.time()
-        try:
-            decision = decode(raw_bytes, VetoDecision)
-            if decision.passed and decision.action in PASSING_VETO_ACTIONS:
-                await bridge.broadcast_signal(decision)
-        except Exception as e:
-            logger.error(f"[TG_BRIDGE] Error handling veto decision: {e}", exc_info=True)
-
-    await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
-
     async def heartbeat_loop() -> None:
+        logger.info("[TG_BRIDGE] Heartbeat loop started (proc=P8:tg.bridge).")
         while True:
             try:
                 now_ms = int(time.time() * 1000)
@@ -59,7 +48,7 @@ async def main() -> None:
                     last_bar_ts=last_event,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_p8)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_p8), timeout=3.0)
 
                 hb_legacy = Heartbeat(
                     proc="tg",
@@ -69,16 +58,28 @@ async def main() -> None:
                     last_bar_ts=last_event,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy), timeout=3.0)
 
                 await asyncio.sleep(30.0)
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.debug(f"[TG_BRIDGE] Heartbeat error: {e}")
+                logger.error(f"[TG_BRIDGE] Heartbeat emission error: {e}")
                 await asyncio.sleep(5.0)
 
     hb_task = asyncio.create_task(heartbeat_loop())
+
+    async def on_veto_decision_msg(raw_bytes: bytes) -> None:
+        nonlocal last_tg_event_ts
+        last_tg_event_ts = time.time()
+        try:
+            decision = decode(raw_bytes, VetoDecision)
+            if decision.passed and decision.action in PASSING_VETO_ACTIONS:
+                await bridge.broadcast_signal(decision)
+        except Exception as e:
+            logger.error(f"[TG_BRIDGE] Error handling veto decision: {e}", exc_info=True)
+
+    await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
 
     # Shutdown coordination event
     stop_event = asyncio.Event()

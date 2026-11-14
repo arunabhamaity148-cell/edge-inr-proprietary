@@ -44,9 +44,7 @@ coindcx:
     - "B-BTC_USDT"
     - "B-ETH_USDT"
     - "B-SOL_USDT"
-    - "BTCINR"
-    - "ETHINR"
-    - "USDTINR"
+    - "B-XRP_USDT"
   rate_limit_hz: 1.0
   stale_timeout_s: 60.0
 

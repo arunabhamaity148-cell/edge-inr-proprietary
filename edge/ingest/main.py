@@ -50,6 +50,55 @@ async def main() -> None:
     last_binance_ts = time.time()
     last_coindcx_ts = time.time()
 
+    async def heartbeat_loop() -> None:
+        logger.info("[INGEST] Heartbeat loop started (proc=P1:ingest.binance, P2:ingest.coindcx).")
+        while True:
+            try:
+                now_ms = int(time.time() * 1000)
+                rss = get_rss_kb()
+
+                # P1: Binance Ingest Feed
+                hb_binance = Heartbeat(
+                    proc="P1:ingest.binance",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=max(0, int((time.time() - last_binance_ts) * 1000)),
+                    last_bar_ts=int(last_binance_ts * 1000),
+                    status="OK",
+                )
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_binance), timeout=3.0)
+
+                # P2: CoinDCX Ingest Feed
+                hb_coindcx = Heartbeat(
+                    proc="P2:ingest.coindcx",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=max(0, int((time.time() - last_coindcx_ts) * 1000)),
+                    last_bar_ts=int(last_coindcx_ts * 1000),
+                    status="OK",
+                )
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_coindcx), timeout=3.0)
+
+                # Generic proc="ingest" for legacy consumers
+                hb_generic = Heartbeat(
+                    proc="ingest",
+                    ts=now_ms,
+                    rss_kb=rss,
+                    lag_ms=max(0, int((time.time() - last_event_ts) * 1000)),
+                    last_bar_ts=int(last_event_ts * 1000),
+                    status="OK",
+                )
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_generic), timeout=3.0)
+
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"[INGEST] Heartbeat emission error: {e}")
+                await asyncio.sleep(5.0)
+
+    hb_task = asyncio.create_task(heartbeat_loop())
+
     async def on_bar(bar: Bar) -> None:
         nonlocal last_event_ts, last_binance_ts, last_coindcx_ts
         last_event_ts = time.time()
@@ -145,54 +194,6 @@ async def main() -> None:
         mock_mode=(cfg.env == "test"),
         rate_limit_hz=getattr(cfg.coindcx, "rate_limit_hz", 1.0),
     )
-
-    async def heartbeat_loop() -> None:
-        while True:
-            try:
-                now_ms = int(time.time() * 1000)
-                rss = get_rss_kb()
-
-                # P1: Binance Ingest Feed
-                hb_binance = Heartbeat(
-                    proc="P1:ingest.binance",
-                    ts=now_ms,
-                    rss_kb=rss,
-                    lag_ms=max(0, int((time.time() - last_binance_ts) * 1000)),
-                    last_bar_ts=int(last_binance_ts * 1000),
-                    status="OK",
-                )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_binance)
-
-                # P2: CoinDCX Ingest Feed
-                hb_coindcx = Heartbeat(
-                    proc="P2:ingest.coindcx",
-                    ts=now_ms,
-                    rss_kb=rss,
-                    lag_ms=max(0, int((time.time() - last_coindcx_ts) * 1000)),
-                    last_bar_ts=int(last_coindcx_ts * 1000),
-                    status="OK",
-                )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_coindcx)
-
-                # Generic proc="ingest" for legacy consumers
-                hb_generic = Heartbeat(
-                    proc="ingest",
-                    ts=now_ms,
-                    rss_kb=rss,
-                    lag_ms=max(0, int((time.time() - last_event_ts) * 1000)),
-                    last_bar_ts=int(last_event_ts * 1000),
-                    status="OK",
-                )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_generic)
-
-                await asyncio.sleep(30.0)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.debug(f"[INGEST] Heartbeat error: {e}")
-                await asyncio.sleep(5.0)
-
-    hb_task = asyncio.create_task(heartbeat_loop())
 
     try:
         await asyncio.gather(

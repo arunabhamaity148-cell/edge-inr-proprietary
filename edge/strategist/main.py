@@ -224,21 +224,25 @@ class StrategistService:
 
         # ---------------- S1: BASIS SNAP (1h) ----------------
         if len(tail_1h) >= 20:
-            inr_mid = self._latest_price.get(f"coindcx:{norm_sym}", self._latest_price.get(norm_sym, bar.close))
+            coindcx_mid = self._latest_price.get(f"coindcx:{norm_sym}", self._latest_price.get(norm_sym, bar.close))
             usdt_inr_mid = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr", 90.0))
-            binance_mid = self._latest_price.get(f"binance:{norm_sym}", self._latest_price.get("btcusdt", bar.close / usdt_inr_mid if "inr" in norm_sym else bar.close))
+            binance_mid = self._latest_price.get(f"binance:{norm_sym}", self._latest_price.get("btcusdt", bar.close))
 
             prem_ring = self._get_premium_ring(norm_sym)
-            if inr_mid > 0 and binance_mid > 0 and usdt_inr_mid > 0:
-                fair_val = binance_mid * usdt_inr_mid
-                curr_prem = (inr_mid / fair_val) - 1.0
+            if coindcx_mid > 0 and binance_mid > 0:
+                # Direct USDT-M basis comparison between CoinDCX and Binance Futures
+                if coindcx_mid > binance_mid * 5.0 and usdt_inr_mid > 1.0:
+                    fair_val = binance_mid * usdt_inr_mid
+                else:
+                    fair_val = binance_mid
+                curr_prem = (coindcx_mid / fair_val) - 1.0
                 prem_ring.push(np.array([curr_prem], dtype=np.float32))
 
             prem_hist = prem_ring.tail(prem_ring.n).flatten() if prem_ring.n >= 5 else np.array([-0.01, 0.0, 0.01], dtype=np.float32)
 
             c1 = BasisSnapScanner.evaluate(
                 pair=bar.symbol,
-                inr_mid=inr_mid,
+                coindcx_mid=coindcx_mid,
                 binance_mid=binance_mid,
                 usdt_inr_mid=usdt_inr_mid,
                 premium_history=prem_hist,
@@ -624,17 +628,9 @@ async def main() -> None:
 
     svc = StrategistService(bus, cfg)
 
-    # Subscribe to closed bars, features, funding, mark, OI, and ticks
-    await bus.subscribe("v2.bar.>", svc.on_bar_msg)
-    await bus.subscribe("edge.bar.>", svc.on_bar_msg)
-    await bus.subscribe("v2.feature.>", svc.on_feature_msg)
-    await bus.subscribe("v2.funding.>", svc.on_funding_msg)
-    await bus.subscribe("v2.mark.>", svc.on_mark_msg)
-    await bus.subscribe("v2.oi.>", svc.on_oi_msg)
-    await bus.subscribe("v2.tick.>", svc.on_tick_msg)
-    logger.info("[STRATEGIST] Scanners active. Subscribed to bars, features, funding, mark, OI, ticks.")
-
+    # Launch heartbeat emitter IMMEDIATELY upon bus connection
     async def heartbeat_loop() -> None:
+        logger.info("[STRATEGIST] Heartbeat loop started (proc=P4:strategist).")
         while True:
             try:
                 now_ms = int(time.time() * 1000)
@@ -650,7 +646,7 @@ async def main() -> None:
                     last_bar_ts=last_bar,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_p4)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_p4), timeout=3.0)
 
                 hb_legacy = Heartbeat(
                     proc="strategist",
@@ -660,24 +656,40 @@ async def main() -> None:
                     last_bar_ts=last_bar,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy), timeout=3.0)
 
                 await asyncio.sleep(30.0)
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.debug(f"[STRATEGIST] Heartbeat error: {e}")
+                logger.error(f"[STRATEGIST] Heartbeat emission error: {e}")
                 await asyncio.sleep(5.0)
 
     hb_task = asyncio.create_task(heartbeat_loop())
 
+    # Subscribe to closed bars, features, funding, mark, OI, and ticks
+    await bus.subscribe("v2.bar.>", svc.on_bar_msg)
+    await bus.subscribe("edge.bar.>", svc.on_bar_msg)
+    await bus.subscribe("v2.feature.>", svc.on_feature_msg)
+    await bus.subscribe("v2.funding.>", svc.on_funding_msg)
+    await bus.subscribe("v2.mark.>", svc.on_mark_msg)
+    await bus.subscribe("v2.oi.>", svc.on_oi_msg)
+    await bus.subscribe("v2.tick.>", svc.on_tick_msg)
+    logger.info("[STRATEGIST] Scanners active. Subscribed to bars, features, funding, mark, OI, ticks.")
+
+    stop_event = asyncio.Event()
+
     try:
-        while True:
-            await asyncio.sleep(60.0)
+        await stop_event.wait()
     except asyncio.CancelledError:
         logger.info("[STRATEGIST] Service shutdown requested.")
     finally:
-        hb_task.cancel()
+        if hb_task and not hb_task.done():
+            hb_task.cancel()
+            try:
+                await asyncio.wait_for(hb_task, timeout=1.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
         await bus.close()
 
 

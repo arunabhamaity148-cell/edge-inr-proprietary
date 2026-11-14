@@ -46,6 +46,7 @@ async def main() -> None:
     )
 
     async def heartbeat_loop() -> None:
+        logger.info("[NEWS] Heartbeat loop started (proc=P6:news, P6:sentiment).")
         while True:
             try:
                 now_ms = int(time.time() * 1000)
@@ -61,7 +62,7 @@ async def main() -> None:
                     last_bar_ts=last_event,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_p6)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_p6), timeout=3.0)
 
                 hb_sentiment = Heartbeat(
                     proc="P6:sentiment",
@@ -71,7 +72,7 @@ async def main() -> None:
                     last_bar_ts=last_event,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_sentiment)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_sentiment), timeout=3.0)
 
                 hb_legacy = Heartbeat(
                     proc="news",
@@ -81,13 +82,14 @@ async def main() -> None:
                     last_bar_ts=last_event,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy), timeout=3.0)
 
                 await asyncio.sleep(30.0)
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.debug(f"[NEWS] Heartbeat error: {e}")
+                logger.error(f"[NEWS] Heartbeat emission error: {e}")
+                await asyncio.sleep(5.0)
                 await asyncio.sleep(5.0)
 
     hb_task = asyncio.create_task(heartbeat_loop())

@@ -14,10 +14,10 @@ from edge.features.regime import RegimeState
 
 
 class BasisSnapScanner:
-    """Scans for statistical arbitrage discount/premium deviations in INR books."""
+    """Scans for statistical arbitrage discount/premium deviations in CoinDCX vs Binance USDT-M Futures."""
 
     STRAT_ID = "S1-BASIS"
-    VERSION = "1.0"
+    VERSION = "2.0"
     MAX_HOLD_H = 36
     TTL_S = 900  # 15m - 1H horizon
 
@@ -25,51 +25,60 @@ class BasisSnapScanner:
     def evaluate(
         cls,
         pair: str,
-        inr_mid: float,
-        binance_mid: float,
-        usdt_inr_mid: float,
-        premium_history: np.ndarray,
-        highs_1h: np.ndarray,
-        lows_1h: np.ndarray,
-        closes_1h: np.ndarray,
-        regime: RegimeState,
+        coindcx_mid: float = 0.0,
+        binance_mid: float = 0.0,
+        usdt_inr_mid: float = 1.0,
+        premium_history: np.ndarray | None = None,
+        highs_1h: np.ndarray | None = None,
+        lows_1h: np.ndarray | None = None,
+        closes_1h: np.ndarray | None = None,
+        regime: RegimeState | None = None,
         is_dead_zone: bool = False,
+        inr_mid: float | None = None,  # Backward compatibility alias
     ) -> Candidate | None:
-        """Scan current tick and bar arrays for S1 Basis-Snap entry trigger."""
-        if inr_mid <= 0 or binance_mid <= 0 or usdt_inr_mid <= 0:
+        """Scan CoinDCX Futures vs Binance Futures for S1 Basis-Snap entry trigger."""
+        mid = coindcx_mid if coindcx_mid > 0 else (inr_mid or 0.0)
+        if mid <= 0 or binance_mid <= 0:
             return None
         if is_dead_zone:
             return None
+        if regime is None:
+            regime = RegimeState("CHOP", "VOL_MED", mid, mid, 0.0, 0.5)
 
-        # Fair Value = mid_BTCUSDT * mid_USDTINR
-        fair_value = binance_mid * usdt_inr_mid
-        current_premium = (inr_mid / fair_value) - 1.0
+        # Pure USDT-M Futures Basis Comparison (CoinDCX Futures vs Binance Futures)
+        if mid > binance_mid * 5.0 and usdt_inr_mid > 1.0:
+            # Fallback for legacy INR spot testing
+            fair_value = binance_mid * usdt_inr_mid
+        else:
+            # CoinDCX USDT-M Perps vs Binance USDT-M Perps
+            fair_value = binance_mid
 
-        # Calculate robust z-score over 720h window
+        current_premium = (mid / fair_value) - 1.0
+
+        # Calculate robust z-score over rolling history
+        if premium_history is None or len(premium_history) < 2:
+            premium_history = np.array([-0.005, 0.0, 0.005], dtype=np.float32)
         premium_z = robust_zscore(current_premium, premium_history)
 
-        # USDT/INR premium stress proxy (must be < 1.5%)
-        # Normal reference ~90 INR / 1.00 USD
-        usdt_ref_spread = abs(usdt_inr_mid / 88.0 - 1.0)
-        if usdt_ref_spread > 0.02:
-            return None
-
-        atr_series = atr(highs_1h, lows_1h, closes_1h, 14)
-        atr_1h = float(atr_series[-1]) if len(atr_series) > 0 else (inr_mid * 0.015)
+        if highs_1h is not None and lows_1h is not None and closes_1h is not None and len(highs_1h) >= 14:
+            atr_series = atr(highs_1h, lows_1h, closes_1h, 14)
+            atr_1h = float(atr_series[-1]) if len(atr_series) > 0 else (mid * 0.015)
+        else:
+            atr_1h = mid * 0.015
 
         now_ms = int(time.time() * 1000)
-        norm_pair = pair.replace("/", "").replace(":", "_")
+        norm_pair = pair.replace("/", "").replace(":", "_").replace("-", "_")
         sig_id = f"S1-{norm_pair}-{now_ms}"
 
         # LONG TRIGGER: CoinDCX discount beyond -2.0 sigma + TREND_UP
         if premium_z <= -2.0 and regime.trend == "TREND_UP":
-            entry_lo = inr_mid * 0.9985
-            entry_hi = inr_mid
-            sl = inr_mid - (1.5 * atr_1h)
+            entry_lo = mid * 0.9985
+            entry_hi = mid
+            sl = mid - (1.5 * atr_1h)
 
-            r_dist = inr_mid - sl
-            tp1 = inr_mid + (1.5 * r_dist)
-            tp2 = inr_mid + (3.0 * r_dist)
+            r_dist = mid - sl
+            tp1 = mid + (1.5 * r_dist)
+            tp2 = mid + (3.0 * r_dist)
 
             sub_scores = SubScores(
                 setup=min(1.0, 0.70 + abs(premium_z) * 0.1),
@@ -98,20 +107,21 @@ class BasisSnapScanner:
                 sub_scores=sub_scores,
                 ttl_s=cls.TTL_S,
                 max_hold_h=cls.MAX_HOLD_H,
-                reason=f"Basis snap discount: premium_z={premium_z:.2f} <= -2.0 with 4H TREND_UP",
+                reason=f"Futures basis snap discount: premium_z={premium_z:.2f} <= -2.0 with 4H TREND_UP",
                 inval=["premium_z < -3.2", "price adverse > 1.5x ATR"],
                 feature_vector=[premium_z, current_premium, atr_1h],
+                is_futures=True,
             )
 
         # SHORT TRIGGER: CoinDCX premium beyond +2.0 sigma + TREND_DOWN
         if premium_z >= 2.0 and regime.trend == "TREND_DOWN":
-            entry_lo = inr_mid
-            entry_hi = inr_mid * 1.0015
-            sl = inr_mid + (1.5 * atr_1h)
+            entry_lo = mid
+            entry_hi = mid * 1.0015
+            sl = mid + (1.5 * atr_1h)
 
-            r_dist = sl - inr_mid
-            tp1 = inr_mid - (1.5 * r_dist)
-            tp2 = inr_mid - (3.0 * r_dist)
+            r_dist = sl - mid
+            tp1 = mid - (1.5 * r_dist)
+            tp2 = mid - (3.0 * r_dist)
 
             sub_scores = SubScores(
                 setup=min(1.0, 0.70 + abs(premium_z) * 0.1),
@@ -140,9 +150,10 @@ class BasisSnapScanner:
                 sub_scores=sub_scores,
                 ttl_s=cls.TTL_S,
                 max_hold_h=cls.MAX_HOLD_H,
-                reason=f"Basis snap premium: premium_z={premium_z:.2f} >= +2.0 with 4H TREND_DOWN",
+                reason=f"Futures basis snap premium: premium_z={premium_z:.2f} >= +2.0 with 4H TREND_DOWN",
                 inval=["premium_z > 3.2", "price adverse > 1.5x ATR"],
                 feature_vector=[premium_z, current_premium, atr_1h],
+                is_futures=True,
             )
 
         return None

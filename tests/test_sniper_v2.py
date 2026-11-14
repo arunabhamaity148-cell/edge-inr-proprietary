@@ -1246,6 +1246,48 @@ async def test_all_services_heartbeat_emission_and_watchdog_registration():
     assert watchdog._kill_active is False
 
 
+def test_coindcx_futures_migration_and_fee_epsilon():
+    """Verify CoinDCX Futures migration sets BE fee epsilon to 15 bps (not 55 bps spot)."""
+    from edge.tracker.state_machine import TradeStateMachine
+
+    # CoinDCX Futures should have ~15 bps round-trip fee epsilon
+    assert TradeStateMachine.get_be_epsilon_for_venue("coindcx") == 0.0015
+    assert TradeStateMachine.get_be_epsilon_for_venue("coindcx_futures") == 0.0015
+    assert TradeStateMachine.get_be_epsilon_for_venue("binance") == 0.0015
+    # Legacy spot fallback should remain 55 bps
+    assert TradeStateMachine.get_be_epsilon_for_venue("coindcx_spot") == 0.0055
+
+
+def test_s1_basis_snap_coindcx_usdt_futures():
+    """Verify S1 Basis-Snap evaluates Binance vs CoinDCX USDT-M Futures without Spot INR distortion."""
+    import numpy as np
+    from edge.strategies.s1_basis import BasisSnapScanner
+    from edge.features.regime import RegimeState
+
+    regime_up = RegimeState("TREND_UP", "VOL_LOW", 95000.0, 94000.0, 0.001, 0.4)
+    # CoinDCX Futures at 93,500 USDT vs Binance Futures at 96,000 USDT (discount ~ -2.6%)
+    premium_history = np.array([-0.005, -0.001, 0.002, 0.004, -0.002], dtype=np.float32)
+
+    cand = BasisSnapScanner.evaluate(
+        pair="B-BTC_USDT",
+        coindcx_mid=93500.0,
+        binance_mid=96000.0,
+        premium_history=premium_history,
+        regime=regime_up,
+    )
+
+    assert cand is not None
+    assert cand.strat == "S1-BASIS"
+    assert cand.dir == "LONG"
+    assert cand.venue == "coindcx"
+    assert cand.pair == "B-BTC_USDT"
+    assert cand.is_futures is True
+    assert cand.entry_hi <= 93500.0
+    assert cand.sl < cand.entry_lo
+    assert cand.tp[0] > cand.entry_hi
+
+
+
 
 
 

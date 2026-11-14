@@ -164,12 +164,8 @@ async def main() -> None:
 
     svc = FeaturesService(bus)
 
-    # Subscribe to closed bars across venues and symbols
-    await bus.subscribe("v2.bar.>", svc.on_bar_msg)
-    await bus.subscribe("edge.bar.>", svc.on_bar_msg)
-    logger.info("[FEATURES] Subscribed to v2.bar.> and edge.bar.>")
-
     async def heartbeat_loop() -> None:
+        logger.info("[FEATURES] Heartbeat loop started (proc=P3:features).")
         while True:
             try:
                 now_ms = int(time.time() * 1000)
@@ -185,7 +181,7 @@ async def main() -> None:
                     last_bar_ts=last_bar,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_p3)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_p3), timeout=3.0)
 
                 hb_legacy = Heartbeat(
                     proc="features",
@@ -195,16 +191,21 @@ async def main() -> None:
                     last_bar_ts=last_bar,
                     status="OK",
                 )
-                await bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy)
+                await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy), timeout=3.0)
 
                 await asyncio.sleep(30.0)
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.debug(f"[FEATURES] Heartbeat error: {e}")
+                logger.error(f"[FEATURES] Heartbeat emission error: {e}")
                 await asyncio.sleep(5.0)
 
     hb_task = asyncio.create_task(heartbeat_loop())
+
+    # Subscribe to closed bars across venues and symbols
+    await bus.subscribe("v2.bar.>", svc.on_bar_msg)
+    await bus.subscribe("edge.bar.>", svc.on_bar_msg)
+    logger.info("[FEATURES] Subscribed to v2.bar.> and edge.bar.>")
 
     try:
         while True:

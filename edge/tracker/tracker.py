@@ -139,7 +139,7 @@ class TradeTracker:
                     elif best_low <= tp1:
                         eval_px = best_low
 
-                # Venue-calibrated fee breakeven buffer (Binance Futures=15 bps, CoinDCX Spot=55 bps)
+                # Venue-calibrated fee breakeven buffer (Binance Futures=15 bps, CoinDCX Futures=15 bps)
                 epsilon = (
                     float(trade.get("be_epsilon"))
                     if trade.get("be_epsilon") is not None
