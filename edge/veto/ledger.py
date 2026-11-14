@@ -49,6 +49,10 @@ class VetoLedger:
             )
             conn.commit()
 
+    def log_veto(self, decision: Any, *args: Any, **kwargs: Any) -> None:
+        """Alias for record() ensuring compatibility with ledger.log_veto() calls."""
+        return self.record(decision)
+
     def record(self, decision: VetoDecision) -> None:
         """Write VetoDecision outcomes and gate rejections into veto_log."""
         try:
@@ -85,6 +89,10 @@ class VetoLedger:
                                 decision.conf_final,
                                 decision.veto_hash,
                             ),
+                        )
+                        logger.info(
+                            f"[DEBUG] SQLite veto_log inserted LOW_SCORE_REJECT: #{decision.sig_id} "
+                            f"(conf_final={decision.conf_final:.2f}) into {self.db_path}"
                         )
 
                     # 2. Hard & specific gate veto logging
@@ -125,8 +133,12 @@ class VetoLedger:
                         ),
                     )
                 conn.commit()
+                logger.info(
+                    f"[DEBUG] Veto decision recorded in {self.db_path}: "
+                    f"sig={decision.sig_id}, action={decision.action}, passed={decision.passed}, conf_final={decision.conf_final:.2f}"
+                )
         except Exception as e:
-            logger.error(f"[VETO_LEDGER] Error writing veto log: {e}")
+            logger.error(f"[VETO_LEDGER] Error writing veto log to {self.db_path}: {e}", exc_info=True)
 
     def get_recent_vetoes(self, limit: int = 20) -> list[dict[str, Any]]:
         """Retrieve latest N veto events for /veto log Telegram command (Blueprint §4.2)."""

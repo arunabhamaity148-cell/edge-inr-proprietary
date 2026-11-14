@@ -254,7 +254,7 @@ class VetoService:
         last_tick = self._last_tick_ts.get(norm)
         if last_tick is None:
             # No market data ever received for this pair -> FAIL CLOSED
-            logger.warning(f"[VETO] Fail-Closed triggered: No market ticks cached for {candidate.pair}")
+            logger.warning(f"[VETO] Fail-Closed: Missing spread/depth for {candidate.pair} (no tick data)")
             return GateContext(
                 is_context_initialized=False,
                 missing_data=True,
@@ -298,7 +298,7 @@ class VetoService:
 
         # Fail-closed: missing spread or depth data triggers VETO
         if spread_bps is None or depth_mult is None:
-            logger.warning(f"[VETO] Fail-Closed triggered: Missing spread/depth for {candidate.pair}")
+            logger.warning(f"[VETO] Fail-Closed: Missing spread/depth for {candidate.pair}")
             return GateContext(
                 is_context_initialized=False,
                 missing_data=True,
@@ -387,6 +387,7 @@ class VetoService:
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
         try:
             cand = decode(raw_bytes, Candidate)
+            logger.info(f"[DEBUG] Veto received candidate: {cand.pair} #{cand.sig_id} ({cand.strat})")
             if self.paused or self._kill_switch_active:
                 logger.warning(f"[VETO] 🛑 Vetoing candidate #{cand.sig_id}: Killswitch active / Service paused.")
                 decision = VetoDecision(
@@ -402,7 +403,7 @@ class VetoService:
                     veto_reasons=["G18_LOSS_LIMIT_OR_KILLSWITCH_ACTIVE"],
                     veto_hash=hashlib.sha256(f"{cand.sig_id}:KILLSWITCH".encode()).hexdigest(),
                 )
-                rec_res = self.ledger.record(decision)
+                rec_res = self.ledger.log_veto(decision) if hasattr(self.ledger, "log_veto") else self.ledger.record(decision)
                 if asyncio.iscoroutine(rec_res):
                     await rec_res
                 await self.bus.publish(SUBJECT_VETO_DECISION, decision)
@@ -412,8 +413,8 @@ class VetoService:
             ctx = self._build_context(cand)
             decision = self.engine.evaluate(cand, ctx)
 
-            # Record in SQLite audit ledger
-            rec_res = self.ledger.record(decision)
+            # Record in SQLite audit ledger via log_veto / record
+            rec_res = self.ledger.log_veto(decision) if hasattr(self.ledger, "log_veto") else self.ledger.record(decision)
             if asyncio.iscoroutine(rec_res):
                 await rec_res
 
@@ -423,7 +424,7 @@ class VetoService:
 
             if not decision.passed and decision.conf_final < 0.75:
                 logger.info(
-                    f"[VETO] Soft reject: Candidate #{cand.sig_id} score {decision.conf_final:.2f} < 0.75 threshold. "
+                    f"[DEBUG] Soft reject: Candidate #{cand.sig_id} score {decision.conf_final:.2f} < 0.75 threshold (LOW_SCORE_REJECT). "
                     f"Penalties: {decision.penalties}"
                 )
 

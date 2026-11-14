@@ -268,6 +268,11 @@ class StrategistService:
         tail_15m = ring_15m.tail(ring_15m.n)
         tail_1h = ring_1h.tail(ring_1h.n)
 
+        logger.debug(
+            f"[DEBUG] Evaluating scanners for {bar.symbol} ({bar.timeframe}): "
+            f"tail_15m={len(tail_15m)}/30, tail_1h={len(tail_1h)}/20"
+        )
+
         candidates: list[Candidate] = []
 
         # ---------------- S1: BASIS SNAP (1h) ----------------
@@ -301,6 +306,7 @@ class StrategistService:
                 is_dead_zone=False,
             )
             if c1:
+                logger.info(f"[DEBUG] Candidate generated: {c1.pair} - {c1.strat}")
                 candidates.append(c1)
 
         # ---------------- S2: SWEEP FAIL (15m) ----------------
@@ -316,6 +322,7 @@ class StrategistService:
                 funding_z=funding_z,
             )
             if c2:
+                logger.info(f"[DEBUG] Candidate generated: {c2.pair} - {c2.strat}")
                 # I6: Liquidity sweep validation confirmation
                 prior_swing = float(np.min(tail_15m[-20:-2, 3])) if c2.dir.upper() == "LONG" else float(np.max(tail_15m[-20:-2, 2]))
                 i6_trig, i6_score = evaluate_i6_sweep_pattern(
@@ -383,6 +390,7 @@ class StrategistService:
                 funding_rate=funding_rate,
             )
             if c3:
+                logger.info(f"[DEBUG] Candidate generated: {c3.pair} - {c3.strat}")
                 candidates.append(c3)
 
         # ---------------- S4: POSITIONING FADE (1h) ----------------
@@ -420,6 +428,7 @@ class StrategistService:
                 sweep_failure=real_sweep_failure,
             )
             if c4:
+                logger.info(f"[DEBUG] Candidate generated: {c4.pair} - {c4.strat}")
                 candidates.append(c4)
 
         # Process and publish each candidate with dynamic sizing & EV evaluation
@@ -609,36 +618,15 @@ class StrategistService:
         final_tp = [i13_targets["tp1"], i13_targets["tp2"], 0.0] if i13_targets.get("valid") else raw_cand.tp
         target_px = final_tp[0] if final_tp and final_tp[0] > 0 else (entry_mid * 1.015)
 
-        # 2. Dynamic Risk Sizing via RiskManager (strict 2% max cap)
-        equity = float(self.config.risk.equity_inr) if hasattr(self.config.risk, "equity_inr") and self.config.risk.equity_inr > 0 else 500000.0
-        sizing = self.risk_manager.calculate_size(
-            equity_inr=equity,
-            entry_px=entry_mid,
-            sl_px=raw_cand.sl,
-            win_prob_cal=c_calibrated,
-            payoff_b=1.6,
-        )
-
-        if not sizing.approved:
-            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by risk sizing: {sizing.rejection_reason}")
-            return
-
-        final_risk_pct = min(sizing.risk_pct, self.config.risk.max_risk_pct)
-
-        # I14: Carry Tilt & ADL Queue Sizing Cap (w=0.04)
-        total_boost = crowding.get("cluster_boost", 1.0) * vol_scaler * frag_scaler * seasonality_mult
-        if refill_entry:
-            total_boost *= 1.15
-        provisional_notional = sizing.notional_inr * total_boost
-        final_notional_capped, adl_side = evaluate_i14_adl_tilt(
+        # I14: Carry Tilt & ADL Queue Directional Bias (w=0.04)
+        _, adl_side_pre = evaluate_i14_adl_tilt(
             funding_ann=fr_ann,
             adl_top_band=False,
-            current_notional=provisional_notional,
+            current_notional=100000.0,
         )
-        final_notional = round(final_notional_capped, 2)
-        e_i14 = 1.0 if (adl_side != "OPPOSE") else 0.0
+        e_i14 = 1.0 if (adl_side_pre != "OPPOSE") else 0.0
 
-        # --- COMPUTE 14 EDGES WEIGHTED SCORE ---
+        # --- COMPUTE 14 EDGES WEIGHTED SCORE (S_edge) ---
         weighted_edge_score = calculate_14_edges_weighted_score(
             e_i1=e_i1,
             e_i2=e_i2,
@@ -656,6 +644,37 @@ class StrategistService:
             e_i14=e_i14,
         )
         conf_weighted = round(max(weighted_edge_score, raw_cand.conf_raw if weighted_edge_score == 0.0 else weighted_edge_score), 3)
+
+        # Log candidate evaluation and edge score
+        logger.info(f"[DEBUG] Candidate score: {raw_cand.pair} - Edge Score: {conf_weighted}")
+
+        # 2. Dynamic Risk Sizing via RiskManager (strict 2% max cap)
+        equity = float(self.config.risk.equity_inr) if hasattr(self.config.risk, "equity_inr") and self.config.risk.equity_inr > 0 else 500000.0
+        sizing = self.risk_manager.calculate_size(
+            equity_inr=equity,
+            entry_px=entry_mid,
+            sl_px=raw_cand.sl,
+            win_prob_cal=c_calibrated,
+            payoff_b=1.6,
+        )
+
+        if not sizing.approved:
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by risk sizing: {sizing.rejection_reason}")
+            return
+
+        final_risk_pct = min(sizing.risk_pct, self.config.risk.max_risk_pct)
+
+        # Apply carry tilt & ADL queue sizing cap to calculated notional
+        total_boost = crowding.get("cluster_boost", 1.0) * vol_scaler * frag_scaler * seasonality_mult
+        if refill_entry:
+            total_boost *= 1.15
+        provisional_notional = sizing.notional_inr * total_boost
+        final_notional_capped, _ = evaluate_i14_adl_tilt(
+            funding_ann=fr_ann,
+            adl_top_band=False,
+            current_notional=provisional_notional,
+        )
+        final_notional = round(final_notional_capped, 2)
 
         # 3. Institutional EV Hurdle Math (Strict Rejection)
         funding_rate_val = self._latest_funding.get(norm_sym)
