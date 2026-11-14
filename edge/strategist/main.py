@@ -624,19 +624,19 @@ async def main() -> None:
 
     cfg = load_config()
     bus = AsyncNatsBus(url=cfg.nats.url)
-    await bus.connect()
 
-    svc = StrategistService(bus, cfg)
+    svc: StrategistService | None = None
+    last_event_ts = time.time()
 
-    # Launch heartbeat emitter IMMEDIATELY upon bus connection
-    async def heartbeat_loop() -> None:
-        logger.info("[STRATEGIST] Heartbeat loop started (proc=P4:strategist).")
+    async def _heartbeat_loop() -> None:
+        logger.info("[STRATEGIST] Heartbeat loop started (proc=P4:strategist)")
         while True:
             try:
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()
-                lag = max(0, int((time.time() - svc._last_event_ts) * 1000))
-                last_bar = int(svc._last_event_ts * 1000)
+                cur_event_ts = getattr(svc, "_last_event_ts", last_event_ts) if svc is not None else last_event_ts
+                lag = max(0, int((time.time() - cur_event_ts) * 1000))
+                last_bar = int(cur_event_ts * 1000)
 
                 hb_p4 = Heartbeat(
                     proc="P4:strategist",
@@ -665,7 +665,12 @@ async def main() -> None:
                 logger.error(f"[STRATEGIST] Heartbeat emission error: {e}")
                 await asyncio.sleep(5.0)
 
-    hb_task = asyncio.create_task(heartbeat_loop())
+    heartbeat_loop = _heartbeat_loop
+
+    await bus.connect()
+    hb_task = asyncio.create_task(_heartbeat_loop())
+
+    svc = StrategistService(bus, cfg)
 
     # Subscribe to closed bars, features, funding, mark, OI, and ticks
     await bus.subscribe("v2.bar.>", svc.on_bar_msg)
