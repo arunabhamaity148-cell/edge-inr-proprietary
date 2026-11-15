@@ -91,6 +91,10 @@ class VetoService:
         self.paused: bool = False
 
         self._last_event_ts: float = time.time()
+        if not getattr(self.engine.config.veto, "news_guard_enabled", True):
+            logger.warning("[VETO] News Guard is DISABLED (A/B Test).")
+        else:
+            logger.info("[VETO] News Guard is ENABLED.")
 
     async def on_tick_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -217,9 +221,14 @@ class VetoService:
         now_ist = datetime.now(IST)
         is_dead_zone = (now_ist.hour >= 23 or now_ist.hour < 4)
 
-        # 2. Macro blackout check
-        is_macro_blackout = (now < self._macro_blackout_until)
-        adverse_news_active = self._has_adverse_news and (now < self._news_clearance_ts)
+        # 2. Macro blackout check (A/B Test bypass if news_guard_enabled is False)
+        news_guard_enabled = getattr(self.engine.config.veto, "news_guard_enabled", True)
+        if news_guard_enabled:
+            is_macro_blackout = (now < self._macro_blackout_until)
+            adverse_news_active = self._has_adverse_news and (now < self._news_clearance_ts)
+        else:
+            is_macro_blackout = False
+            adverse_news_active = False
 
         # 3. Agent heartbeats check (90s threshold for critical processes)
         critical_procs = ["P1:ingest.binance", "P2:ingest.coindcx", "P3:features", "P4:strategist", "P7:veto"]
@@ -443,6 +452,10 @@ async def main() -> None:
     gc.set_threshold(1000, 12, 12)
 
     cfg = load_config()
+    if not cfg.veto.news_guard_enabled:
+        logger.warning("[VETO] News Guard is DISABLED (A/B Test).")
+    else:
+        logger.info("[VETO] News Guard is ENABLED.")
     bus = AsyncNatsBus(url=cfg.nats.url)
     await bus.connect()
 

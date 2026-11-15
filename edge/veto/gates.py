@@ -36,8 +36,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import logging
 import time
 from typing import Any
+
+logger = logging.getLogger("edge.veto.gates")
 
 from edge.bus.schemas import Candidate, SubScores, VetoDecision
 from edge.config import EdgeConfig
@@ -117,6 +120,11 @@ class VetoEngine:
 
     def __init__(self, config: EdgeConfig) -> None:
         self.config = config
+        self.news_guard_enabled: bool = getattr(config.veto, "news_guard_enabled", True)
+        if not self.news_guard_enabled:
+            logger.warning("[VETO] News Guard is DISABLED (A/B Test).")
+        else:
+            logger.info("[VETO] News Guard is ENABLED.")
 
     def evaluate(self, candidate: Candidate, ctx: GateContext) -> VetoDecision:
         """Evaluate candidate against the complete 20 Gates and 6 Degraders using Probabilistic Scoring."""
@@ -322,13 +330,18 @@ class VetoEngine:
             penalties["G14_DEAD_ZONE"] = 0.20
             reasons.append("G14_DEAD_ZONE_HOURS")
 
-        # G15: Event Veto / Blackout
-        if ctx.is_macro_blackout:
-            penalties["G15_MACRO_BLACKOUT"] = 0.35
-            reasons.append("G15_MACRO_EVENT_BLACKOUT")
-        if ctx.has_structural_adverse_news:
-            penalties["G15_ADVERSE_NEWS"] = 0.80
-            reasons.append("G15_MACRO_EVENT_BLACKOUT")
+        # G15: Event Veto / Blackout (News Guard / Macro Blackout / Structural Adverse News)
+        if self.news_guard_enabled:
+            if ctx.is_macro_blackout:
+                penalties["G15_MACRO_BLACKOUT"] = 0.35
+                reasons.append("G15_MACRO_EVENT_BLACKOUT")
+            if ctx.has_structural_adverse_news:
+                penalties["G15_ADVERSE_NEWS"] = 0.80
+                reasons.append("G15_MACRO_EVENT_BLACKOUT")
+        else:
+            # A/B Test: News Guard is DISABLED. Bypass G4/G15 Hard Veto & set news penalties to 0.0
+            penalties["G15_MACRO_BLACKOUT"] = 0.0
+            penalties["G15_ADVERSE_NEWS"] = 0.0
 
         # G16: ADL Queue Top Band
         if ctx.adl_top_band_active:
@@ -476,7 +489,7 @@ class VetoEngine:
             penalties=penalties,
             veto_reasons=reasons,
             veto_hash=veto_hash,
-            news_clearance_id="PASS" if not ctx.has_structural_adverse_news else "BLOCKED",
+            news_clearance_id="PASS" if (not self.news_guard_enabled or not ctx.has_structural_adverse_news) else "BLOCKED",
             candidate=candidate,
             size_multiplier=size_multiplier,
         )

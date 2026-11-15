@@ -91,6 +91,7 @@ class RiskLimitsConfig:
 
 @dataclass(frozen=True)
 class VetoConfig:
+    news_guard_enabled: bool = True  # A/B test toggle for News Guard (Blueprint §3.5)
     min_confidence_fire: float = 0.85  # Full size firing threshold (Blueprint §3.6)
     min_confidence_half_size: float = 0.80  # Half size manual /confirm threshold
     min_confidence_watchlist: float = 0.75  # Watchlist-only threshold

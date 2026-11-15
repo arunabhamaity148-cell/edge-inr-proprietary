@@ -66,6 +66,7 @@ risk:
   max_depth_fraction: 0.10
 
 veto:
+  news_guard_enabled: false
   min_confidence_fire: 0.85
   min_confidence_half_size: 0.80
   min_confidence_watchlist: 0.75

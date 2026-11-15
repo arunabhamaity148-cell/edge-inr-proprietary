@@ -254,7 +254,7 @@ class TelegramBridge:
                 "• `/cancel` — Cancel pending limit signal order\n"
                 "• `/size <pct>` — Override trade risk % (e.g. `/size 0.5`)\n\n"
                 "*Audit & Performance:*\n"
-                "• `/vetolog` or `/veto log` — View last 10 gate veto events\n"
+                "• `/why` or `/diagnose` — Diagnose why pairs are not generating signals\n• `/vetolog` or `/veto log` — View last 10 gate veto events\n"
                 "• `/calib` — View probability calibration / ECE statistics\n"
                 "• `/help` — Show this reference guide"
             )
@@ -749,6 +749,184 @@ class TelegramBridge:
                     lines.append(f"• 🚫 *[{severity}]* `{rule_id}`: #{sig_id}\n  ↳ _{detail}_")
 
             await message.reply("\n\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+
+        @self.dp.message(Command("why"))
+        @self.dp.message(Command("diagnose"))
+        async def cmd_why(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                return
+
+            db_file = self.config.db.path
+            if not Path(db_file).exists() and Path("data/edge.db").exists():
+                db_file = "data/edge.db"
+
+            now_s = time.time()
+            now_ms = int(now_s * 1000)
+
+            # 1. Global active veto engine state checks
+            global_block = None
+            if self.paused:
+                global_block = "[HARD_VETO] System Paused / Killswitch Active."
+
+            news_guard_enabled = getattr(self.config.veto, "news_guard_enabled", True)
+            if news_guard_enabled and Path(db_file).exists():
+                try:
+                    with sqlite3.connect(db_file, timeout=3.0) as conn:
+                        conn.row_factory = sqlite3.Row
+                        cur = conn.cursor()
+                        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='news_events'")
+                        if cur.fetchone():
+                            cur.execute(
+                                "SELECT id, ts, impact, ttl_min FROM news_events "
+                                "WHERE impact IN ('macro_blackout', 'structural_adverse') "
+                                "ORDER BY ts DESC LIMIT 1"
+                            )
+                            nrow = cur.fetchone()
+                            if nrow:
+                                ttl_min = nrow["ttl_min"] or 20
+                                if now_ms < (nrow["ts"] + ttl_min * 60 * 1000):
+                                    global_block = f"[HARD_VETO] Macro Blackout Active ({nrow['impact']})."
+                except Exception as e:
+                    logger.debug(f"[TG_BRIDGE] news_events check error: {e}")
+
+            # 2. Query recent rejection logs from veto_log
+            recent_logs: list[dict[str, Any]] = []
+            if Path(db_file).exists():
+                try:
+                    with sqlite3.connect(db_file, timeout=3.0) as conn:
+                        conn.row_factory = sqlite3.Row
+                        cur = conn.cursor()
+                        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='veto_log'")
+                        if cur.fetchone():
+                            cur.execute(
+                                "SELECT ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash "
+                                "FROM veto_log "
+                                "WHERE rule_id != 'CLEARED' "
+                                "ORDER BY id DESC LIMIT 300"
+                            )
+                            recent_logs = [dict(r) for r in cur.fetchall()]
+                except Exception as e:
+                    logger.debug(f"[TG_BRIDGE] /why veto_log query error: {e}")
+
+            if not recent_logs and hasattr(self, "ledger") and self.ledger:
+                try:
+                    all_vetoes = self.ledger.get_recent_vetoes(limit=100)
+                    recent_logs = [r for r in all_vetoes if r.get("rule_id") != "CLEARED"]
+                except Exception as e:
+                    logger.debug(f"[TG_BRIDGE] /why ledger query error: {e}")
+
+            target_pairs = [
+                ("BTC", "BTC/INR", ["BTCINR", "BTC/INR", "BTC_USDT", "BTCUSDT", "B-BTC", "BTC"]),
+                ("ETH", "ETH/INR", ["ETHINR", "ETH/INR", "ETH_USDT", "ETHUSDT", "B-ETH", "ETH"]),
+                ("SOL", "SOL/INR", ["SOLINR", "SOL/INR", "SOL_USDT", "SOLUSDT", "B-SOL", "SOL"]),
+                ("XRP", "XRP/INR", ["XRPINR", "XRP/INR", "XRP_USDT", "XRPUSDT", "B-XRP", "XRP"]),
+            ]
+
+            import re
+
+            def match_log(log_row: dict[str, Any], sym: str, aliases: list[str]) -> bool:
+                sig = str(log_row.get("blocked_sig", "")).upper()
+                det = str(log_row.get("detail", "")).upper()
+                rid = str(log_row.get("rule_id", "")).upper()
+                combined = f"{sig} {det} {rid}"
+                if f"[{sym}]" in combined or f"[{sym}INR]" in combined or f"[{sym}/INR]" in combined:
+                    return True
+                for a in aliases:
+                    ua = a.upper()
+                    if ua in combined:
+                        if ua == "ETH":
+                            if re.search(r'(^|[^A-Z])ETH([^A-Z]|$)', combined):
+                                return True
+                        else:
+                            return True
+                return False
+
+            lines = ["🔍 SIGNAL DIAGNOSIS"]
+            for sym, label, aliases in target_pairs:
+                matched_sigs: list[str] = []
+                sig_to_rows: dict[str, list[dict[str, Any]]] = {}
+                for r in recent_logs:
+                    if match_log(r, sym, aliases):
+                        sig = r.get("blocked_sig") or "UNKNOWN"
+                        if sig not in sig_to_rows:
+                            matched_sigs.append(sig)
+                            sig_to_rows[sig] = []
+                        sig_to_rows[sig].append(r)
+
+                if matched_sigs:
+                    latest_sig = matched_sigs[0]
+                    rows_for_sig = sig_to_rows[latest_sig]
+
+                    hard_veto_row = None
+                    soft_reject_row = None
+                    for r in rows_for_sig:
+                        rid = r.get("rule_id", "")
+                        det = r.get("detail", "")
+                        if "LOW_SCORE_REJECT" in rid or r.get("severity") == "SOFT":
+                            soft_reject_row = r
+                        elif any(k in rid for k in ("MISSING", "SANITY", "KILLSWITCH", "EXTREME", "COLLAPSE", "G18", "UNINITIALIZED")) or "Missing spread/depth" in det:
+                            hard_veto_row = r
+                        elif hard_veto_row is None and r.get("severity") == "HARD" and not ("WIDE_SPREAD" in rid and "35" not in rid):
+                            hard_veto_row = r
+
+                    if hard_veto_row and not (soft_reject_row and "MISSING" not in hard_veto_row.get("rule_id", "") and "SANITY" not in hard_veto_row.get("rule_id", "")):
+                        selected_row = hard_veto_row
+                    elif soft_reject_row:
+                        selected_row = soft_reject_row
+                    else:
+                        selected_row = rows_for_sig[0]
+
+                    rule_id = selected_row.get("rule_id", "")
+                    detail = selected_row.get("detail", "")
+                    severity = selected_row.get("severity", "HARD")
+                    conf = selected_row.get("conf_final")
+
+                    clean_detail = re.sub(r'^\[[^\]]+\]\s*', '', detail).strip()
+
+                    if "LOW_SCORE_REJECT" in rule_id or severity == "SOFT":
+                        score_str = f"{conf:.2f}" if conf is not None else "0.00"
+                        if "Score" in rule_id:
+                            m_sc = re.search(r'Score:\s*([0-9\.]+)', rule_id)
+                            if m_sc:
+                                score_str = m_sc.group(1)
+                        elif "Score" in clean_detail:
+                            m_sc = re.search(r'Score\s+([0-9\.]+)', clean_detail)
+                            if m_sc:
+                                score_str = m_sc.group(1)
+
+                        missing_str = ""
+                        if "due to " in clean_detail:
+                            missing_str = clean_detail.split("due to ")[-1].strip()
+                        elif "due to " in detail:
+                            missing_str = detail.split("due to ")[-1].strip()
+
+                        if missing_str and missing_str != "Score below 0.75 threshold":
+                            clean_missing = missing_str.replace("Wide Spread", "Spread")
+                            clean_missing = re.sub(r'\s*\(-[0-9\.]+\)', '', clean_missing)
+                            reason = f"[LOW_SCORE_REJECT] Score: {score_str} (Required: 0.75). Missing: {clean_missing}."
+                        else:
+                            reason = f"[LOW_SCORE_REJECT] Score: {score_str}."
+
+                    elif any(k in rule_id for k in ("MISSING_DATA", "MISSING_SPREAD", "MISSING_DEPTH")) or "Missing spread/depth" in clean_detail:
+                        reason = "[HARD_VETO] Fail-Closed: Missing spread/depth."
+                    elif "MACRO" in rule_id:
+                        reason = "[HARD_VETO] Macro Blackout Active."
+                    elif "DEAD_ZONE" in rule_id:
+                        reason = "[HARD_VETO] Venue dead-zone active (23:00 - 04:00 IST)."
+                    elif "KILLSWITCH" in rule_id or "LOSS_LIMIT" in rule_id:
+                        reason = "[HARD_VETO] Circuit Loss Limit or Killswitch Active."
+                    else:
+                        clean_rid = rule_id.replace("_", " ").title()
+                        reason = f"[{severity}_VETO] {clean_rid}." if severity == "HARD" else f"[{severity}] {clean_rid}."
+
+                    lines.append(f"• {label}: NO SIGNAL. Reason: {reason}")
+                elif global_block:
+                    lines.append(f"• {label}: NO SIGNAL. Reason: {global_block}")
+                else:
+                    lines.append(f"• {label}: NO SIGNAL. Reason: Waiting for enough data to evaluate.")
+
+            await message.reply("\n".join(lines))
 
         @self.dp.callback_query()
         async def handle_callback_query(call: CallbackQuery):

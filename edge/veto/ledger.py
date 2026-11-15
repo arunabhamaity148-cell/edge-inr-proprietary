@@ -73,7 +73,9 @@ class VetoLedger:
                                 penalty_reasons.append(f"{clean_k} (-{v:.2f})")
                         
                         why_str = ", ".join(penalty_reasons[:2]) if penalty_reasons else "Score below 0.75 threshold"
-                        soft_detail = f"Score {decision.conf_final:.2f} due to {why_str}"
+                        cand_pair = decision.candidate.pair if (decision.candidate and getattr(decision.candidate, "pair", None)) else ""
+                        pair_prefix = f"[{cand_pair}] " if cand_pair else ""
+                        soft_detail = f"{pair_prefix}Score {decision.conf_final:.2f} due to {why_str}"
                         
                         conn.execute(
                             """
@@ -100,6 +102,8 @@ class VetoLedger:
                         if "FINAL_SCORE_BELOW_THRESHOLD" in rule:
                             continue  # Handled above by LOW_SCORE_REJECT
                         severity = "HARD" if any(rule.startswith(g) for g in ["G0", "G1", "G2", "VETO_"]) else "PENALTY"
+                        cand_pair = decision.candidate.pair if (decision.candidate and getattr(decision.candidate, "pair", None)) else ""
+                        pair_prefix = f"[{cand_pair}] " if cand_pair else ""
                         conn.execute(
                             """
                             INSERT INTO veto_log (ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash)
@@ -109,7 +113,7 @@ class VetoLedger:
                                 now_ts,
                                 rule,
                                 severity,
-                                f"Action: {decision.action}",
+                                f"{pair_prefix}Action: {decision.action}",
                                 decision.sig_id,
                                 decision.conf_final,
                                 decision.veto_hash,
