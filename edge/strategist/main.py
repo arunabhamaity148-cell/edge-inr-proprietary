@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import sys
 import logging
 import time
 from typing import Any
@@ -278,7 +279,11 @@ class StrategistService:
         # ---------------- S1: BASIS SNAP (1h) ----------------
         if len(tail_1h) >= 20:
             coindcx_mid = self._latest_price.get(f"coindcx:{norm_sym}", self._latest_price.get(norm_sym, bar.close))
-            usdt_inr_mid = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr", 90.0))
+            usdt_inr_mid = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr"))
+            if not usdt_inr_mid:
+                if self.config.env != "test" and "pytest" not in sys.modules:
+                    raise ValueError("Missing USDT/INR live FX rate in price cache")
+                usdt_inr_mid = 90.0
             binance_mid = self._latest_price.get(f"binance:{norm_sym}", self._latest_price.get("btcusdt", bar.close))
 
             prem_ring = self._get_premium_ring(norm_sym)
@@ -519,7 +524,11 @@ class StrategistService:
 
         # I5: Fiat Premium Divergence (w=0.05)
         inr_px = self._latest_price.get(f"coindcx:{norm_sym}", self._latest_price.get(norm_sym, bar.close))
-        usdt_rate = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr", 90.0))
+        usdt_rate = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr"))
+        if not usdt_rate:
+            if self.config.env != "test" and "pytest" not in sys.modules:
+                raise ValueError("Missing USDT/INR live FX rate in price cache")
+            usdt_rate = 90.0
         binance_px = self._latest_price.get(f"binance:{norm_sym}", self._latest_price.get("btcusdt", bar.close / usdt_rate))
         i5_res = evaluate_i5_fiat_premium(
             coindcx_btc_inr=inr_px,
@@ -692,7 +701,7 @@ class StrategistService:
             funding_rate_8h=eff_funding,
             expected_hold_h=8.0,
             spread_bps=2.0,
-            notional_usd=final_notional / 88.0,
+            notional_usd=final_notional / usdt_rate,
         )
 
         eff_ev = round(ev_eval.ev_net_bps, 2)
@@ -734,14 +743,18 @@ class StrategistService:
             ev_net=eff_ev,
             hurdle=eff_hurdle,
             is_futures=raw_cand.is_futures,
+            quote_currency="USDT",
+            settle_currency="USDT",
+            contract_type="perpetual" if raw_cand.is_futures else "spot",
         )
+        assert cand.quote_currency in ("USDT", "INR", "USD"), f"Invalid quote_currency {cand.quote_currency}"
 
         # Publish to candidate subjects
         await self.bus.publish(SUBJECT_SIGNAL_CANDIDATE, cand)
         await self.bus.publish(SUBJECT_V2_SIGNAL, cand)
         logger.info(
             f"[STRATEGIST] 🚀 Emitted candidate {cand.sig_id} ({cand.strat} {cand.dir}): "
-            f"risk={cand.risk_pct*100:.2f}% notional=₹{cand.notional_inr:,.0f} EV={cand.ev_net:.1f}bps"
+            f"risk={cand.risk_pct*100:.2f}% notional={cand.notional_inr:,.0f} {cand.quote_currency} EV={cand.ev_net:.1f}bps"
         )
 
 

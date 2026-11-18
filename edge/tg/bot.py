@@ -50,18 +50,22 @@ def format_signal_message(decision: VetoDecision) -> str:
     tp2_gain_pct = ((tp2 - entry_mid) / entry_mid) * 100.0 if entry_mid > 0 else 0.0
 
     inval_str = " OR ".join(c.inval) if c.inval else "price breach"
+    quote_curr = getattr(c, "quote_currency", "USDT")
+    contract_type = getattr(c, "contract_type", "perpetual" if getattr(c, "is_futures", True) else "spot")
+    curr_suf = f" {quote_curr}" if quote_curr != "INR" else " INR"
+    notional_str = f"₹{c.notional_inr:,.0f}" if quote_curr == "INR" else f"{c.notional_inr:,.0f} {quote_curr}"
 
     # Human Markdown block
     md_text = (
         f"🚨 *SIGNAL  #{c.sig_id}*  ·  TTL {c.ttl_s}s\n"
-        f"*Pair:* {c.pair} ({c.venue} spot)      *Strat:* {c.strat} (v{c.ver})\n"
+        f"*Pair:* {c.pair} ({c.venue} {contract_type})      *Strat:* {c.strat} (v{c.ver})\n"
         f"*Dir:* {c.dir}\n"
-        f"*Entry zone:* {c.entry_lo:,.0f} – {c.entry_hi:,.0f} INR   (limit @ last -0.15%, GTC 30m)\n"
-        f"*SL:* {c.sl:,.0f} INR   ({sl_pct:+.2f}% · 1.5 ATR + buffer)\n"
-        f"*TP1:* {tp1:,.0f} INR ({tp1_gain_pct:+.2f}%, {tp1_pct}%)   "
-        f"*TP2:* {tp2:,.0f} INR ({tp2_gain_pct:+.2f}%, {tp2_pct}%)   "
+        f"*Entry zone:* {c.entry_lo:,.0f} – {c.entry_hi:,.0f}{curr_suf}   (limit @ last -0.15%, GTC 30m)\n"
+        f"*SL:* {c.sl:,.0f}{curr_suf}   ({sl_pct:+.2f}% · 1.5 ATR + buffer)\n"
+        f"*TP1:* {tp1:,.0f}{curr_suf} ({tp1_gain_pct:+.2f}%, {tp1_pct}%)   "
+        f"*TP2:* {tp2:,.0f}{curr_suf} ({tp2_gain_pct:+.2f}%, {tp2_pct}%)   "
         f"*TP3:* trail EMA20 1H ({tp3_pct}%)\n"
-        f"*Risk:* {c.risk_pct * 100:.2f}% equity → notional ₹{c.notional_inr:,.0f}\n"
+        f"*Risk:* {c.risk_pct * 100:.2f}% equity → notional {notional_str}\n"
         f"*Confidence:* {decision.conf_final:.2f}  "
         f"[setup {subs.setup:.2f} · align {subs.align:.2f} · regime {subs.regime:.2f} · "
         f"rail {subs.rail:.2f} · news {subs.news:.2f}] (calibrated)\n"
@@ -122,28 +126,30 @@ def format_tracker_alert(event: TrackerEvent) -> str:
     - BE:  🛡️ Breakeven Hit. Trade closed at 0R after TP1. Capital protected.
     """
     header = f"🔔 *TRADE UPDATE* · `#{event.sig_id}` · `{event.symbol}` ({event.dir})"
+    curr_sym = "₹" if "INR" in event.symbol.upper() else ""
+    curr_suf = f" {event.symbol.split('/')[-1]}" if "/" in event.symbol else (" USDT" if "USDT" in event.symbol.upper() else (" INR" if "INR" in event.symbol.upper() else ""))
 
     if event.state == "TP1_HIT":
         body = (
             f"🚀 *TP1 HIT (+{event.r_multiple:.1f}R)!*\n"
             f"• *Execution:* Book *50%* of position.\n"
-            f"• *Action:* Move Stop Loss to Entry *₹{event.entry_price:,.2f}* (Breakeven).\n"
-            f"• *Current Price:* `₹{event.current_price:,.2f}`\n"
+            f"• *Action:* Move Stop Loss to Entry *{curr_sym}{event.entry_price:,.2f}{curr_suf}* (Breakeven).\n"
+            f"• *Current Price:* `{curr_sym}{event.current_price:,.2f}{curr_suf}`\n"
             f"• *Capital Risk:* *0%* (Trade is now risk-free!)"
         )
     elif event.state == "TP2_HIT":
         body = (
             f"🔥 *TP2 HIT (+{event.r_multiple:.1f}R)!*\n"
             f"• *Execution:* Book *30%* of position.\n"
-            f"• *Action:* Trail Stop Loss to TP1 level *₹{event.tp1:,.2f}*.\n"
-            f"• *Current Price:* `₹{event.current_price:,.2f}`\n"
+            f"• *Action:* Trail Stop Loss to TP1 level *{curr_sym}{event.tp1:,.2f}{curr_suf}*.\n"
+            f"• *Current Price:* `{curr_sym}{event.current_price:,.2f}{curr_suf}`\n"
             f"• *Remaining 20%:* Trail 1H EMA20."
         )
     elif event.state == "SL_HIT":
         body = (
             f"🛑 *STOP LOSS HIT (-1.0R)*\n"
             f"• *Execution:* Position closed.\n"
-            f"• *Exit Price:* `₹{event.current_price:,.2f}`\n"
+            f"• *Exit Price:* `{curr_sym}{event.current_price:,.2f}{curr_suf}`\n"
             f"• *Risk Protected:* Max loss strictly capped at planned risk budget.\n"
             f"• *Next Step:* Wait for next high-confidence setup."
         )
@@ -151,14 +157,14 @@ def format_tracker_alert(event: TrackerEvent) -> str:
         body = (
             f"🛡️ *BREAKEVEN HIT (0.0R)*\n"
             f"• *Execution:* Remaining position closed at Entry.\n"
-            f"• *Exit Price:* `₹{event.current_price:,.2f}`\n"
+            f"• *Exit Price:* `{curr_sym}{event.current_price:,.2f}{curr_suf}`\n"
             f"• *Outcome:* Capital protected! TP1 profits locked in.\n"
             f"• *Net Result:* Profitable trade overall."
         )
     else:
         body = (
             f"ℹ️ *Status: {event.state}*\n"
-            f"• *Price:* `₹{event.current_price:,.2f}` | *SL:* `₹{event.current_sl:,.2f}`\n"
+            f"• *Price:* `{curr_sym}{event.current_price:,.2f}{curr_suf}` | *SL:* `{curr_sym}{event.current_sl:,.2f}{curr_suf}`\n"
             f"• *Note:* {event.message}"
         )
 
@@ -970,10 +976,10 @@ class TelegramBridge:
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Button fill NATS publish failed: {bus_err}")
 
-                await call.answer(f"Fill confirmed for #{sig_id} at ₹{px}!")
+                await call.answer(f"Fill confirmed for #{sig_id} at {px}!")
                 if call.message:
                     await call.message.reply(
-                        f"✅ *Fill Confirmed via Button* for `#{sig_id}` at `₹{px}` INR.\nTrade is now ACTIVE and tracked.",
+                        f"✅ *Fill Confirmed via Button* for `#{sig_id}` at `{px}`.\nTrade is now ACTIVE and tracked.",
                         parse_mode=ParseMode.MARKDOWN,
                     )
             elif data.startswith("act:cancel:"):

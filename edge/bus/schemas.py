@@ -195,6 +195,9 @@ class Candidate(msgspec.Struct, frozen=True):
     ev_net: float = 0.0  # Carry and fee adjusted net expected value in bps
     hurdle: float = 0.0  # Minimum EV hurdle in bps
     is_futures: bool = True
+    quote_currency: str = "USDT"
+    settle_currency: str = "USDT"
+    contract_type: str = "perpetual"
     version: str = SCHEMA_VERSION
 
 

@@ -116,18 +116,22 @@ class EvalCurator:
 
         dir_emoji = "🟢 LONG" if c.dir.upper() == "LONG" else "🔴 SHORT"
         action_tag = "🚀 FIRE FULL SIZE" if decision.action == "FIRE_FULL" else "⚡ FIRE HALF SIZE"
+        quote_curr = getattr(c, "quote_currency", "USDT")
+        contract_type = getattr(c, "contract_type", "perpetual" if getattr(c, "is_futures", True) else "spot")
+        curr_sym = "₹" if quote_curr == "INR" else ""
+        curr_suf = f" {quote_curr}" if quote_curr != "INR" else ""
 
         card = (
             f"{action_tag} · *#{c.sig_id}* · TTL: {c.ttl_s}s\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• *Instrument:* `{c.pair}` ({c.venue.upper()})\n"
+            f"• *Instrument:* `{c.pair}` ({c.venue.upper()} {contract_type})\n"
             f"• *Setup:* `{c.strat}` (v{c.ver}) · {dir_emoji}\n"
-            f"• *Entry Zone:* `₹{c.entry_lo:,.0f} - ₹{c.entry_hi:,.0f}` (Limit IOC)\n"
-            f"• *Stop Loss:* `₹{c.sl:,.0f}` ({sl_pct:+.2f}% · Risk Protected)\n"
-            f"• *TP1 (50%):* `₹{tp1:,.0f}` ({tp1_pct_gain:+.2f}% · Move SL to BE)\n"
-            f"• *TP2 (30%):* `₹{tp2:,.0f}` ({tp2_pct_gain:+.2f}% · Trail to TP1)\n"
+            f"• *Entry Zone:* `{curr_sym}{c.entry_lo:,.0f}{curr_suf} - {curr_sym}{c.entry_hi:,.0f}{curr_suf}` (Limit IOC)\n"
+            f"• *Stop Loss:* `{curr_sym}{c.sl:,.0f}{curr_suf}` ({sl_pct:+.2f}% · Risk Protected)\n"
+            f"• *TP1 (50%):* `{curr_sym}{tp1:,.0f}{curr_suf}` ({tp1_pct_gain:+.2f}% · Move SL to BE)\n"
+            f"• *TP2 (30%):* `{curr_sym}{tp2:,.0f}{curr_suf}` ({tp2_pct_gain:+.2f}% · Trail to TP1)\n"
             f"• *TP3 (20%):* Trail 1H EMA20\n"
-            f"• *Risk Sizing:* `{c.risk_pct*100:.2f}%` equity (₹{c.notional_inr:,.0f} notional)\n"
+            f"• *Risk Sizing:* `{c.risk_pct*100:.2f}%` equity ({curr_sym}{c.notional_inr:,.0f}{curr_suf} notional)\n"
             f"• *Confidence:* `{decision.conf_final:.2f}` (Calibrated Isotonic)\n"
             f"  `[Setup {subs.setup:.2f} | Align {subs.align:.2f} | Regime {subs.regime:.2f} | Rail {subs.rail:.2f}]`\n"
             f"• *Invalidation:* `{inval_str}`\n"
