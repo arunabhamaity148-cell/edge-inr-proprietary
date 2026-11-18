@@ -1,6 +1,8 @@
 [Unit]
 Description=EDGE Strategist (S1-S4 Scanners)
 After=network-online.target edge-features.service
+After=edge-nats.service
+Requires=edge-nats.service
 Wants=network-online.target
 
 [Service]

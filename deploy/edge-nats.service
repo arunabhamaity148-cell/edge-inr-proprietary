@@ -1,0 +1,17 @@
+[Unit]
+Description=SNIPER v2 NATS Server
+After=network.target
+Before=edge-ingest.service edge-features.service edge-strategist.service
+
+[Service]
+Type=simple
+User=edge
+Group=edge
+ExecStart=/usr/local/bin/nats-server -c /etc/edge/nats.conf
+Restart=always
+RestartSec=5
+MemoryMax=64M
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

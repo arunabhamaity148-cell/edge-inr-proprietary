@@ -1,6 +1,8 @@
 [Unit]
 Description=EDGE Feature Store & Normalization Engine
 After=network-online.target edge-ingest.service
+After=edge-nats.service
+Requires=edge-nats.service
 Wants=network-online.target
 
 [Service]

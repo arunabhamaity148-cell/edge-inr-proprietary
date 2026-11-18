@@ -32,13 +32,26 @@ echo "[3/6] Applying kernel memory parameters..."
 cp deploy/sysctl-edge.conf /etc/sysctl.d/99-edge.conf
 sysctl --system
 
+# 3.1 Install NATS Server ARM64 (P0-06)
+echo "Installing NATS server v2.10.22 (ARM64)..."
+NATS_VERSION="2.10.22"
+curl -fsSL "https://github.com/nats-io/nats-server/releases/download/v${NATS_VERSION}/nats-server-v${NATS_VERSION}-linux-arm64.tar.gz" -o /tmp/nats.tar.gz
+tar -xzf /tmp/nats.tar.gz -C /tmp
+install -m 0755 "/tmp/nats-server-v${NATS_VERSION}-linux-arm64/nats-server" /usr/local/bin/nats-server
+
 # 4. User, Directories, and Permissions
-echo "[4/6] Creating 'trader' service user and runtime directories (/var/lib/edge, /var/log/edge)..."
+echo "[4/6] Creating service users and runtime directories (/var/lib/edge, /var/log/edge)..."
+id -u edge &>/dev/null || useradd -r -s /bin/bash -d /opt/edge edge
 id -u trader &>/dev/null || useradd -r -s /bin/bash -d /opt/edge trader
-mkdir -p /opt/edge /var/lib/edge /var/log/edge /opt/edge/data/parquet /opt/edge/.ssh
+mkdir -p /opt/edge /var/lib/edge /var/log/edge /opt/edge/data/parquet /opt/edge/.ssh /etc/edge
 chown -R trader:trader /opt/edge /var/lib/edge /var/log/edge
 chmod 750 /var/lib/edge /var/log/edge
 chmod 700 /opt/edge/.ssh
+
+# NATS JetStream directory setup (P0-06)
+mkdir -p /var/lib/edge/jetstream
+chown -R edge:edge /var/lib/edge/jetstream
+install -m 0644 deploy/nats.conf /etc/edge/nats.conf
 
 # 5. Python Virtual Environment & Production Packages
 echo "[5/6] Setting up Python virtual environment & verified dependencies..."
@@ -50,7 +63,9 @@ python3 -m venv /opt/edge/.venv
 # 6. Install systemd units
 echo "[6/6] Installing systemd services to /etc/systemd/system/..."
 cp deploy/*.service /etc/systemd/system/
+install -m 0644 deploy/edge-nats.service /etc/systemd/system/
 systemctl daemon-reload
+systemctl enable edge-nats.service
 
 echo "=========================================================="
 echo " EDGE/INR VPS Setup Completed Successfully!"

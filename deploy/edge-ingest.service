@@ -1,6 +1,8 @@
 [Unit]
 Description=EDGE Ingest Engine (Binance & CoinDCX Feeds)
 After=network-online.target
+After=edge-nats.service
+Requires=edge-nats.service
 Wants=network-online.target
 
 [Service]
