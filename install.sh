@@ -5,6 +5,8 @@
 
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 echo "=========================================================="
 echo " Starting EDGE/INR VPS Installation (Ubuntu 24.04 ARM)"
 echo "=========================================================="
@@ -20,7 +22,7 @@ apt-get update -y
 apt-get install -y --no-install-recommends \
     python3-minimal python3-venv python3-pip \
     chrony zram-tools curl git ca-certificates \
-    build-essential libsqlite3-dev sqlite3 autossh netcat-openbsd
+    build-essential libsqlite3-dev sqlite3 autossh netcat-openbsd rsync
 
 # 2. Chrony clock synchronization (Blueprint §1.5, §5.3: skew <1.5s)
 echo "[2/6] Configuring chrony NTP servers for <1.5s clock skew..."
@@ -53,6 +55,28 @@ mkdir -p /var/lib/edge/jetstream
 chown -R edge:edge /var/lib/edge/jetstream
 install -m 0644 deploy/nats.conf /etc/edge/nats.conf
 
+# 4.1 Repository Deployment (P1-62)
+echo "Deploying repository files to /opt/edge..."
+# Idempotent repo copy
+if [ ! -d /opt/edge ]; then
+  mkdir -p /opt/edge
+fi
+rsync -av --delete \
+  --exclude='.git' \
+  --exclude='venv' \
+  --exclude='__pycache__' \
+  --exclude='.env' \
+  --exclude='*.pyc' \
+  --exclude='edge.db*' \
+  "$REPO_ROOT/" /opt/edge/
+chown -R edge:edge /opt/edge
+
+# .env — only create if absent
+if [ ! -f /opt/edge/.env ]; then
+  install -m 0600 deploy/.env.example /opt/edge/.env
+  echo "WARN: .env created from example — populate secrets before starting services"
+fi
+
 # 5. Python Virtual Environment & Production Packages
 echo "[5/6] Setting up Python virtual environment & verified dependencies..."
 python3 -m venv /opt/edge/venv
@@ -60,6 +84,13 @@ ln -sfn /opt/edge/venv /opt/edge/.venv
 /opt/edge/venv/bin/pip install --upgrade pip
 /opt/edge/venv/bin/pip install -r /opt/edge/requirements.txt
 /opt/edge/venv/bin/pip install -r /opt/edge/requirements-dev.txt
+
+# Editable install
+/opt/edge/venv/bin/pip install -e /opt/edge
+
+# Aggressive __pycache__ purge (per Ghost PYC bug)
+find /opt/edge -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+find /opt/edge -type f -name '*.pyc' -delete
 
 # 6. Install systemd units
 echo "[6/6] Installing systemd services to /etc/systemd/system/..."
