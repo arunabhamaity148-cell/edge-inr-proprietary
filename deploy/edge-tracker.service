@@ -9,6 +9,7 @@ Group=trader
 WorkingDirectory=/opt/edge
 EnvironmentFile=/opt/edge/.env
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
+ExecStartPre=/opt/edge/venv/bin/python -c "import edge.tracker.main"
 ExecStart=/opt/edge/.venv/bin/python -u -m edge.tracker.main
 Restart=always
 RestartSec=5

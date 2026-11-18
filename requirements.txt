@@ -1,0 +1,15 @@
+numpy==1.26.4
+polars==1.24.0
+pyarrow==26.0.1
+msgspec==0.22.0
+pyyaml==6.0.3
+aiosqlite==0.22.1
+structlog==26.1.0
+aiogram==3.31.0
+websockets==13.0.0; sys_platform != "win32"
+websockets>=12.0; sys_platform == "win32"
+aiohttp==3.14.5
+nats-py==2.16.0
+uvloop==0.20.0; sys_platform != "win32"
+ccxt==4.5.92
+psutil==7.2.2

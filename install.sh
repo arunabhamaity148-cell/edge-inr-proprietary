@@ -55,10 +55,11 @@ install -m 0644 deploy/nats.conf /etc/edge/nats.conf
 
 # 5. Python Virtual Environment & Production Packages
 echo "[5/6] Setting up Python virtual environment & verified dependencies..."
-python3 -m venv /opt/edge/.venv
-/opt/edge/.venv/bin/pip install --upgrade pip
-/opt/edge/.venv/bin/pip install --no-cache-dir \
-    numpy polars pyarrow msgspec pyyaml aiosqlite structlog aiogram websockets aiohttp nats-py uvloop
+python3 -m venv /opt/edge/venv
+ln -sfn /opt/edge/venv /opt/edge/.venv
+/opt/edge/venv/bin/pip install --upgrade pip
+/opt/edge/venv/bin/pip install -r /opt/edge/requirements.txt
+/opt/edge/venv/bin/pip install -r /opt/edge/requirements-dev.txt
 
 # 6. Install systemd units
 echo "[6/6] Installing systemd services to /etc/systemd/system/..."
