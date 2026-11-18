@@ -456,7 +456,7 @@ async def main() -> None:
         logger.warning("[VETO] News Guard is DISABLED (A/B Test).")
     else:
         logger.info("[VETO] News Guard is ENABLED.")
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
     engine = VetoEngine(cfg)

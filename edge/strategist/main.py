@@ -763,7 +763,7 @@ async def main() -> None:
     gc.set_threshold(1000, 12, 12)
 
     cfg = load_config()
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
 
     svc: StrategistService | None = None
     last_event_ts = time.time()

@@ -23,7 +23,7 @@ logger = setup_logger("edge.news")
 async def main() -> None:
     logger.info("[NEWS] Starting News Harvester & Sentiment Classifier...")
     cfg = load_config()
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
     last_news_event_ts = time.time()

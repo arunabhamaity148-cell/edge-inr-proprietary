@@ -27,7 +27,7 @@ async def main() -> None:
     logger.info("[TG_BRIDGE] Starting Telegram Notification & Command Bridge...")
     cfg = load_config()
     db = await init_db(cfg.db.path)
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
     bridge = TelegramBridge(cfg, db=db, bus=bus)

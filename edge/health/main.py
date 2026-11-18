@@ -23,7 +23,7 @@ logger = setup_logger("edge.health")
 async def main() -> None:
     logger.info("[WATCHDOG] Starting Independent Health Watchdog & OOM Sentinel...")
     cfg = load_config()
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
     async def emit_kill(kill_msg: Kill) -> None:

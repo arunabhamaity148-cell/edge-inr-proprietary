@@ -88,7 +88,7 @@ class AsyncNatsBus:
 
     async def connect(self) -> bool:
         """Connect to NATS cluster with retry and exponential backoff."""
-        is_test_mode = "pytest" in sys.modules or getattr(self, "env", "") in ("test", "backtest") or os.getenv("EDGE_ENV") == "test"
+        is_test_mode = self.env in ("test", "backtest")
         if not HAVE_NATS:
             if is_test_mode:
                 logger.warning("[NATS] 'nats-py' not installed or unavailable. Operating in in-memory simulation mode.")
@@ -123,7 +123,7 @@ class AsyncNatsBus:
                 await asyncio.sleep(backoff)
 
         self.is_connected = False
-        is_test_mode = "pytest" in sys.modules or getattr(self, "env", "") in ("test", "backtest") or os.getenv("EDGE_ENV") == "test"
+        is_test_mode = self.env in ("test", "backtest")
         if is_test_mode:
             logger.warning(f"[NATS] Exhausted {self.max_reconnect_attempts} reconnect attempts in test mode. Falling back to in-memory bus.")
             return False

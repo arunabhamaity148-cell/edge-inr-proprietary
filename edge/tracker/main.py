@@ -179,7 +179,7 @@ async def main() -> None:
 
     cfg = load_config()
     db = await init_db(cfg.db.path)
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
     tracker = TradeTracker(db=db, nats_client=bus, poll_interval_s=1.0)
