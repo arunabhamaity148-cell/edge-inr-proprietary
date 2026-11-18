@@ -20,7 +20,7 @@ apt-get update -y
 apt-get install -y --no-install-recommends \
     python3-minimal python3-venv python3-pip \
     chrony zram-tools curl git ca-certificates \
-    build-essential libsqlite3-dev sqlite3 autossh
+    build-essential libsqlite3-dev sqlite3 autossh netcat-openbsd
 
 # 2. Chrony clock synchronization (Blueprint §1.5, §5.3: skew <1.5s)
 echo "[2/6] Configuring chrony NTP servers for <1.5s clock skew..."

@@ -2,6 +2,8 @@
 Description=EDGE Telegram Bridge Bot (VPS-B)
 After=network-online.target edge-veto.service
 Wants=network-online.target
+Requires=nats-tunnel.service
+After=nats-tunnel.service
 
 [Service]
 User=trader
@@ -9,6 +11,8 @@ Group=trader
 WorkingDirectory=/opt/edge
 EnvironmentFile=/opt/edge/.env
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
+ExecStartPre=/bin/bash -c 'until nc -z 127.0.0.1 4222; do sleep 1; done'
+ExecStartPre=/bin/sleep 2
 ExecStart=/opt/edge/.venv/bin/python -u -m edge.tg.main
 Restart=always
 RestartSec=5
