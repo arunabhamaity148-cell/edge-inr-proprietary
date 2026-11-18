@@ -137,6 +137,13 @@ class Watchdog:
         self._proc_rss[canon_proc] = beat.rss_kb
         self._proc_rss[beat.proc] = beat.rss_kb
 
+        if not getattr(beat, "bus_connected", True):
+            logger.critical(
+                f"[WATCHDOG_BUS_SEVERED] Process {beat.proc} heartbeat reports bus_connected=False. "
+                "Activating emergency killswitch."
+            )
+            asyncio.create_task(self._trigger_kill("bus_severed"))
+
         if beat.rss_kb > self.MEMORY_CRITICAL_KB:
             logger.critical(
                 f"[WATCHDOG_OOM] Process {beat.proc} RSS ({beat.rss_kb} KB) "

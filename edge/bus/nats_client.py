@@ -7,6 +7,8 @@ Provides:
 """
 
 import asyncio
+import os
+import sys
 from collections import defaultdict
 import logging
 import random
@@ -70,11 +72,13 @@ class AsyncNatsBus:
         reconnect_delay_s: float = 2.0,
         max_reconnect_attempts: int = 60,
         connect_timeout_s: float = 5.0,
+        env: str | None = None,
     ):
         self.url = url
         self.reconnect_delay_s = reconnect_delay_s
         self.max_reconnect_attempts = max_reconnect_attempts
         self.connect_timeout_s = connect_timeout_s
+        self.env = env or os.getenv("EDGE_ENV", "production")
         self.nc: NATSClient | None = None
         self.js: JetStreamContext | None = None
         self.is_connected = False
@@ -84,10 +88,16 @@ class AsyncNatsBus:
 
     async def connect(self) -> bool:
         """Connect to NATS cluster with retry and exponential backoff."""
+        is_test_mode = "pytest" in sys.modules or getattr(self, "env", "") in ("test", "backtest") or os.getenv("EDGE_ENV") == "test"
         if not HAVE_NATS:
-            logger.warning("[NATS] 'nats-py' not installed or unavailable. Operating in in-memory simulation mode.")
-            self.is_connected = True
-            return True
+            if is_test_mode:
+                logger.warning("[NATS] 'nats-py' not installed or unavailable. Operating in in-memory simulation mode.")
+                self.is_connected = True
+                return True
+            else:
+                self.is_connected = False
+                logger.critical("[NATS] 'nats-py' not installed in production. Failing closed.")
+                sys.exit(1)
 
         attempt = 0
         while attempt < self.max_reconnect_attempts:
@@ -112,9 +122,14 @@ class AsyncNatsBus:
                 logger.warning(f"[NATS] Connection attempt {attempt} failed: {e}. Retrying in {backoff:.1f}s...")
                 await asyncio.sleep(backoff)
 
-        logger.error(f"[NATS] Exhausted {self.max_reconnect_attempts} reconnect attempts. Falling back to in-memory bus.")
-        self.is_connected = True
-        return False
+        self.is_connected = False
+        is_test_mode = "pytest" in sys.modules or getattr(self, "env", "") in ("test", "backtest") or os.getenv("EDGE_ENV") == "test"
+        if is_test_mode:
+            logger.warning(f"[NATS] Exhausted {self.max_reconnect_attempts} reconnect attempts in test mode. Falling back to in-memory bus.")
+            return False
+        else:
+            logger.critical(f"[NATS] Connect failed: Exhausted {self.max_reconnect_attempts} reconnect attempts. Failing closed with sys.exit(1).")
+            sys.exit(1)
 
     async def _ensure_stream(self) -> None:
         """Ensure JetStream EDGE stream exists with 64 MB cap (Blueprint §1.6)."""

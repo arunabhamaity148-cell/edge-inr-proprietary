@@ -255,6 +255,7 @@ class Heartbeat(msgspec.Struct, frozen=True):
     last_bar_ts: int  # UTC ms timestamp of last bar/tick processed
     status: str = "OK"  # "OK" | "DEGRADED" | "OOM_WARNING"
     version: str = SCHEMA_VERSION
+    bus_connected: bool = True  # P0-05: True if transport is healthy, False if severed
 
 
 class Kill(msgspec.Struct, frozen=True):
