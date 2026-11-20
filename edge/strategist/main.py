@@ -45,6 +45,7 @@ from edge.bus.subjects import (
     SUBJECT_SIGNAL_CANDIDATE,
     SUBJECT_V2_SIGNAL,
 )
+from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.execution.cost_model import CostModeler
@@ -78,11 +79,8 @@ from edge.strategies import (
 logger = setup_logger("edge.strategist")
 
 
-def _norm_sym(sym: str) -> str:
-    s = sym.upper().replace("/", "").replace("-", "")
-    if ":" in s:
-        s = s.split(":")[0]
-    return s.lower()
+def _norm_sym(sym: str, venue: str | None = None) -> str:
+    return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
 
 
 def calculate_14_edges_weighted_score(
@@ -230,15 +228,12 @@ class StrategistService:
             if not bar.is_closed:
                 return
 
-            norm = _norm_sym(bar.symbol)
+            norm = _norm_sym(bar.symbol, venue=bar.venue)
             key = f"{norm}:{bar.timeframe}"
             ring = self._get_bar_ring(key)
 
-            row = np.array(
-                [bar.open_ts, bar.open, bar.high, bar.low, bar.close, bar.volume],
-                dtype=np.float32,
-            )
-            ring.push(row)
+            if not ring.push_bar(bar):
+                return
 
             # Evaluate strategies on 15m or 1h bar closures
             if bar.timeframe in ("15m", "1h"):
@@ -828,9 +823,8 @@ async def main() -> None:
 
     svc = StrategistService(bus, cfg)
 
-    # Subscribe to closed bars, features, funding, mark, OI, and ticks
+    # Subscribe to canonical closed bars, features, funding, mark, OI, and ticks (R3, P0-02)
     await bus.subscribe("v2.bar.>", svc.on_bar_msg)
-    await bus.subscribe("edge.bar.>", svc.on_bar_msg)
     await bus.subscribe("v2.feature.>", svc.on_feature_msg)
     await bus.subscribe("v2.funding.>", svc.on_funding_msg)
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)

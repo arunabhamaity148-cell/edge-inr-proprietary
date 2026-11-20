@@ -28,6 +28,7 @@ except (ImportError, RuntimeError, AttributeError) as exc:
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
     Candidate,
+    DepthEvent,
     FundingEvent,
     Heartbeat,
     Kill,
@@ -48,6 +49,7 @@ from edge.bus.subjects import (
     SUBJECT_V2_VETO,
     SUBJECT_VETO_DECISION,
 )
+from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.veto.gates import GateContext, VetoEngine
@@ -56,11 +58,8 @@ from edge.veto.ledger import VetoLedger
 logger = setup_logger("edge.veto")
 
 
-def _norm_sym(sym: str) -> str:
-    s = sym.upper().replace("/", "").replace("-", "")
-    if ":" in s:
-        s = s.split(":")[0]
-    return s.lower()
+def _norm_sym(sym: str, venue: str | None = None) -> str:
+    return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
 
 
 class VetoService:
@@ -109,9 +108,22 @@ class VetoService:
 
     async def on_depth_msg(self, raw_bytes: bytes) -> None:
         try:
+            depth_evt: DepthEvent | None = None
+            try:
+                depth_evt = decode(raw_bytes, DepthEvent)
+            except Exception:
+                depth_evt = None
+
+            if depth_evt is not None:
+                norm = _norm_sym(depth_evt.sym, venue=depth_evt.venue)
+                self._latest_spread_bps[norm] = float(depth_evt.spread_bps)
+                self._latest_depth_mult[norm] = float(depth_evt.depth_05pct_notional)
+                self._last_event_ts = time.time()
+                return
+
             import json
             data = json.loads(raw_bytes.decode("utf-8")) if raw_bytes.startswith(b"{") else {}
-            sym = data.get("symbol") or data.get("s")
+            sym = data.get("symbol") or data.get("s") or data.get("sym")
             if sym:
                 norm = _norm_sym(sym)
                 if "spread_bps" in data:
@@ -125,8 +137,8 @@ class VetoService:
 
                 if "depth_mult" in data:
                     self._latest_depth_mult[norm] = float(data["depth_mult"])
-                elif "depth_mult_05pct" in data:
-                    self._latest_depth_mult[norm] = float(data["depth_mult_05pct"])
+                elif "depth_mult_05pct" in data or "depth_05pct_notional" in data:
+                    self._latest_depth_mult[norm] = float(data.get("depth_mult_05pct", data.get("depth_05pct_notional", 0.0)))
                 self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Depth decode error: {e}")
@@ -214,7 +226,7 @@ class VetoService:
     def _build_context(self, candidate: Candidate) -> GateContext:
         """Construct real GateContext from live feeds. Strictly fail-closed if data is missing or stale."""
         now = time.time()
-        norm = _norm_sym(candidate.pair)
+        norm = _norm_sym(candidate.pair, venue=candidate.venue)
 
         # 1. IST Dead Zone check (23:00 - 04:00 IST)
         IST = timezone(timedelta(hours=5, minutes=30))

@@ -26,6 +26,7 @@ except (ImportError, RuntimeError, AttributeError) as exc:
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Bar, FeatureEvent, Heartbeat, decode
 from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_V2_FEATURE_PREFIX
+from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.features.indicators import atr, ema, rsi, rvol
@@ -35,11 +36,8 @@ from edge.store.ring import Ring
 logger = setup_logger("edge.features")
 
 
-def _norm_sym(sym: str) -> str:
-    s = sym.upper().replace("/", "").replace("-", "")
-    if ":" in s:
-        s = s.split(":")[0]
-    return s.lower()
+def _norm_sym(sym: str, venue: str | None = None) -> str:
+    return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
 
 
 class FeaturesService:
@@ -68,16 +66,13 @@ class FeaturesService:
             if not bar.is_closed:
                 return
 
-            norm_sym = _norm_sym(bar.symbol)
+            norm_sym = _norm_sym(bar.symbol, venue=bar.venue)
             key = f"{bar.venue}:{norm_sym}:{bar.timeframe}"
             ring = self._get_ring(key)
 
-            # Push row: [open_ts, open, high, low, close, volume]
-            row = np.array(
-                [bar.open_ts, bar.open, bar.high, bar.low, bar.close, bar.volume],
-                dtype=np.float32,
-            )
-            ring.push(row)
+            # Push bar with int64 timestamp tracking, deduplication, and stale rejection (P1-41)
+            if not ring.push_bar(bar):
+                return
 
             # Compute features only when sufficient history is available
             tail = ring.tail(ring.n)
@@ -144,9 +139,11 @@ class FeaturesService:
             )
 
             subject = f"{SUBJECT_V2_FEATURE_PREFIX}{bar.venue}.{norm_sym}"
+            subject_tf = f"{SUBJECT_V2_FEATURE_PREFIX}{bar.venue}.{norm_sym}.{bar.timeframe}"
             await self.bus.publish(subject, feat)
+            await self.bus.publish(subject_tf, feat)
             logger.debug(
-                f"[FEATURES] Published {subject} (tf={bar.timeframe}): "
+                f"[FEATURES] Published {subject} and {subject_tf}: "
                 f"close={bar.close} atr={atr_val:.2f} rvol={rvol_val:.2f} trend={regime.trend}"
             )
 
@@ -202,10 +199,9 @@ async def main() -> None:
 
     hb_task = asyncio.create_task(heartbeat_loop())
 
-    # Subscribe to closed bars across venues and symbols
+    # Subscribe to canonical closed bars across venues and symbols (R3, P0-02)
     await bus.subscribe("v2.bar.>", svc.on_bar_msg)
-    await bus.subscribe("edge.bar.>", svc.on_bar_msg)
-    logger.info("[FEATURES] Subscribed to v2.bar.> and edge.bar.>")
+    logger.info("[FEATURES] Subscribed to v2.bar.>")
 
     try:
         while True:

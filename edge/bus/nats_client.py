@@ -81,12 +81,20 @@ class AsyncNatsBus:
         max_reconnect_attempts: int = 60,
         connect_timeout_s: float = 5.0,
         env: str | None = None,
+        nkey_seed: str | None = None,
+        tls_ca: str | None = None,
+        tls_cert: str | None = None,
+        tls_key: str | None = None,
     ):
         self.url = url
         self.reconnect_delay_s = reconnect_delay_s
         self.max_reconnect_attempts = max_reconnect_attempts
         self.connect_timeout_s = connect_timeout_s
         self.env = env or os.getenv("EDGE_ENV", "production")
+        self.nkey_seed = nkey_seed
+        self.tls_ca = tls_ca
+        self.tls_cert = tls_cert
+        self.tls_key = tls_key
         self.nc: NATSClient | None = None
         self.js: JetStreamContext | None = None
         self.is_connected = False
@@ -109,17 +117,28 @@ class AsyncNatsBus:
                 sys.exit(1)
 
         attempt = 0
+        connect_kwargs: dict[str, Any] = {
+            "servers": [self.url],
+            "connect_timeout": self.connect_timeout_s,
+            "max_reconnect_attempts": self.max_reconnect_attempts,
+            "reconnect_time_wait": self.reconnect_delay_s,
+            "error_cb": self._on_error,
+            "disconnected_cb": self._on_disconnected,
+            "reconnected_cb": self._on_reconnected,
+        }
+        if self.nkey_seed:
+            connect_kwargs["nkeys_seed"] = self.nkey_seed
+        if self.tls_cert and self.tls_key:
+            import ssl
+            tls_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+            if self.tls_ca:
+                tls_ctx.load_verify_locations(self.tls_ca)
+            tls_ctx.load_cert_chain(self.tls_cert, self.tls_key)
+            connect_kwargs["tls"] = tls_ctx
+
         while attempt < self.max_reconnect_attempts:
             try:
-                self.nc = await nats.connect(
-                    servers=[self.url],
-                    connect_timeout=self.connect_timeout_s,
-                    max_reconnect_attempts=self.max_reconnect_attempts,
-                    reconnect_time_wait=self.reconnect_delay_s,
-                    error_cb=self._on_error,
-                    disconnected_cb=self._on_disconnected,
-                    reconnected_cb=self._on_reconnected,
-                )
+                self.nc = await nats.connect(**connect_kwargs)
                 self.js = self.nc.jetstream()
                 self.is_connected = True
                 logger.info(f"[NATS] Connected to {self.url}")
@@ -137,7 +156,7 @@ class AsyncNatsBus:
             logger.warning(f"[NATS] Exhausted {self.max_reconnect_attempts} reconnect attempts in test mode. Falling back to in-memory bus.")
             return False
         else:
-            logger.critical(f"[NATS] Connect failed: Exhausted {self.max_reconnect_attempts} reconnect attempts. Failing closed with sys.exit(1).")
+            logger.critical(f"[NATS] Connect failed: Exhausted {self.max_reconnect_attempts} reconnect attempts in {self.env}. Failing closed.")
             sys.exit(1)
 
     async def _ensure_stream(self) -> None:
@@ -164,9 +183,9 @@ class AsyncNatsBus:
         if self.nc and self.nc.is_connected:
             try:
                 if meta and meta.jetstream and self.js:
-                    await self.js.publish(subject, payload)
+                    await asyncio.wait_for(self.js.publish(subject, payload), timeout=5.0)
                 else:
-                    await self.nc.publish(subject, payload)
+                    await asyncio.wait_for(self.nc.publish(subject, payload), timeout=5.0)
                 return
             except Exception as e:
                 logger.error(f"[NATS] Publish error on {subject}: {e}")

@@ -120,6 +120,7 @@ class CoilReleaseScanner:
                 ),
                 inval=[f"1H close < {coil_high:.0f}", "RVOL < 1.8 on close"],
                 feature_vector=[bw, rvol_1h, coil_height, atr_1h],
+                is_futures=True,
             )
 
         return None

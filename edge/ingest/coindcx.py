@@ -21,10 +21,23 @@ from typing import Any
 import aiohttp
 import websockets
 
-from edge.bus.schemas import Bar, Tick
+from edge.bus.schemas import Bar, DepthEvent, Tick
 from edge.common.errors import fail_closed
 
 logger = logging.getLogger("edge.ingest.coindcx")
+
+
+def _parse_interval_ms(interval: str) -> int:
+    """Parse interval string into milliseconds."""
+    val = int("".join(c for c in interval if c.isdigit()) or "1")
+    unit = "".join(c for c in interval if c.isalpha()).lower()
+    if unit == "m":
+        return val * 60 * 1000
+    if unit == "h":
+        return val * 3600 * 1000
+    if unit == "d":
+        return val * 86400 * 1000
+    return 60 * 1000
 
 
 class CoinDCXFeed:
@@ -43,14 +56,18 @@ class CoinDCXFeed:
         pairs: list[str] | None = None,
         on_bar_cb: Callable[[Bar], Coroutine[Any, Any, None]] | None = None,
         on_tick_cb: Callable[[Tick], Coroutine[Any, Any, None]] | None = None,
+        on_depth_cb: Callable[[DepthEvent], Coroutine[Any, Any, None]] | None = None,
         mock_mode: bool = False,
         rate_limit_hz: float = 1.0,
+        stale_timeout_s: float = 60.0,
     ):
         self.pairs = pairs or self.DEFAULT_PAIRS
         self.on_bar_cb = on_bar_cb
         self.on_tick_cb = on_tick_cb
+        self.on_depth_cb = on_depth_cb
         self.mock_mode = mock_mode
         self.rate_limit_hz = rate_limit_hz
+        self.stale_timeout_s = stale_timeout_s
         self._running: bool = False
         self._last_event_ts: float = time.time()
         self._stale_until: float = 0.0
@@ -61,12 +78,13 @@ class CoinDCXFeed:
         self._rest_fallback_interval: float = max(1.0, 1.0 / max(0.1, rate_limit_hz))
         self._last_candle_poll_ts: float = 0.0
         self._candle_poll_interval: float = 30.0  # Throttled to avoid REST 429
+        self._last_emitted_open_ts: dict[tuple[str, str], int] = {}
         self._session: aiohttp.ClientSession | None = None
 
     @property
     def is_stale(self) -> bool:
-        """Feed is stale if no market event arrived within STALE_TIMEOUT_S or under cooldown."""
-        return (time.time() - self._last_event_ts > self.STALE_TIMEOUT_S) or (time.time() < self._stale_until)
+        """Feed is stale if no market event arrived within stale_timeout_s or under cooldown."""
+        return (time.time() - self._last_event_ts > self.stale_timeout_s) or (time.time() < self._stale_until)
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -78,12 +96,13 @@ class CoinDCXFeed:
 
     @fail_closed(default_return=None)
     async def process_trade(self, trade_data: dict[str, Any]) -> None:
-        """Process real-time trade event into a Tick struct."""
+        """Process real-time trade event into a Tick struct (P2-21: correct aggressor side)."""
         symbol = str(trade_data.get("s", "")).upper()
         price = float(trade_data.get("p", 0.0))
         size = float(trade_data.get("q", 0.0))
         ts = int(trade_data.get("T", time.time() * 1000))
-        side = "buy" if trade_data.get("m", False) else "sell"
+        # m=True means buyer is maker, so taker/aggressor is seller
+        side = "sell" if trade_data.get("m", False) else "buy"
 
         self._last_event_ts = time.time()
         if self.on_tick_cb and price > 0:
@@ -170,14 +189,32 @@ class CoinDCXFeed:
             if resp.status == 200:
                 candles = await resp.json()
                 if isinstance(candles, list):
+                    now_ms = int(time.time() * 1000)
+                    interval_ms = _parse_interval_ms(interval)
+                    pair_norm = pair.upper()
+                    last_emitted = self._last_emitted_open_ts.get((pair_norm, interval), 0)
+
                     for c in candles:
                         if isinstance(c, dict):
+                            raw_time = int(c.get("time", 0))
+                            open_ts = raw_time * 1000 if raw_time < 1e11 else raw_time
+                            close_ts = open_ts + interval_ms - 1
+
+                            # Emit ONLY newly closed bars (P0-03, R4)
+                            is_closed = (open_ts + interval_ms) <= now_ms
+                            if not is_closed or open_ts <= last_emitted:
+                                continue
+
+                            self._last_emitted_open_ts[(pair_norm, interval)] = open_ts
+                            last_emitted = open_ts
+                            self._last_event_ts = time.time()
+
                             bar = Bar(
                                 venue="coindcx",
-                                symbol=pair.upper(),
+                                symbol=pair_norm,
                                 timeframe=interval,
-                                open_ts=int(c.get("time", 0)),
-                                close_ts=int(c.get("time", 0)) + 60000,
+                                open_ts=open_ts,
+                                close_ts=close_ts,
                                 open=float(c.get("open", 0.0)),
                                 high=float(c.get("high", 0.0)),
                                 low=float(c.get("low", 0.0)),
@@ -189,9 +226,91 @@ class CoinDCXFeed:
                             if self.on_bar_cb:
                                 await self.on_bar_cb(bar)
 
+    @fail_closed(default_return=None)
+    async def process_orderbook(self, pair: str, data: dict[str, Any]) -> None:
+        """Calculate top-of-book spread and 0.5% depth notional for CoinDCX pair."""
+        raw_bids = data.get("bids", [])
+        raw_asks = data.get("asks", [])
+        if not raw_bids or not raw_asks:
+            return
+
+        bids: list[tuple[float, float]] = []
+        if isinstance(raw_bids, dict):
+            bids = [(float(p), float(q)) for p, q in raw_bids.items()]
+        elif isinstance(raw_bids, list):
+            for item in raw_bids:
+                if isinstance(item, list) and len(item) >= 2:
+                    bids.append((float(item[0]), float(item[1])))
+                elif isinstance(item, dict):
+                    bids.append((float(item.get("price", 0.0)), float(item.get("quantity", 0.0))))
+
+        asks: list[tuple[float, float]] = []
+        if isinstance(raw_asks, dict):
+            asks = [(float(p), float(q)) for p, q in raw_asks.items()]
+        elif isinstance(raw_asks, list):
+            for item in raw_asks:
+                if isinstance(item, list) and len(item) >= 2:
+                    asks.append((float(item[0]), float(item[1])))
+                elif isinstance(item, dict):
+                    asks.append((float(item.get("price", 0.0)), float(item.get("quantity", 0.0))))
+
+        if not bids or not asks:
+            return
+
+        bids.sort(key=lambda x: x[0], reverse=True)
+        asks.sort(key=lambda x: x[0])
+
+        best_bid = bids[0][0]
+        best_ask = asks[0][0]
+        if best_bid <= 0 or best_ask <= 0:
+            return
+
+        mid = (best_bid + best_ask) / 2.0
+        spread_bps = ((best_ask - best_bid) / mid) * 10000.0
+
+        bid_boundary = mid * 0.995
+        ask_boundary = mid * 1.005
+        depth_05 = sum(p * q for p, q in bids if p >= bid_boundary) + \
+                   sum(p * q for p, q in asks if p <= ask_boundary)
+
+        now_ms = int(time.time() * 1000)
+        evt = DepthEvent(
+            ts=now_ms,
+            venue="coindcx",
+            sym=pair.upper(),
+            spread_bps=round(spread_bps, 2),
+            depth_05pct_notional=round(depth_05, 2),
+            best_bid=best_bid,
+            best_ask=best_ask,
+            mid=round(mid, 2),
+        )
+        if self.on_depth_cb:
+            await self.on_depth_cb(evt)
+
+    @fail_closed(default_return=None)
+    async def poll_rest_orderbook(self, pair: str) -> None:
+        """Poll orderbook snapshot from CoinDCX REST API."""
+        if time.time() < self._rate_limited_until:
+            return
+        session = await self._get_session()
+        url = f"{self.REST_URL}/market_data/orderbook"
+        params = {"pair": pair}
+        try:
+            async with session.get(url, params=params) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if isinstance(data, dict):
+                        await self.process_orderbook(pair, data)
+        except Exception as exc:
+            logger.debug(f"[COINDCX_FEED] Orderbook poll error for {pair}: {exc}")
+
     async def _execute_rest_poll(self) -> None:
         """Execute decoupled REST polling: tickers every interval, candles throttled."""
         await self.poll_rest_tickers()
+        for p in self.pairs:
+            if not self._running:
+                break
+            await self.poll_rest_orderbook(p)
         now = time.time()
         if now - self._last_candle_poll_ts >= self._candle_poll_interval:
             self._last_candle_poll_ts = now
@@ -226,6 +345,18 @@ class CoinDCXFeed:
                     )
                     if self.on_tick_cb:
                         await self.on_tick_cb(mock_tick)
+                    if self.on_depth_cb:
+                        mock_depth = DepthEvent(
+                            ts=now_ms,
+                            venue="coindcx",
+                            sym=p_upper,
+                            spread_bps=2.5,
+                            depth_05pct_notional=500000.0,
+                            best_bid=mock_px - 0.5,
+                            best_ask=mock_px + 0.5,
+                            mid=mock_px,
+                        )
+                        await self.on_depth_cb(mock_depth)
                 await asyncio.sleep(2.0)
             return
 
@@ -280,6 +411,9 @@ class CoinDCXFeed:
                                 ev = data.get("event")
                                 if ev == "trade":
                                     await self.process_trade(data.get("data", {}))
+                                elif ev in ("depth", "orderbook"):
+                                    c_pair = str(data.get("channel", "")).split("@")[0].upper()
+                                    await self.process_orderbook(c_pair, data.get("data", {}))
                                 elif ev == "candlestick":
                                     c_data = data.get("data", {})
                                     close_px = float(c_data.get("c", 0.0) or 0.0)

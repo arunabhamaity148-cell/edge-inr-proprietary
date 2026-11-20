@@ -70,6 +70,7 @@ def test_news_guard_disabled_bypasses_macro_blackout_and_structural_news(caplog)
         reason="Test high confidence setup",
         ev_net=25.0,
         hurdle=15.0,
+        is_futures=True,
     )
 
     # Context with active macro blackout and structural adverse news
@@ -116,6 +117,7 @@ def test_news_guard_enabled_enforces_macro_blackout():
         reason="Test high confidence setup",
         ev_net=25.0,
         hurdle=15.0,
+        is_futures=True,
     )
 
     # Both blackout (0.35) and adverse news (0.80) -> total penalty = 1.15 -> VETO
@@ -180,6 +182,7 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
         reason="BTC soft reject",
         ev_net=20.0,
         hurdle=15.0,
+        is_futures=True,
     )
     ctx_btc = GateContext(spread_bps=18.0)  # Spread penalty ~0.20 -> Score = 0.62
     dec_btc = engine.evaluate(cand_btc, ctx_btc)
@@ -208,6 +211,7 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
         reason="ETH fail closed",
         ev_net=20.0,
         hurdle=15.0,
+        is_futures=True,
     )
     ctx_eth = GateContext(spread_bps=None, depth_mult_05pct=None)
     dec_eth = engine.evaluate(cand_eth, ctx_eth)
@@ -238,6 +242,7 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
         reason="XRP soft reject",
         ev_net=20.0,
         hurdle=15.0,
+        is_futures=True,
     )
     ctx_xrp = GateContext(spread_bps=16.0)
     dec_xrp = engine.evaluate(cand_xrp, ctx_xrp)

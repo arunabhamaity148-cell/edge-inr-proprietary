@@ -124,6 +124,7 @@ class SweepFailScanner:
                     ),
                     inval=[f"1H close < {sl * 0.995:.0f}", "funding_z > 2.5 same dir"],
                     feature_vector=[rvol_val, body_range_ratio, fvg_size, atr_curr],
+                    is_futures=True,
                 )
 
         return None

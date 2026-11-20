@@ -104,6 +104,23 @@ class LiquidationEvent(msgspec.Struct, frozen=True):
     version: str = SCHEMA_VERSION
 
 
+class DepthEvent(msgspec.Struct, frozen=True):
+    """L2 Order Book Depth Event published on v2.depth.<venue>.<sym>.
+
+    Blueprint §1.2, §3.2. Provides spread and 0.5% depth notional for Gate G11.
+    """
+
+    ts: int  # UTC ms timestamp
+    venue: str  # "binance" | "coindcx"
+    sym: str  # canonical symbol e.g. "BTC_USDT"
+    spread_bps: float  # Top-of-book bid-ask spread in basis points
+    depth_05pct_notional: float  # Total cumulative bid+ask notional within 0.5% of mid
+    best_bid: float = 0.0
+    best_ask: float = 0.0
+    mid: float = 0.0
+    version: str = SCHEMA_VERSION
+
+
 class FuturesState(msgspec.Struct, frozen=True):
     """Combined atomic snapshot of perpetual futures market state."""
 
@@ -189,13 +206,13 @@ class Candidate(msgspec.Struct, frozen=True):
     ttl_s: int  # Signal time-to-live seconds (300s @15m, 900s @1h)
     max_hold_h: int  # Maximum holding time before time-stop exit
     reason: str  # Rationale summary
+    is_futures: bool  # Required: True for perpetual/futures, False for spot
     inval: list[str] = msgspec.field(default_factory=list)  # Invalidation rules
     feature_vector: list[float] = msgspec.field(default_factory=list)  # 64-float vector
     leverage: float = 1.0  # Effective futures leverage
     tier: str = "T2"  # Risk tier: "T1" | "T2" | "T3"
     ev_net: float = 0.0  # Carry and fee adjusted net expected value in bps
     hurdle: float = 0.0  # Minimum EV hurdle in bps
-    is_futures: bool = True
     quote_currency: str = "USDT"
     settle_currency: str = "USDT"
     contract_type: str = "perpetual"

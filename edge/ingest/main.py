@@ -13,7 +13,16 @@ except (ImportError, RuntimeError, AttributeError) as exc:
     _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import Bar, FundingEvent, Heartbeat, LiquidationEvent, MarkPriceEvent, OpenInterestEvent, Tick
+from edge.bus.schemas import (
+    Bar,
+    DepthEvent,
+    FundingEvent,
+    Heartbeat,
+    LiquidationEvent,
+    MarkPriceEvent,
+    OpenInterestEvent,
+    Tick,
+)
 from edge.bus.subjects import (
     SUBJECT_HEALTH_BEAT,
     SUBJECT_V2_FUNDING_PREFIX,
@@ -22,6 +31,7 @@ from edge.bus.subjects import (
     SUBJECT_V2_OI_PREFIX,
     SUBJECT_V2_TICK_PREFIX,
 )
+from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.ingest.binance import BinanceFeed
@@ -30,11 +40,9 @@ from edge.ingest.coindcx import CoinDCXFeed
 logger = setup_logger("edge.ingest")
 
 
-def _norm_sym(sym: str) -> str:
-    s = sym.upper().replace("/", "").replace("-", "")
-    if ":" in s:
-        s = s.split(":")[0]
-    return s.lower()
+def _norm_sym(sym: str, venue: str | None = None) -> str:
+    """Canonicalize symbol using InstrumentRegistry SSOT."""
+    return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
 
 
 async def main() -> None:
@@ -105,12 +113,11 @@ async def main() -> None:
             last_binance_ts = last_event_ts
         elif bar.venue == "coindcx":
             last_coindcx_ts = last_event_ts
-        norm = _norm_sym(bar.symbol)
+        norm = _norm_sym(bar.symbol, venue=bar.venue)
+        # R3 & P1-41 (P0-02): Single canonical v2 stream; remove duplicate edge.bar stream
         v2_subject = f"v2.bar.{bar.venue}.{norm}.{bar.timeframe}"
-        edge_subject = f"edge.bar.{bar.venue}.{norm}.{bar.timeframe}"
         try:
             await bus.publish(v2_subject, bar)
-            await bus.publish(edge_subject, bar)
         except Exception as exc:
             logger.debug(f"[INGEST] Failed to publish bar {v2_subject}: {exc}")
 
@@ -121,7 +128,7 @@ async def main() -> None:
             last_binance_ts = last_event_ts
         elif tick.venue == "coindcx":
             last_coindcx_ts = last_event_ts
-        norm = _norm_sym(tick.symbol)
+        norm = _norm_sym(tick.symbol, venue=tick.venue)
         v2_subject = f"{SUBJECT_V2_TICK_PREFIX}{tick.venue}.{norm}"
         try:
             await bus.publish(v2_subject, tick)
@@ -132,18 +139,32 @@ async def main() -> None:
         nonlocal last_event_ts, last_binance_ts
         last_event_ts = time.time()
         last_binance_ts = last_event_ts
-        norm = _norm_sym(mark.symbol)
+        norm = _norm_sym(mark.symbol, venue=mark.venue)
         subject = f"{SUBJECT_V2_MARK_PREFIX}{mark.venue}.{norm}"
         try:
             await bus.publish(subject, mark)
         except Exception as exc:
             logger.debug(f"[INGEST] Failed to publish mark {subject}: {exc}")
 
+    async def on_depth(depth: DepthEvent) -> None:
+        nonlocal last_event_ts, last_binance_ts, last_coindcx_ts
+        last_event_ts = time.time()
+        if depth.venue == "binance":
+            last_binance_ts = last_event_ts
+        elif depth.venue == "coindcx":
+            last_coindcx_ts = last_event_ts
+        norm = _norm_sym(depth.sym, venue=depth.venue)
+        subject = f"v2.depth.{depth.venue}.{norm}"
+        try:
+            await bus.publish(subject, depth)
+        except Exception as exc:
+            logger.debug(f"[INGEST] Failed to publish depth {subject}: {exc}")
+
     async def on_funding(fund: FundingEvent) -> None:
         nonlocal last_event_ts, last_binance_ts
         last_event_ts = time.time()
         last_binance_ts = last_event_ts
-        norm = _norm_sym(fund.symbol)
+        norm = _norm_sym(fund.symbol, venue=fund.venue)
         subject = f"{SUBJECT_V2_FUNDING_PREFIX}{fund.venue}.{norm}"
         try:
             await bus.publish(subject, fund)
@@ -154,7 +175,7 @@ async def main() -> None:
         nonlocal last_event_ts, last_binance_ts
         last_event_ts = time.time()
         last_binance_ts = last_event_ts
-        norm = _norm_sym(liq.symbol)
+        norm = _norm_sym(liq.symbol, venue=liq.venue)
         subject = f"{SUBJECT_V2_LIQ_PREFIX}{liq.venue}.{norm}"
         try:
             await bus.publish(subject, liq)
@@ -165,7 +186,7 @@ async def main() -> None:
         nonlocal last_event_ts, last_binance_ts
         last_event_ts = time.time()
         last_binance_ts = last_event_ts
-        norm = _norm_sym(oi.symbol)
+        norm = _norm_sym(oi.symbol, venue=oi.venue)
         subject = f"{SUBJECT_V2_OI_PREFIX}{oi.venue}.{norm}"
         try:
             await bus.publish(subject, oi)
@@ -182,6 +203,7 @@ async def main() -> None:
         on_funding_cb=on_funding,
         on_liq_cb=on_liq,
         on_oi_cb=on_oi,
+        on_depth_cb=on_depth,
         mock_mode=(cfg.env == "test"),
     )
 
@@ -190,6 +212,7 @@ async def main() -> None:
         pairs=coindcx_pairs,
         on_bar_cb=on_bar,
         on_tick_cb=on_tick,
+        on_depth_cb=on_depth,
         mock_mode=(cfg.env == "test"),
         rate_limit_hz=getattr(cfg.coindcx, "rate_limit_hz", 1.0),
     )

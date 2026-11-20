@@ -211,6 +211,7 @@ def test_veto_g01_funding_against_you():
         ttl_s=300,
         max_hold_h=12,
         reason="Test",
+        is_futures=True,
     )
 
     ctx = GateContext(funding_rate_ann=0.35)  # 35% funding against long!
@@ -243,6 +244,7 @@ def test_veto_g06_cascade_in_progress():
         ttl_s=300,
         max_hold_h=12,
         reason="Test",
+        is_futures=True,
     )
     ctx = GateContext(cascade_intensity=4.2)
     dec = engine.evaluate(c, ctx)
@@ -274,6 +276,7 @@ def test_veto_g07_liquidation_geometry():
         ttl_s=300,
         max_hold_h=12,
         reason="Test",
+        is_futures=True,
     )
     ctx = GateContext(liq_distance_sl_mult=5.5)  # Under 8.0x
     dec = engine.evaluate(c, ctx)
@@ -540,6 +543,7 @@ def test_veto_missing_data_triggers_fail_closed():
         reason="Test",
         ev_net=25.0,
         hurdle=15.0,
+        is_futures=True,
     )
 
     # 1. Uninitialized context must trigger VETO
@@ -582,6 +586,7 @@ def test_veto_sub_hurdle_and_missing_ev_rejection():
         reason="Test",
         ev_net=5.0,  # Below 15.0 bps hurdle!
         hurdle=15.0,
+        is_futures=True,
     )
     ctx = GateContext()
     dec = engine.evaluate(cand_sub_hurdle, ctx)
@@ -1352,6 +1357,7 @@ def test_soft_veto_firing_with_minor_spread_penalty():
         reason="High edge setup",
         ev_net=30.0,
         hurdle=15.0,
+        is_futures=True,
     )
 
     # Spread is 15.2 bps (slightly above 15.0 soft threshold -> minor penalty ~0.204)
@@ -1400,6 +1406,7 @@ def test_soft_veto_firing_threshold_and_tiers():
         reason="Probabilistic candidate",
         ev_net=25.0,
         hurdle=15.0,
+        is_futures=True,
     )
     ctx_pass = GateContext(spread_bps=15.2)  # penalty = 0.20 + 0.30 * (0.2/7.5) = 0.208 -> Final = 0.772 >= 0.75
     dec_pass = engine.evaluate(cand_pass, ctx_pass)
@@ -1430,6 +1437,7 @@ def test_soft_veto_firing_threshold_and_tiers():
         reason="Sub-threshold candidate",
         ev_net=25.0,
         hurdle=15.0,
+        is_futures=True,
     )
     GateContext(funding_rate_ann=0.20)  # Funding penalty ~0.10 -> 0.85 - 0.10 = 0.75? Let's use 0.25 -> penalty 0.20 -> 0.65
     dec_veto = engine.evaluate(cand_veto, GateContext(spread_bps=18.0))
@@ -1464,6 +1472,7 @@ def test_soft_veto_extreme_spread_hard_veto():
         reason="Extreme spread test",
         ev_net=50.0,
         hurdle=15.0,
+        is_futures=True,
     )
 
     # 45 bps is > 2.5x of 15 bps max_spread_bps -> Penalty = 1.0 (Hard Veto)
@@ -1676,6 +1685,7 @@ async def test_soft_reject_logging_and_vetolog_display(tmp_path):
         reason="Soft reject candidate",
         ev_net=20.0,
         hurdle=15.0,
+        is_futures=False,
     )
     ctx = GateContext(spread_bps=17.5)  # Spread penalty ~0.20
     dec = engine.evaluate(cand, ctx)

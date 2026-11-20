@@ -289,6 +289,7 @@ async def test_task4_emergency_killswitch_wiring():
         ttl_s=300,
         max_hold_h=12,
         reason="Test",
+        is_futures=True,
     )
     await veto_svc.on_candidate_msg(encode(cand))
     assert mock_bus.publish.called

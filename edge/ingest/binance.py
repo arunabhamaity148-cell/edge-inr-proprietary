@@ -24,7 +24,7 @@ from typing import Any
 
 import websockets
 
-from edge.bus.schemas import Bar, FundingEvent, LiquidationEvent, MarkPriceEvent, OpenInterestEvent, Tick
+from edge.bus.schemas import Bar, DepthEvent, FundingEvent, LiquidationEvent, MarkPriceEvent, OpenInterestEvent, Tick
 from edge.common.errors import fail_closed
 
 logger = logging.getLogger("edge.ingest.binance")
@@ -47,6 +47,7 @@ class BinanceFeed:
         on_funding_cb: Callable[[FundingEvent], Coroutine[Any, Any, None]] | None = None,
         on_liq_cb: Callable[[LiquidationEvent], Coroutine[Any, Any, None]] | None = None,
         on_oi_cb: Callable[[OpenInterestEvent], Coroutine[Any, Any, None]] | None = None,
+        on_depth_cb: Callable[[DepthEvent], Coroutine[Any, Any, None]] | None = None,
         mock_mode: bool = False,
     ):
         raw_symbols = [symbols] if isinstance(symbols, str) else symbols
@@ -61,9 +62,11 @@ class BinanceFeed:
         self.on_funding_cb = on_funding_cb
         self.on_liq_cb = on_liq_cb
         self.on_oi_cb = on_oi_cb
+        self.on_depth_cb = on_depth_cb
         self.mock_mode = mock_mode
 
-        # Sequence gap detection and cooldown
+        # Real-time state cache for mark prices and sequence gap detection
+        self._latest_mark_price: dict[str, float] = {}
         self._last_u: dict[str, int] = {}
         self._stale_until: float = 0.0
         self._running: bool = False
@@ -134,12 +137,13 @@ class BinanceFeed:
             if self.on_bar_cb:
                 await self.on_bar_cb(bar)
 
-        # 2. Depth Update Event (Sequence Gap Check with 60s Cooldown)
+        # 2. Depth Update Event (Sequence Gap Check with 60s Cooldown + L2 Depth)
         elif event_type == "depthUpdate":
             sym = str(data.get("s", "")).upper()
             stream_key = f"{sym}_depth"
             u = int(data.get("u", 0))  # Final update ID in event
             pu = int(data.get("pu", 0))  # Previous final update ID
+            ts = int(data.get("E", time.time() * 1000))
 
             last_u = self._last_u.get(stream_key)
             if last_u is not None and pu != last_u:
@@ -151,6 +155,36 @@ class BinanceFeed:
 
             self._last_u[stream_key] = u
 
+            bids = data.get("b", [])
+            asks = data.get("a", [])
+            if self.on_depth_cb and bids and asks:
+                try:
+                    best_bid = float(bids[0][0])
+                    best_ask = float(asks[0][0])
+                    if best_bid > 0 and best_ask > 0:
+                        mid = (best_bid + best_ask) / 2.0
+                        spread_bps = ((best_ask - best_bid) / mid) * 10000.0
+
+                        # Calculate 0.5% cumulative notional within mid
+                        bid_boundary = mid * 0.995
+                        ask_boundary = mid * 1.005
+                        depth_05 = sum(float(p) * float(q) for p, q in bids if float(p) >= bid_boundary) + \
+                                   sum(float(p) * float(q) for p, q in asks if float(p) <= ask_boundary)
+
+                        depth_evt = DepthEvent(
+                            ts=ts,
+                            venue="binance",
+                            sym=sym,
+                            spread_bps=round(spread_bps, 2),
+                            depth_05pct_notional=round(depth_05, 2),
+                            best_bid=best_bid,
+                            best_ask=best_ask,
+                            mid=round(mid, 2),
+                        )
+                        await self.on_depth_cb(depth_evt)
+                except Exception as depth_err:
+                    logger.debug(f"[BINANCE_DEPTH] Calculation error on {sym}: {depth_err}")
+
         # 3. Mark Price Event (Extract mark price, index price, funding rate)
         elif event_type == "markPriceUpdate":
             sym = str(data.get("s", "BTCUSDT")).upper()
@@ -159,6 +193,9 @@ class BinanceFeed:
             index_price = float(data.get("i", mark_price))
             funding_rate = float(data.get("r", 0.0))
             next_funding_ts = int(data.get("T", ts + 28800000))
+
+            if mark_price > 0:
+                self._latest_mark_price[sym] = mark_price
 
             if self.on_tick_cb:
                 tick = Tick(
@@ -183,7 +220,8 @@ class BinanceFeed:
                 )
                 await self.on_mark_cb(mark_event)
 
-            if self.on_funding_cb and funding_rate != 0.0:
+            # P1-11: Funding rate CAN be 0.0 (a legitimate market state). Do not drop when 0.0.
+            if self.on_funding_cb and funding_rate is not None:
                 ann_rate = funding_rate * 3.0 * 365.0
                 fund_event = FundingEvent(
                     venue="binance",
@@ -274,11 +312,13 @@ class BinanceFeed:
             if self.mock_mode:
                 for sym in self.symbols:
                     if self.on_oi_cb:
+                        raw_sym = sym.upper()
+                        mark_px = self._latest_mark_price.get(raw_sym, 65000.0)
                         evt = OpenInterestEvent(
                             venue="binance",
-                            symbol=sym.upper(),
+                            symbol=raw_sym,
                             open_interest=85000.0,
-                            open_interest_value=85000.0 * 65000.0,
+                            open_interest_value=85000.0 * mark_px,
                             ts=now_ms,
                         )
                         await self.on_oi_cb(evt)
@@ -299,11 +339,26 @@ class BinanceFeed:
                                     oi_val = float(data.get("openInterest", 0.0))
                                     oi_ts = int(data.get("time", now_ms))
                                     if self.on_oi_cb and oi_val > 0:
+                                        mark_px = self._latest_mark_price.get(raw_sym, 0.0)
+                                        if mark_px <= 0.0:
+                                            try:
+                                                async with session.get(
+                                                    f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={raw_sym}"
+                                                ) as p_resp:
+                                                    if p_resp.status == 200:
+                                                        p_data = await p_resp.json()
+                                                        mark_px = float(p_data.get("markPrice", 0.0))
+                                                        if mark_px > 0:
+                                                            self._latest_mark_price[raw_sym] = mark_px
+                                            except Exception as p_err:
+                                                _ = p_err
+
+                                        oi_notional = oi_val * mark_px if mark_px > 0.0 else 0.0
                                         evt = OpenInterestEvent(
                                             venue="binance",
                                             symbol=raw_sym,
                                             open_interest=oi_val,
-                                            open_interest_value=oi_val * 65000.0,
+                                            open_interest_value=oi_notional,
                                             ts=oi_ts,
                                         )
                                         await self.on_oi_cb(evt)
@@ -341,6 +396,18 @@ class BinanceFeed:
                         )
                         if self.on_bar_cb:
                             await self.on_bar_cb(mock_bar)
+                        if self.on_depth_cb:
+                            mock_depth = DepthEvent(
+                                ts=now_ms,
+                                venue="binance",
+                                sym=sym.upper(),
+                                spread_bps=1.5,
+                                depth_05pct_notional=1200000.0,
+                                best_bid=65095.0,
+                                best_ask=65105.0,
+                                mid=65100.0,
+                            )
+                            await self.on_depth_cb(mock_depth)
                     await asyncio.sleep(1.0)
             finally:
                 oi_task.cancel()

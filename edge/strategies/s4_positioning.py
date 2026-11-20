@@ -86,6 +86,7 @@ class PositioningFadeScanner:
                 ),
                 inval=["funding_z < 0.5", f"1H close > {sl:.0f}"],
                 feature_vector=[funding_z, delta_oi_4h_pct, atr_1h],
+                is_futures=True,
             )
 
         # LONG FADE: Shorts are hyper-crowded (funding_z <= -2.0, OI rising, price sweeping low and bouncing)
@@ -131,6 +132,7 @@ class PositioningFadeScanner:
                 ),
                 inval=["funding_z > -0.5", f"1H close < {sl:.0f}"],
                 feature_vector=[funding_z, delta_oi_4h_pct, atr_1h],
+                is_futures=True,
             )
 
         return None
