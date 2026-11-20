@@ -147,6 +147,14 @@ class VetoEngine:
             penalties["SANITY_GEOMETRY_SHORT_SL_BELOW_ENTRY"] = 1.0
             reasons.append("VETO_INVALID_GEOMETRY_SHORT_SL_BELOW_ENTRY")
 
+        # Signal TTL / Expiry Guard (P1-54)
+        if candidate.ts > 1_000_000_000_000 and candidate.ttl_s > 0:
+            now_ms = int(time.time() * 1000)
+            signal_age_s = (now_ms - candidate.ts) / 1000.0
+            if signal_age_s > candidate.ttl_s:
+                penalties["VETO_SIGNAL_EXPIRED"] = 1.0
+                reasons.append(f"VETO_SIGNAL_EXPIRED_{signal_age_s:.1f}S_GT_TTL_{candidate.ttl_s}S")
+
         # ====================================================
         # FAIL-CLOSED MISSING DATA GATES (P = 1.0)
         # ====================================================
@@ -476,6 +484,10 @@ class VetoEngine:
             hasher.update(r.encode())
         veto_hash = hasher.hexdigest()[:16]
 
+        approved_notional = round(candidate.notional_inr * size_multiplier, 2)
+        approved_risk_pct = round(candidate.risk_pct * size_multiplier, 6)
+        news_clearance = "PASS" if not self.news_guard_enabled else ("BLOCKED" if ctx.has_structural_adverse_news else "PASS")
+
         return VetoDecision(
             sig_id=candidate.sig_id,
             ts=now_ms,
@@ -488,7 +500,9 @@ class VetoEngine:
             penalties=penalties,
             veto_reasons=reasons,
             veto_hash=veto_hash,
-            news_clearance_id="PASS" if (not self.news_guard_enabled or not ctx.has_structural_adverse_news) else "BLOCKED",
+            news_clearance_id=news_clearance,
             candidate=candidate,
             size_multiplier=size_multiplier,
+            approved_notional=approved_notional,
+            approved_risk_pct=approved_risk_pct,
         )

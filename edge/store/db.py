@@ -3,16 +3,24 @@
 Blueprint §1.7:
 - aiosqlite asynchronous database access.
 - WAL mode, NORMAL synchronous, 128 MB mmap, 8 MB cache.
-- Complete schema migration for signals, fills, veto_log, news_events, metrics, calib, and config.
+- Centralized async connection factory applying busy_timeout=5000 and synchronous=NORMAL on every connection.
+- Complete schema migration for signals, fills, veto_log, news_events, metrics, calib, config, pnl_ledger, risk_state.
+- Tracker is sole writer on signals (INSERT ... ON CONFLICT DO NOTHING + explicit updates).
 """
+
+from __future__ import annotations
 
 import json
 import logging
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiosqlite
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 logger = logging.getLogger("edge.store.db")
 
@@ -22,6 +30,7 @@ PRAGMA synchronous=NORMAL;
 PRAGMA cache_size=-8000;
 PRAGMA mmap_size=134217728;
 PRAGMA busy_timeout=5000;
+PRAGMA foreign_keys=ON;
 
 CREATE TABLE IF NOT EXISTS signals (
     sig_id TEXT PRIMARY KEY,
@@ -33,11 +42,15 @@ CREATE TABLE IF NOT EXISTS signals (
     entry_lo REAL NOT NULL,
     entry_hi REAL NOT NULL,
     sl REAL NOT NULL,
+    initial_sl REAL,
+    entry_price REAL,
     tp1 REAL,
     tp2 REAL,
     tp3 REAL,
-    r_multiple REAL,
+    r_multiple REAL DEFAULT 0.0,
     size_pct REAL,
+    approved_notional REAL,
+    approved_risk_pct REAL,
     conf_raw REAL,
     conf_cal REAL,
     conf_final REAL,
@@ -45,7 +58,7 @@ CREATE TABLE IF NOT EXISTS signals (
     veto_hash TEXT,
     news_clearance_id TEXT,
     ttl_s INTEGER,
-    state TEXT,
+    state TEXT DEFAULT 'PENDING',
     created_at INTEGER
 );
 
@@ -123,7 +136,50 @@ CREATE TABLE IF NOT EXISTS trade_transitions (
     message TEXT,
     ts INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pnl_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    sig_id TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    entry_px REAL NOT NULL,
+    exit_px REAL NOT NULL,
+    qty REAL NOT NULL,
+    gross_pnl_usd REAL NOT NULL,
+    fee_usd REAL DEFAULT 0.0,
+    funding_usd REAL DEFAULT 0.0,
+    net_pnl_usd REAL NOT NULL,
+    net_pnl_pct REAL NOT NULL,
+    r_multiple REAL NOT NULL,
+    date_utc TEXT NOT NULL,
+    week_utc TEXT NOT NULL,
+    month_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS risk_state (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 """
+
+
+@asynccontextmanager
+async def get_db_connection(db_path: str | Path) -> AsyncIterator[aiosqlite.Connection]:
+    """Centralized async SQLite connection factory (R20, P1-40).
+
+    Applies WAL mode, busy_timeout=5000ms, synchronous=NORMAL, and foreign_keys=ON on EVERY connection.
+    Eliminates SQLITE_BUSY across processes and ensures low-latency async operation.
+    """
+    path = Path(db_path)
+    async with aiosqlite.connect(path) as conn:
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA synchronous=NORMAL;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        yield conn
 
 
 class Database:
@@ -138,37 +194,63 @@ class Database:
             self.db_path = Path("data/edge.db")
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
+    @asynccontextmanager
+    async def connect(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Provide a connection from the centralized factory."""
+        async with get_db_connection(self.db_path) as conn:
+            yield conn
+
     async def init_schema(self) -> None:
-        """Initialize SQLite tables and performance PRAGMAs."""
-        async with aiosqlite.connect(self.db_path) as db:
+        """Initialize SQLite tables and performance PRAGMAs with safe column migrations."""
+        async with self.connect() as db:
             await db.executescript(SCHEMA_SQL)
             # Automatic schema migration for existing databases
-            try:
-                await db.execute("ALTER TABLE metrics ADD COLUMN tick_rate REAL DEFAULT 0.0;")
-            except Exception as exc:
-                logger.debug(f"[DB] Migration notice: {exc}")
+            migrations = [
+                "ALTER TABLE metrics ADD COLUMN tick_rate REAL DEFAULT 0.0;",
+                "ALTER TABLE signals ADD COLUMN initial_sl REAL;",
+                "ALTER TABLE signals ADD COLUMN entry_price REAL;",
+                "ALTER TABLE signals ADD COLUMN approved_notional REAL;",
+                "ALTER TABLE signals ADD COLUMN approved_risk_pct REAL;",
+            ]
+            for mig in migrations:
+                try:
+                    await db.execute(mig)
+                except Exception as exc:
+                    logger.debug(f"[DB] Migration notice: {exc}")
             await db.commit()
             logger.info(f"[DB] Initialized schema at {self.db_path}")
 
     async def init_db(self) -> None:
-        """Alias for init_schema to ensure all tables including calib exist."""
+        """Alias for init_schema to ensure all tables exist."""
         await self.init_schema()
 
     async def insert_signal(self, sig: dict[str, Any]) -> None:
-        """Insert or replace candidate/fired signal."""
+        """Insert candidate signal on conflict do nothing (Tracker is sole writer on signals)."""
         sql = """
-        INSERT OR REPLACE INTO signals (
+        INSERT INTO signals (
             sig_id, ts_utc, venue, pair, dir, strat_id, entry_lo, entry_hi, sl,
-            tp1, tp2, tp3, r_multiple, size_pct, conf_raw, conf_cal, conf_final,
+            initial_sl, entry_price, tp1, tp2, tp3, r_multiple, size_pct,
+            approved_notional, approved_risk_pct, conf_raw, conf_cal, conf_final,
             sub_scores, veto_hash, news_clearance_id, ttl_s, state, created_at
         ) VALUES (
             :sig_id, :ts_utc, :venue, :pair, :dir, :strat_id, :entry_lo, :entry_hi, :sl,
-            :tp1, :tp2, :tp3, :r_multiple, :size_pct, :conf_raw, :conf_cal, :conf_final,
+            :initial_sl, :entry_price, :tp1, :tp2, :tp3, :r_multiple, :size_pct,
+            :approved_notional, :approved_risk_pct, :conf_raw, :conf_cal, :conf_final,
             :sub_scores, :veto_hash, :news_clearance_id, :ttl_s, :state, :created_at
-        );
+        )
+        ON CONFLICT(sig_id) DO NOTHING;
         """
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(sql, sig)
+        params = dict(sig)
+        params.setdefault("initial_sl", params.get("sl", 0.0))
+        entry_mid = (params.get("entry_lo", 0.0) + params.get("entry_hi", 0.0)) / 2.0
+        params.setdefault("entry_price", entry_mid)
+        params.setdefault("approved_notional", params.get("notional_inr", 0.0))
+        params.setdefault("approved_risk_pct", params.get("size_pct", 0.0))
+        params.setdefault("r_multiple", 0.0)
+        params.setdefault("state", "PENDING")
+
+        async with self.connect() as db:
+            await db.execute(sql, params)
             await db.commit()
 
     async def insert_fill(
@@ -183,7 +265,7 @@ class Database:
     ) -> None:
         """Insert execution fill record."""
         sql = "INSERT INTO fills (sig_id, side, px, qty, fee, slip_bps, ts) VALUES (?, ?, ?, ?, ?, ?, ?);"
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             await db.execute(sql, (sig_id, side, px, qty, fee, slip_bps, ts))
             await db.commit()
 
@@ -203,7 +285,7 @@ class Database:
         INSERT OR REPLACE INTO metrics (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, conf_hist, tick_rate)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?);
         """
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             try:
                 await db.execute(
                     sql,
@@ -233,20 +315,33 @@ class Database:
             sql = "UPDATE signals SET state = ? WHERE sig_id = ?;"
             params = (state, sig_id)
 
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             await db.execute(sql, params)
+            await db.commit()
+
+    async def update_signal_fill(
+        self,
+        sig_id: str,
+        entry_price: float,
+        state: str = "ACTIVE",
+    ) -> None:
+        """Record fill price and transition signal from PENDING to ACTIVE state."""
+        sql = "UPDATE signals SET state = ?, entry_price = ? WHERE sig_id = ?;"
+        async with self.connect() as db:
+            await db.execute(sql, (state, entry_price, sig_id))
             await db.commit()
 
     async def get_active_signals(self) -> list[dict[str, Any]]:
         """Fetch all signals currently in non-terminal tracked states."""
         sql = """
         SELECT sig_id, ts_utc, venue, pair, dir, strat_id, entry_lo, entry_hi,
-               sl, tp1, tp2, tp3, r_multiple, size_pct, ttl_s, state, created_at
+               sl, initial_sl, entry_price, tp1, tp2, tp3, r_multiple, size_pct,
+               approved_notional, approved_risk_pct, ttl_s, state, created_at
         FROM signals
-        WHERE state IN ('ACTIVE', 'TP1_HIT', 'TP2_HIT')
+        WHERE state IN ('PENDING', 'ACTIVE', 'TP1_HIT', 'TP2_HIT')
         ORDER BY created_at ASC;
         """
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(sql) as cursor:
                 rows = await cursor.fetchall()
@@ -255,11 +350,27 @@ class Database:
     async def get_signal(self, sig_id: str) -> dict[str, Any] | None:
         """Fetch a specific signal by ID."""
         sql = "SELECT * FROM signals WHERE sig_id = ?;"
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(sql, (sig_id,)) as cursor:
                 row = await cursor.fetchone()
                 return dict(row) if row else None
+
+    async def get_config(self, key: str, default: str | None = None) -> str | None:
+        """Fetch key from config table."""
+        sql = "SELECT v FROM config WHERE k = ?;"
+        async with self.connect() as db:
+            async with db.execute(sql, (key,)) as cursor:
+                row = await cursor.fetchone()
+                return str(row[0]) if row else default
+
+    async def set_config(self, key: str, value: str) -> None:
+        """Set key-value in config table."""
+        sql = "INSERT OR REPLACE INTO config (k, v, updated_at) VALUES (?, ?, ?);"
+        now_ms = int(time.time() * 1000)
+        async with self.connect() as db:
+            await db.execute(sql, (key, value, now_ms))
+            await db.commit()
 
     async def insert_transition(
         self,
@@ -277,7 +388,7 @@ class Database:
         INSERT INTO trade_transitions (sig_id, prev_state, new_state, price, sl, r_multiple, message, ts)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?);
         """
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             await db.execute(sql, (sig_id, prev_state, new_state, price, sl, r_multiple, message, ts))
             await db.commit()
 
@@ -296,14 +407,14 @@ class Database:
         INSERT INTO calib (score_bucket, total_trades, wins, losses, calibrated_probability, updated_at)
         VALUES (?, ?, ?, ?, ?, ?);
         """
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             await db.execute(sql, (score_bucket, total_trades, wins, losses, calibrated_probability, ts))
             await db.commit()
 
     async def get_calib_data(self) -> list[dict[str, Any]]:
         """Fetch all calibration bucket rows."""
         sql = "SELECT id, score_bucket, total_trades, wins, losses, calibrated_probability, updated_at FROM calib ORDER BY id ASC;"
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(sql) as cursor:
                 rows = await cursor.fetchall()

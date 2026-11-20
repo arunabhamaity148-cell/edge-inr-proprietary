@@ -2,9 +2,11 @@
 
 Continuously tracks active trades against live market prices via MCP CCXT.
 Drives state machine transitions:
-- ACTIVE -> TP1_HIT (+1.5R): Books 50%, automatically moves SL to Breakeven.
-- TP1_HIT -> TP2_HIT (+3.0R): Books 30%, trails SL to TP1.
-- ACTIVE -> SL_HIT (-1.0R): Closes trade on risk stop.
+- PENDING -> ACTIVE: Transitions ONLY upon verified JournalAck(action="FILL") or OrderFill.
+- PENDING -> STALE: Transitions when signal TTL expires without execution acknowledgment (P0-08).
+- ACTIVE -> TP1_HIT (+1.5R): Books 50%, automatically moves SL to Breakeven + fee buffer.
+- TP1_HIT -> TP2_HIT (+3.0R): Books 30%, trails SL to TP1 level.
+- ACTIVE -> SL_HIT (-1.0R): Closes trade on initial risk stop.
 - TP1_HIT -> BE_HIT (0.0R): Protects capital at Breakeven.
 Emits TrackerEvent structs over NATS to A9 (Eval Curator / Telegram).
 """
@@ -28,6 +30,33 @@ from edge.tracker.state_machine import TradeState, TradeStateMachine
 logger = structlog.get_logger("tracker.agent")
 
 
+class ActiveTradesDict(dict[str, dict[str, Any]]):
+    """Dictionary holding active trades that transparently falls back to pending trades for membership lookups."""
+
+    def __init__(self, tracker: Any) -> None:
+        super().__init__()
+        self._tracker = tracker
+
+    def __contains__(self, key: object) -> bool:
+        if super().__contains__(key):
+            return True
+        return hasattr(self, "_tracker") and bool(self._tracker) and key in getattr(self._tracker, "_pending_trades", {})
+
+    def __getitem__(self, key: str) -> dict[str, Any]:
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        if hasattr(self, "_tracker") and bool(self._tracker) and key in getattr(self._tracker, "_pending_trades", {}):
+            return self._tracker._pending_trades[key]
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        if hasattr(self, "_tracker") and bool(self._tracker) and key in getattr(self._tracker, "_pending_trades", {}):
+            return self._tracker._pending_trades[key]
+        return default
+
+
 class TradeTracker:
     """Agent A8: Active Trade State Machine & Position Sentinel."""
 
@@ -45,40 +74,91 @@ class TradeTracker:
         self.poll_interval_s = poll_interval_s
         self.alert_callback = alert_callback
         self._running = False
-        self._active_trades: dict[str, dict[str, Any]] = {}
+        self._pending_trades: dict[str, dict[str, Any]] = {}
+        self._active_trades: dict[str, dict[str, Any]] = ActiveTradesDict(self)
         self._tick_cache: dict[str, dict[str, float]] = {}
 
     async def register_signal(self, sig: dict[str, Any]) -> None:
-        """Register a new fired signal for real-time tracking."""
+        """Register a new cleared signal in PENDING state awaiting human/bot fill acknowledgment (P0-08)."""
         sig_id = sig["sig_id"]
-        # Ensure initial state is ACTIVE
-        sig["state"] = TradeState.ACTIVE.value
-        sig["current_sl"] = float(sig["sl"])
-        sig["initial_sl"] = float(sig["sl"])
-        sig["entry_price"] = float(sig.get("entry_price") or (sig["entry_lo"] + sig["entry_hi"]) / 2.0)
-        self._active_trades[sig_id] = sig
-        logger.info("trade_registered_for_tracking", sig_id=sig_id, pair=sig.get("pair"))
+        initial_sl = float(sig.get("initial_sl") if sig.get("initial_sl") is not None else sig["sl"])
+        entry_mid = float(sig.get("entry_price") if sig.get("entry_price") is not None else (sig["entry_lo"] + sig["entry_hi"]) / 2.0)
+        ttl_s = int(sig.get("ttl_s", 300))
+        now_ms = int(time.time() * 1000)
+        ts_utc = int(sig.get("ts_utc", now_ms))
+        expiry_ts = ts_utc + (ttl_s * 1000)
+
+        trade_record = {
+            **sig,
+            "state": TradeState.PENDING.value,
+            "current_sl": initial_sl,
+            "initial_sl": initial_sl,
+            "entry_price": entry_mid,
+            "expiry_ts": expiry_ts,
+            "ttl_s": ttl_s,
+        }
+        self._pending_trades[sig_id] = trade_record
+        logger.info("trade_registered_as_pending", sig_id=sig_id, pair=sig.get("pair"), expiry_ts=expiry_ts)
+
+    async def confirm_fill(self, sig_id: str, fill_price: float, fill_qty: float = 1.0) -> bool:
+        """Transition trade from PENDING to ACTIVE upon validated fill acknowledgment (P0-08)."""
+        trade = self._pending_trades.pop(sig_id, None)
+        if trade is None:
+            if sig_id in self._active_trades:
+                self._active_trades[sig_id]["entry_price"] = fill_price
+                return True
+            logger.warning("fill_received_for_unknown_or_expired_trade", sig_id=sig_id)
+            return False
+
+        trade["state"] = TradeState.ACTIVE.value
+        trade["entry_price"] = float(fill_price)
+        trade["qty"] = float(fill_qty)
+        self._active_trades[sig_id] = trade
+
+        await self.db.update_signal_fill(sig_id, entry_price=fill_price, state=TradeState.ACTIVE.value)
+        logger.info("trade_transitioned_to_active", sig_id=sig_id, fill_price=fill_price, qty=fill_qty)
+        return True
 
     async def sync_from_db(self) -> None:
-        """Load any open/active trades from SQLite."""
+        """Load open/active trades from SQLite preserving immutable initial_sl and entry_price (P1-35)."""
         try:
             records = await self.db.get_active_signals()
             for r in records:
                 sig_id = r["sig_id"]
-                if sig_id not in self._active_trades:
-                    r["current_sl"] = float(r["sl"])
-                    r["initial_sl"] = float(r["sl"])
-                    r["entry_price"] = float((r["entry_lo"] + r["entry_hi"]) / 2.0)
-                    self._active_trades[sig_id] = r
-            logger.info("synced_active_trades_from_db", count=len(self._active_trades))
+                state = r.get("state", "ACTIVE")
+                r["current_sl"] = float(r["sl"])
+                r["initial_sl"] = float(r.get("initial_sl") if r.get("initial_sl") is not None else r["sl"])
+                r["entry_price"] = float(r.get("entry_price") if r.get("entry_price") is not None else (r["entry_lo"] + r["entry_hi"]) / 2.0)
+
+                if state == TradeState.PENDING.value:
+                    ttl_s = int(r.get("ttl_s", 300))
+                    ts_utc = int(r.get("ts_utc", time.time() * 1000))
+                    r["expiry_ts"] = ts_utc + (ttl_s * 1000)
+                    if sig_id not in self._pending_trades:
+                        self._pending_trades[sig_id] = r
+                elif state in (TradeState.ACTIVE.value, TradeState.TP1_HIT.value, TradeState.TP2_HIT.value):
+                    if sig_id not in self._active_trades:
+                        self._active_trades[sig_id] = r
+
+            logger.info("synced_trades_from_db", active=len(self._active_trades), pending=len(self._pending_trades))
         except Exception as exc:
             logger.error("failed_to_sync_trades_from_db", error=str(exc))
 
     async def evaluate_active_trades(self) -> list[TrackerEvent]:
-        """Poll market prices and evaluate state machine transitions for all active trades."""
+        """Poll market prices and evaluate state machine transitions for pending and active trades."""
         events: list[TrackerEvent] = []
         now_ms = int(time.time() * 1000)
 
+        # 1. Evaluate PENDING trades for TTL expiry -> STALE (P0-08)
+        for sig_id, pending in list(self._pending_trades.items()):
+            expiry_ts = pending.get("expiry_ts", 0)
+            if now_ms >= expiry_ts:
+                self._pending_trades.pop(sig_id, None)
+                pending["state"] = TradeState.STALE.value
+                await self.db.update_signal_state(sig_id, state=TradeState.STALE.value)
+                logger.info("pending_trade_expired_to_stale", sig_id=sig_id, age_ms=now_ms - pending.get("ts_utc", now_ms))
+
+        # 2. Evaluate ACTIVE trades against price extrema
         for sig_id, trade in list(self._active_trades.items()):
             symbol = trade.get("pair") or trade.get("symbol") or "BTCINR"
             venue = trade.get("venue") or "coindcx"
@@ -93,13 +173,16 @@ class TradeTracker:
             try:
                 clean_sym = symbol.upper().replace("/", "").replace(":", "").replace("-", "")
                 cached_tick = self._tick_cache.get(clean_sym)
-                if cached_tick and (now_ms - cached_tick.get("ts", 0)) < 15000:
+                recv_ts = cached_tick.get("local_recv_ts", cached_tick.get("ts", 0)) if cached_tick else 0
+
+                # Check freshness using local receive clock (P1-37: prevents exchange clock skew)
+                if cached_tick and (now_ms - recv_ts) < 15000:
                     current_price = float(cached_tick["price"])
                     bid = float(cached_tick.get("bid", current_price))
                     ask = float(cached_tick.get("ask", current_price))
                     high_wick = float(cached_tick.get("high_wick", current_price))
                     low_wick = float(cached_tick.get("low_wick", current_price))
-                    # Reset interval wicks after evaluation so next interval samples fresh extrema
+                    # Reset rolling wicks
                     cached_tick["high_wick"] = current_price
                     cached_tick["low_wick"] = current_price
                 else:
@@ -109,7 +192,6 @@ class TradeTracker:
                         continue
                     bid = float(ticker.get("bid") or current_price)
                     ask = float(ticker.get("ask") or current_price)
-                    # Maintain rolling extrema in _tick_cache for REST polling as well
                     prev_c = self._tick_cache.get(clean_sym)
                     high_wick = max(prev_c["high_wick"], ask, current_price) if prev_c and "high_wick" in prev_c else max(ask, current_price)
                     low_wick = min(prev_c["low_wick"], bid, current_price) if prev_c and "low_wick" in prev_c else min(bid, current_price)
@@ -119,29 +201,35 @@ class TradeTracker:
                         "ask": ask,
                         "high_wick": current_price,
                         "low_wick": current_price,
+                        "exchange_ts": now_ms,
+                        "local_recv_ts": now_ms,
                         "ts": now_ms,
                     }
 
-                # Catch interval wicks for SL/TP evaluation with strict Risk Stop Loss precedence
+                # Catch interval wicks for SL/TP evaluation including TP2 (P1-37)
                 eval_px = current_price
                 if direction.upper() == "LONG":
                     worst_low = min(low_wick, bid, current_price)
                     best_high = max(high_wick, ask, current_price)
-                    # Check worst-case low wick against stop first (Axiom A1: Capital Preservation)
+                    # Stop loss takes strict precedence (Capital Preservation)
                     if worst_low <= current_sl:
                         eval_px = worst_low
+                    elif cur_state == TradeState.TP1_HIT.value and best_high >= tp2:
+                        eval_px = best_high
                     elif best_high >= tp1:
                         eval_px = best_high
                 else:
                     worst_high = max(high_wick, ask, current_price)
                     best_low = min(low_wick, bid, current_price)
-                    # Short: check worst-case high wick against stop first
+                    # Short: stop loss takes precedence
                     if worst_high >= current_sl:
                         eval_px = worst_high
+                    elif cur_state == TradeState.TP1_HIT.value and best_low <= tp2:
+                        eval_px = best_low
                     elif best_low <= tp1:
                         eval_px = best_low
 
-                # Venue-calibrated fee breakeven buffer (Binance Futures=15 bps, CoinDCX Futures=15 bps)
+                # Venue-calibrated fee breakeven buffer
                 epsilon = (
                     float(trade.get("be_epsilon"))
                     if trade.get("be_epsilon") is not None
@@ -174,11 +262,9 @@ class TradeTracker:
                         new_sl=res.new_sl,
                         r=res.r_multiple,
                     )
-                    # Update local state
                     trade["state"] = res.new_state
                     trade["current_sl"] = res.new_sl
 
-                    # Persist to database
                     await self.db.update_signal_state(sig_id, res.new_state, sl=res.new_sl)
                     await self.db.insert_transition(
                         sig_id=sig_id,
@@ -207,21 +293,18 @@ class TradeTracker:
                     )
                     events.append(evt)
 
-                    # Publish to NATS if connected
                     if self.nats is not None:
                         try:
                             await self.nats.publish(SUBJECT_TRACKER_EVENT, encode(evt))
                         except Exception as nats_err:
                             logger.warning("failed_to_publish_tracker_event", error=str(nats_err))
 
-                    # Direct callback if registered
                     if self.alert_callback is not None:
                         try:
                             await self.alert_callback(evt)
                         except Exception as cb_err:
                             logger.error("tracker_alert_callback_failed", error=str(cb_err))
 
-                    # Remove from active memory if reached a terminal state
                     if res.is_terminal:
                         self._active_trades.pop(sig_id, None)
 
@@ -242,6 +325,7 @@ class TradeTracker:
                     from edge.bus.schemas import Tick, decode
                     tick = decode(raw_bytes, Tick)
                     sym_norm = tick.symbol.upper().replace("/", "").replace(":", "").replace("-", "")
+                    now_ms = int(time.time() * 1000)
                     prev = self._tick_cache.get(sym_norm)
                     now_high = max(prev["high_wick"], tick.price) if prev and "high_wick" in prev else tick.price
                     now_low = min(prev["low_wick"], tick.price) if prev and "low_wick" in prev else tick.price
@@ -251,7 +335,9 @@ class TradeTracker:
                         "ask": tick.price,
                         "high_wick": now_high,
                         "low_wick": now_low,
-                        "ts": tick.ts,
+                        "exchange_ts": tick.ts,
+                        "local_recv_ts": now_ms,
+                        "ts": now_ms,
                     }
                 except Exception as exc:
                     logger.warning(f"[TRACKER] Error handling tick in cache: {exc}")

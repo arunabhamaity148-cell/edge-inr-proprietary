@@ -52,6 +52,7 @@ from edge.bus.subjects import (
 from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
+from edge.risk.pnl_ledger import PnLLedger
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
 
@@ -65,10 +66,17 @@ def _norm_sym(sym: str, venue: str | None = None) -> str:
 class VetoService:
     """Manages real-time market context aggregation and fail-closed gate evaluation."""
 
-    def __init__(self, engine: VetoEngine, ledger: VetoLedger, bus: AsyncNatsBus):
+    def __init__(
+        self,
+        engine: VetoEngine,
+        ledger: VetoLedger,
+        bus: AsyncNatsBus,
+        pnl_ledger: PnLLedger | None = None,
+    ):
         self.engine = engine
         self.ledger = ledger
         self.bus = bus
+        self.pnl_ledger = pnl_ledger
 
         # Live market cache
         self._last_tick_ts: dict[str, float] = {}
@@ -379,11 +387,13 @@ class VetoService:
             )
 
         cascade_intensity = self._latest_cascade_intensity.get(norm, 0.0)
+        loss_limit_breached = self.pnl_ledger.is_halted if self.pnl_ledger else False
 
         return GateContext(
             is_context_initialized=True,
             missing_data=False,
             kill_switch_active=self._kill_switch_active,
+            loss_limit_breached=loss_limit_breached,
             feed_age_s=round(feed_age, 2),
             funding_rate_ann=round(funding_ann, 4) if funding_ann is not None else 0.0,
             spread_bps=round(spread_bps, 2),
@@ -424,9 +434,10 @@ class VetoService:
                     veto_reasons=["G18_LOSS_LIMIT_OR_KILLSWITCH_ACTIVE"],
                     veto_hash=hashlib.sha256(f"{cand.sig_id}:KILLSWITCH".encode()).hexdigest(),
                 )
-                rec_res = self.ledger.log_veto(decision) if hasattr(self.ledger, "log_veto") else self.ledger.record(decision)
-                if asyncio.iscoroutine(rec_res):
-                    await rec_res
+                if hasattr(self.ledger, "arecord"):
+                    await self.ledger.arecord(decision)
+                else:
+                    self.ledger.record(decision)
                 await self.bus.publish(SUBJECT_VETO_DECISION, decision)
                 await self.bus.publish(SUBJECT_V2_VETO, decision)
                 return
@@ -434,10 +445,11 @@ class VetoService:
             ctx = self._build_context(cand)
             decision = self.engine.evaluate(cand, ctx)
 
-            # Record in SQLite audit ledger via log_veto / record
-            rec_res = self.ledger.log_veto(decision) if hasattr(self.ledger, "log_veto") else self.ledger.record(decision)
-            if asyncio.iscoroutine(rec_res):
-                await rec_res
+            # Record in SQLite audit ledger via arecord / record
+            if hasattr(self.ledger, "arecord"):
+                await self.ledger.arecord(decision)
+            else:
+                self.ledger.record(decision)
 
             # Publish to JetStream subjects
             await self.bus.publish(SUBJECT_VETO_DECISION, decision)
@@ -473,7 +485,9 @@ async def main() -> None:
 
     engine = VetoEngine(cfg)
     ledger = VetoLedger(cfg.db.path)
-    svc = VetoService(engine, ledger, bus)
+    pnl_ledger = PnLLedger(cfg.db.path)
+    await pnl_ledger.initialize()
+    svc = VetoService(engine, ledger, bus, pnl_ledger=pnl_ledger)
 
     async def heartbeat_loop() -> None:
         logger.info("[VETO] Heartbeat loop started (proc=P7:veto).")

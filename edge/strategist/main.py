@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import sys
 import time
 from typing import Any
@@ -41,6 +42,7 @@ from edge.bus.schemas import (
 )
 from edge.bus.subjects import (
     SUBJECT_CMD_KILLSWITCH,
+    SUBJECT_CMD_RISK_OVERRIDE,
     SUBJECT_HEALTH_BEAT,
     SUBJECT_SIGNAL_CANDIDATE,
     SUBJECT_V2_SIGNAL,
@@ -134,8 +136,19 @@ class StrategistService:
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm_sym -> list of (ts, oi)
         self._premium_history: dict[str, Ring] = {}
         self.paused: bool = False
+        self.size_override_multiplier: float = 1.0
 
         self._last_event_ts = time.time()
+
+    async def on_risk_override_msg(self, raw_bytes: bytes) -> None:
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            override = float(payload.get("multiplier", payload.get("size_pct", 1.0)))
+            if override > 0:
+                self.size_override_multiplier = override
+                logger.info(f"[STRATEGIST] Updated size_override_multiplier to {override:.2f}x")
+        except Exception as e:
+            logger.debug(f"[STRATEGIST] Risk override notice: {e}")
 
     async def on_killswitch_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -435,6 +448,40 @@ class StrategistService:
         for raw_cand in candidates:
             await self._process_and_publish_candidate(raw_cand, bar, norm_sym, tail_15m, tail_1h)
 
+    def calculate_risk_and_notional(
+        self,
+        equity: float,
+        d_sl: float,
+        total_boost: float = 1.0,
+        fr_ann: float = 0.0,
+        base_risk_pct: float | None = None,
+    ) -> tuple[float, float]:
+        """Compute capped notional and final risk percentage enforcing P0-10 invariants."""
+        b_risk = base_risk_pct if base_risk_pct is not None else self.config.risk.default_risk_pct
+        boosted_risk_pct = b_risk * total_boost * self.size_override_multiplier
+        max_allowed_risk_pct = self.config.risk.max_risk_pct
+        clamped_risk_pct = min(boosted_risk_pct, max_allowed_risk_pct)
+
+        notional_from_risk = (clamped_risk_pct * equity) / d_sl
+        final_notional_capped, _ = evaluate_i14_adl_tilt(
+            funding_ann=fr_ann,
+            adl_top_band=False,
+            current_notional=notional_from_risk,
+        )
+        import math
+        max_notional_cap = (max_allowed_risk_pct * equity) / d_sl
+        capped_notional = min(final_notional_capped, max_notional_cap)
+        final_notional = math.floor(capped_notional * 100.0) / 100.0
+        final_risk_pct = round((final_notional * d_sl) / equity, 6)
+
+        max_risk_cap = max_allowed_risk_pct * equity * (1.0 + 1e-9)
+        actual_risk = final_notional * d_sl
+        assert actual_risk <= max_risk_cap, (
+            f"P0-10 INVARIANT BREACH: actual_risk {actual_risk:.2f} > max_risk {max_risk_cap:.2f} "
+            f"(notional={final_notional}, d_sl={d_sl:.4f}, equity={equity})"
+        )
+        return final_notional, final_risk_pct
+
     async def _process_and_publish_candidate(
         self,
         raw_cand: Candidate,
@@ -654,6 +701,11 @@ class StrategistService:
 
         # 2. Dynamic Risk Sizing via RiskManager (strict 2% max cap)
         equity = float(self.config.risk.equity_inr) if hasattr(self.config.risk, "equity_inr") and self.config.risk.equity_inr > 0 else 500000.0
+        d_sl = abs(entry_mid - raw_cand.sl) / entry_mid
+        if d_sl < 0.002:
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: stop loss too tight ({d_sl:.4f})")
+            return
+
         sizing = self.risk_manager.calculate_size(
             equity_inr=equity,
             entry_px=entry_mid,
@@ -666,19 +718,20 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by risk sizing: {sizing.rejection_reason}")
             return
 
-        final_risk_pct = min(sizing.risk_pct, self.config.risk.max_risk_pct)
-
-        # Apply carry tilt & ADL queue sizing cap to calculated notional
+        # Total boost calculated from all market multipliers and operator size override
         total_boost = crowding.get("cluster_boost", 1.0) * vol_scaler * frag_scaler * seasonality_mult
         if refill_entry:
             total_boost *= 1.15
-        provisional_notional = sizing.notional_inr * total_boost
-        final_notional_capped, _ = evaluate_i14_adl_tilt(
-            funding_ann=fr_ann,
-            adl_top_band=False,
-            current_notional=provisional_notional,
+        total_boost *= self.size_override_multiplier
+
+        # P0-10 & R10: Apply risk multipliers BEFORE notional sizing, clamp strictly <= max_risk_pct (<= 0.02)
+        final_notional, final_risk_pct = self.calculate_risk_and_notional(
+            equity=equity,
+            d_sl=d_sl,
+            total_boost=total_boost,
+            fr_ann=fr_ann,
+            base_risk_pct=sizing.risk_pct,
         )
-        final_notional = round(final_notional_capped, 2)
 
         # 3. Institutional EV Hurdle Math (Strict Rejection)
         funding_rate_val = self._latest_funding.get(norm_sym)
@@ -831,6 +884,17 @@ async def main() -> None:
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.tick.>", svc.on_tick_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
+    await bus.subscribe(SUBJECT_CMD_RISK_OVERRIDE, svc.on_risk_override_msg)
+
+    try:
+        from edge.store.db import Database
+        strat_db = Database(cfg.db.path)
+        size_str = await strat_db.get_config("size_override")
+        if size_str:
+            svc.size_override_multiplier = float(size_str)
+            logger.info(f"[STRATEGIST] Loaded size_override from DB: {svc.size_override_multiplier:.2f}x")
+    except Exception as db_err:
+        logger.debug(f"[STRATEGIST] Could not load size_override from DB: {db_err}")
     logger.info("[STRATEGIST] Scanners active. Subscribed to bars, features, funding, mark, OI, ticks, killswitch.")
 
     stop_event = asyncio.Event()

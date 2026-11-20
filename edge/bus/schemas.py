@@ -239,6 +239,8 @@ class VetoDecision(msgspec.Struct, frozen=True):
     news_clearance_id: str = ""  # News clearance reference or "BLOCKED"
     candidate: Candidate | None = None  # Candidate payload if passed or evaluated
     size_multiplier: float = 0.0  # 1.0 (full), 0.5 (half), 0.0 (vetoed)
+    approved_notional: float = 0.0  # Approved notional in quote/settle currency applying size_multiplier
+    approved_risk_pct: float = 0.0  # Approved risk % of equity applying size_multiplier
     version: str = SCHEMA_VERSION
 
 
