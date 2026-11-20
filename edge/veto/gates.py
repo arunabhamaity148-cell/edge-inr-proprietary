@@ -34,16 +34,15 @@ Soft Degraders (DEGRADE: downgrade tier, reduce size 50%, or penalty):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import logging
 import time
-from typing import Any
+from dataclasses import dataclass, field
+
+from edge.bus.schemas import Candidate, VetoDecision
+from edge.config import EdgeConfig
 
 logger = logging.getLogger("edge.veto.gates")
-
-from edge.bus.schemas import Candidate, SubScores, VetoDecision
-from edge.config import EdgeConfig
 
 
 @dataclass

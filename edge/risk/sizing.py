@@ -7,9 +7,8 @@ Blueprint §4.1, §4.2:
 - Circuit limits ladder: Daily -3%, Weekly -6%, Monthly -10%, 8 consecutive losses.
 """
 
-from dataclasses import dataclass
 import logging
-from typing import Final
+from dataclasses import dataclass
 
 from edge.config import RiskLimitsConfig
 

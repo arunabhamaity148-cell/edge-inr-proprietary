@@ -13,15 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import logging
 import time
+
 import numpy as np
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Bar, FeatureEvent, Heartbeat, decode

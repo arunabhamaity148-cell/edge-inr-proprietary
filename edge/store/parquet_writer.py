@@ -6,11 +6,12 @@ Blueprint §1.3, §1.4, §5.3:
 - Daily rollover and batch flushing with zero memory leak.
 """
 
-from datetime import datetime, timezone
 import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
 import numpy as np
 
 logger = logging.getLogger("edge.parquet")
@@ -58,7 +59,7 @@ class ParquetDailyWriter:
         stale: bool = False,
     ) -> None:
         """Buffer a single OHLCV bar into its daily partition."""
-        dt = datetime.fromtimestamp(ts_utc_ms / 1000.0, tz=timezone.utc)
+        dt = datetime.fromtimestamp(ts_utc_ms / 1000.0, tz=UTC)
         day_key = dt.strftime("%Y%m%d")
         key = (venue.lower(), symbol.upper(), day_key)
 
@@ -89,7 +90,7 @@ class ParquetDailyWriter:
                 continue
 
             venue, symbol, day_key = k
-            dt = datetime.strptime(day_key, "%Y%m%d").replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(day_key, "%Y%m%d").replace(tzinfo=UTC)
             shard_path = self._get_shard_path(venue, symbol, dt)
 
             if HAVE_PYARROW:

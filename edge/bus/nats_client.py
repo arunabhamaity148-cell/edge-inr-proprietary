@@ -7,23 +7,31 @@ Provides:
 """
 
 import asyncio
+import logging
 import os
+import random
 import sys
 from collections import defaultdict
-import logging
-import random
-from typing import Any, Callable, Coroutine
+from collections.abc import Callable, Coroutine
+from typing import Any
+
 import msgspec
 
 # Windows/Linux cross-platform event loop policy
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
-from edge.bus.schemas import decode, encode
-from edge.bus.subjects import JETSTREAM_MAX_BYTES, JETSTREAM_STREAM_NAME, JETSTREAM_SUBJECTS, SubjectMeta, get_subject_meta
+from edge.bus.schemas import encode
+from edge.bus.subjects import (
+    JETSTREAM_MAX_BYTES,
+    JETSTREAM_STREAM_NAME,
+    JETSTREAM_SUBJECTS,
+    SubjectMeta,
+    get_subject_meta,
+)
 from edge.common.errors import NatsTransportError
 
 logger = logging.getLogger("edge.nats")
@@ -31,8 +39,8 @@ logger = logging.getLogger("edge.nats")
 try:
     import nats
     from nats.aio.client import Client as NATSClient
-    from nats.js import JetStreamContext
     from nats.errors import MsgAlreadyAckdError, NotJSMessageError
+    from nats.js import JetStreamContext
     HAVE_NATS = True
 except ImportError:
     HAVE_NATS = False
@@ -82,6 +90,7 @@ class AsyncNatsBus:
         self.nc: NATSClient | None = None
         self.js: JetStreamContext | None = None
         self.is_connected = False
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         # In-memory subscription registry for mock/offline fallback
         self._in_memory_subs: dict[str, list[Callable[[bytes], Coroutine[Any, Any, None]]]] = defaultdict(list)
@@ -163,6 +172,11 @@ class AsyncNatsBus:
                 logger.error(f"[NATS] Publish error on {subject}: {e}")
                 raise NatsTransportError(f"Failed to publish to {subject}: {e}") from e
 
+        if self.env not in ("test", "backtest"):
+            self.is_connected = False
+            logger.critical(f"[NATS] Publish attempted while not connected in {self.env} on {subject}. Failing closed.")
+            raise NatsTransportError(f"NATS not connected in {self.env} while publishing to {subject}")
+
         # In-memory delivery path (for tests, local simulation, or offline fallback)
         callbacks: list[Callable[[bytes], Coroutine[Any, Any, None]]] = []
         for pat, handlers in self._in_memory_subs.items():
@@ -171,7 +185,9 @@ class AsyncNatsBus:
 
         for cb in callbacks:
             try:
-                asyncio.create_task(cb(payload))
+                t = asyncio.create_task(cb(payload))
+                self._bg_tasks.add(t)
+                t.add_done_callback(self._bg_tasks.discard)
             except Exception as err:
                 logger.error(f"[IN_MEMORY_BUS] Error executing callback on {subject}: {err}")
 
@@ -193,14 +209,19 @@ class AsyncNatsBus:
                 if hasattr(msg, "ack") and isinstance(reply, str) and reply.startswith("$JS.ACK."):
                     try:
                         await msg.ack()
-                    except (NotJSMessageError, MsgAlreadyAckdError):
-                        pass
+                    except (NotJSMessageError, MsgAlreadyAckdError) as ack_err:
+                        logger.debug(f"[NATS] Msg already acked or non-JS: {ack_err}")
                     except Exception as err:
                         logger.debug(f"[NATS] JetStream ack failed on {getattr(msg, 'subject', subject)}: {err}")
 
             if queue:
                 return await self.nc.subscribe(subject, queue=queue, cb=_msg_handler)
             return await self.nc.subscribe(subject, cb=_msg_handler)
+
+        if self.env not in ("test", "backtest"):
+            self.is_connected = False
+            logger.critical(f"[NATS] Subscribe attempted while not connected in {self.env} on {subject}. Failing closed.")
+            raise NatsTransportError(f"NATS not connected in {self.env} while subscribing to {subject}")
 
         # In-memory registration
         self._in_memory_subs[subject].append(handler)

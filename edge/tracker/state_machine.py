@@ -12,11 +12,10 @@ Zero division safety guaranteed on all R-multiple computations.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
-import time
+from enum import StrEnum
 
 
-class TradeState(str, Enum):
+class TradeState(StrEnum):
     ACTIVE = "ACTIVE"
     TP1_HIT = "TP1_HIT"
     TP2_HIT = "TP2_HIT"

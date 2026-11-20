@@ -7,7 +7,7 @@ Blueprint §1.4, §2:
 - EMA, ATR, RVOL, RSI, MACD, BB Bandwidth, VWAP.
 """
 
-from typing import Tuple
+
 import numpy as np
 
 
@@ -108,7 +108,7 @@ def macd(
     fast: int = 12,
     slow: int = 26,
     signal: int = 9,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Calculate MACD Line, Signal Line, and Histogram."""
     ema_fast = ema(prices, fast)
     ema_slow = ema(prices, slow)

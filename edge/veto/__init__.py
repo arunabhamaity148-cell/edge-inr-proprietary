@@ -3,4 +3,4 @@
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
 
-__all__ = ["VetoEngine", "GateContext", "VetoLedger"]
+__all__ = ["GateContext", "VetoEngine", "VetoLedger"]

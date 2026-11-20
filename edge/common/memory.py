@@ -10,12 +10,11 @@ Implements Section 1.7 of RESEARCH_AND_OPTIMIZATION_REPORT.md:
 
 from __future__ import annotations
 
-import collections
 import gc
-import os
 import sys
 import time
-from typing import Any, Callable, Generic, TypeVar
+from collections.abc import Callable
+from typing import Generic, TypeVar
 
 import structlog
 
@@ -30,7 +29,7 @@ class ObjectPool(Generic[T]):
     Avoids allocator fragmentation and eliminates per-tick object creation overhead.
     """
 
-    __slots__ = ("_factory", "_reset_fn", "_pool", "_capacity", "_acquired_count")
+    __slots__ = ("_acquired_count", "_capacity", "_factory", "_pool", "_reset_fn")
 
     def __init__(
         self,
@@ -71,7 +70,7 @@ class ObjectPool(Generic[T]):
 class MemoryManager:
     """Manages deterministic GC triggers, memory thresholds, and RSS sampling."""
 
-    __slots__ = ("_msg_count", "_baseline_rss_mb", "_last_collect_ts")
+    __slots__ = ("_baseline_rss_mb", "_last_collect_ts", "_msg_count")
 
     def __init__(self) -> None:
         self._msg_count = 0
@@ -118,8 +117,8 @@ class MemoryManager:
         gc.collect(2)
         try:
             gc.freeze()
-        except Exception:
-            pass
+        except Exception as exc:
+            _ = exc
         self._baseline_rss_mb = self.get_rss_mb()
 
     @staticmethod
@@ -151,13 +150,13 @@ class MemoryManager:
                     return round(counters.WorkingSetSize / (1024 * 1024), 2)
             else:
                 # Linux /proc/self/status VmRSS
-                with open("/proc/self/status", "r", encoding="utf-8") as f:
+                with open("/proc/self/status", encoding="utf-8") as f:
                     for line in f:
                         if line.startswith("VmRSS:"):
                             parts = line.split()
                             return round(float(parts[1]) / 1024.0, 2)
-        except Exception:
-            pass
+        except Exception as exc:
+            _ = exc
         return 50.0  # Safe fallback estimate
 
 

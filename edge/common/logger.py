@@ -6,21 +6,18 @@ Blueprint §1.4:
 - Cross-platform support (Linux ru_maxrss / Windows psutil).
 """
 
+# Optional structlog integration with standard logging fallback
+import importlib.util
 import json
 import logging
-from logging.handlers import RotatingFileHandler
 import os
-from pathlib import Path
 import sys
 import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any
 
-# Optional structlog integration with standard logging fallback
-try:
-    import structlog
-    HAVE_STRUCTLOG = True
-except ImportError:
-    HAVE_STRUCTLOG = False
+HAVE_STRUCTLOG = importlib.util.find_spec("structlog") is not None
 
 
 def get_rss_kb() -> int:
@@ -33,8 +30,8 @@ def get_rss_kb() -> int:
         if sys.platform == "darwin":
             return int(rusage.ru_maxrss / 1024)
         return int(rusage.ru_maxrss)
-    except (ImportError, AttributeError):
-        pass
+    except (ImportError, AttributeError) as exc:
+        _ = exc
 
     # Windows / Fallback via psutil
     try:

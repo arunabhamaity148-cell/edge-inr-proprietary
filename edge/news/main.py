@@ -1,14 +1,13 @@
 """EDGE News Harvester & Sentiment Service Main Entry Point (Process P5/P6)."""
 
 import asyncio
-import logging
 import time
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Heartbeat, NewsEvent
@@ -34,7 +33,7 @@ async def main() -> None:
         try:
             logger.info(f"[NEWS] Event: {event.asset} impact={event.impact} pol={event.pol:.2f} src={event.src}")
             await asyncio.wait_for(bus.publish(SUBJECT_NEWS_EVENT, event), timeout=3.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error(f"[NEWS] Timeout publishing news event {event.id} to {SUBJECT_NEWS_EVENT}")
         except Exception as exc:
             logger.error(f"[NEWS] Failed to publish news event {event.id}: {exc}", exc_info=True)

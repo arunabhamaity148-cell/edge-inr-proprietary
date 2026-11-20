@@ -8,6 +8,7 @@ Blueprint §3.6:
 """
 
 from dataclasses import dataclass
+
 import numpy as np
 
 from edge.bus.schemas import SubScores

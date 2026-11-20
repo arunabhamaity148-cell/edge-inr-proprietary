@@ -8,16 +8,15 @@ Blueprint §6.2, §6.3:
 - Evaluates Deflated Sharpe, Max Drawdown, and post-tax Expected Value (EV).
 """
 
-from dataclasses import dataclass
 import logging
+from dataclasses import dataclass
 from typing import Any
+
 import numpy as np
 
 logger = logging.getLogger("edge.research.backtester")
 
 try:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
     HAVE_PYARROW = True
 except Exception:
     HAVE_PYARROW = False

@@ -14,16 +14,16 @@ from __future__ import annotations
 import asyncio
 import gc
 import sys
-import logging
 import time
 from typing import Any
+
 import numpy as np
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
@@ -102,14 +102,14 @@ def calculate_14_edges_weighted_score(
     e_i14: float = 0.0,
 ) -> float:
     """Calculate normalized weighted composite score across 14 quantitative edges.
-    
+
     Weights strictly sum to 1.00:
     I1 (0.15), I2 (0.10), I3 (0.08), I4 (0.07), I5 (0.05), I6 (0.10), I7 (0.10),
     I8 (0.06), I9 (0.05), I10 (0.06), I11 (0.04), I12 (0.05), I13 (0.05), I14 (0.04).
     """
     weights = [0.15, 0.10, 0.08, 0.07, 0.05, 0.10, 0.10, 0.06, 0.05, 0.06, 0.04, 0.05, 0.05, 0.04]
     activations = [e_i1, e_i2, e_i3, e_i4, e_i5, e_i6, e_i7, e_i8, e_i9, e_i10, e_i11, e_i12, e_i13, e_i14]
-    score = sum(w * min(1.0, max(0.0, a)) for w, a in zip(weights, activations))
+    score = sum(w * min(1.0, max(0.0, a)) for w, a in zip(weights, activations, strict=False))
     return round(min(1.0, max(0.0, score)), 3)
 
 
@@ -370,7 +370,7 @@ class StrategistService:
                         max_hold_h=c2.max_hold_h,
                         reason=f"{c2.reason} [I6 Validated score={i6_score:.2f}]",
                         inval=c2.inval,
-                        feature_vector=c2.feature_vector + [i6_score],
+                        feature_vector=[*c2.feature_vector, i6_score],
                         leverage=c2.leverage,
                         tier=c2.tier,
                         ev_net=c2.ev_net,
@@ -546,7 +546,7 @@ class StrategistService:
             if (len(tail_15m) >= 20 and raw_cand.dir.upper() == "LONG")
             else (float(np.max(tail_15m[-20:-2, 2])) if len(tail_15m) >= 20 else bar.close)
         )
-        i6_trig, i6_score = evaluate_i6_sweep_pattern(
+        i6_trig, _i6_score = evaluate_i6_sweep_pattern(
             prior_swing=prior_swing,
             candle_high=float(tail_15m[-1, 2]) if len(tail_15m) > 0 else bar.high,
             candle_low=float(tail_15m[-1, 3]) if len(tail_15m) > 0 else bar.low,
@@ -737,7 +737,7 @@ class StrategistService:
             max_hold_h=raw_cand.max_hold_h,
             reason=f"{raw_cand.reason} [WeightedEdgeScore={conf_weighted:.3f}]",
             inval=raw_cand.inval,
-            feature_vector=raw_cand.feature_vector + [conf_weighted],
+            feature_vector=[*raw_cand.feature_vector, conf_weighted],
             leverage=raw_cand.leverage,
             tier=raw_cand.tier,
             ev_net=eff_ev,
@@ -809,7 +809,6 @@ async def main() -> None:
                 logger.error(f"[STRATEGIST] Heartbeat emission error: {e}")
                 await asyncio.sleep(5.0)
 
-    heartbeat_loop = _heartbeat_loop
 
     # Launch heartbeat loop task BEFORE connecting to bus so it is scheduled immediately
     hb_task = asyncio.create_task(_heartbeat_loop())
@@ -820,8 +819,8 @@ async def main() -> None:
             exc = task.exception()
             if exc and not isinstance(exc, asyncio.CancelledError):
                 logger.error(f"[STRATEGIST] Heartbeat task failed unexpectedly: {exc}", exc_info=exc)
-        except asyncio.CancelledError:
-            pass
+        except asyncio.CancelledError as exc:
+            _ = exc
 
     hb_task.add_done_callback(_on_hb_done)
 
@@ -851,8 +850,8 @@ async def main() -> None:
             hb_task.cancel()
             try:
                 await asyncio.wait_for(hb_task, timeout=1.0)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                _ = exc
         await bus.close()
 
 

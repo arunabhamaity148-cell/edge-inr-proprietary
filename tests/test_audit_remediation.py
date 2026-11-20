@@ -2,12 +2,12 @@
 
 import sys
 from unittest.mock import patch
+
 import msgspec
 import pytest
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.common.errors import NatsTransportError
-
 
 # ---------------------------------------------------------------------------
 # T1: AsyncNatsBus(env="production") with HAVE_NATS=False must raise

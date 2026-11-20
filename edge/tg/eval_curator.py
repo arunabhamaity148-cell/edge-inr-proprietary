@@ -8,8 +8,7 @@ Blueprint §1.6, §4.3.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
-from typing import Any
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from edge.bus.schemas import Candidate, VetoDecision
@@ -104,9 +103,9 @@ class EvalCurator:
         subs = decision.sub_scores
         tp1 = c.tp[0]
         tp2 = c.tp[1]
-        tp1_pct = int(c.tp_pct[0] * 100) if len(c.tp_pct) > 0 else 50
-        tp2_pct = int(c.tp_pct[1] * 100) if len(c.tp_pct) > 1 else 30
-        tp3_pct = int(c.tp_pct[2] * 100) if len(c.tp_pct) > 2 else 20
+        int(c.tp_pct[0] * 100) if len(c.tp_pct) > 0 else 50
+        int(c.tp_pct[1] * 100) if len(c.tp_pct) > 1 else 30
+        int(c.tp_pct[2] * 100) if len(c.tp_pct) > 2 else 20
 
         entry_mid = (c.entry_lo + c.entry_hi) / 2.0
         sl_pct = ((c.sl - entry_mid) / entry_mid) * 100.0 if entry_mid > 0 else 0.0

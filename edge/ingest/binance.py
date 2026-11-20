@@ -19,7 +19,9 @@ import json
 import logging
 import random
 import time
-from typing import Any, Callable, Coroutine
+from collections.abc import Callable, Coroutine
+from typing import Any
+
 import websockets
 
 from edge.bus.schemas import Bar, FundingEvent, LiquidationEvent, MarkPriceEvent, OpenInterestEvent, Tick
@@ -381,7 +383,7 @@ class BinanceFeed:
 
         try:
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            for task, res in zip(tasks, results):
+            for task, res in zip(tasks, results, strict=False):
                 if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
                     logger.error(f"[BINANCE_FEED] Task {task.get_name()} completed with unhandled exception: {res}")
         finally:

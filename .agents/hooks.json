@@ -1,0 +1,28 @@
+{
+  "zero-bug-enforcement": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/intercept_commit.py",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_to_file|replace_file_content|serena",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/run_ruff.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

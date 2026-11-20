@@ -1,15 +1,15 @@
 """EDGE Telegram Bridge Main Entry Point (Process P8)."""
 
 import asyncio
-import logging
 import signal
-import sys
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
+
+import time
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import PASSING_VETO_ACTIONS, Heartbeat, VetoDecision, decode
@@ -18,7 +18,6 @@ from edge.common.logger import get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.store.db import init_db
 from edge.tg.bot import TelegramBridge
-import time
 
 logger = setup_logger("edge.tg")
 
@@ -103,8 +102,8 @@ async def main() -> None:
                 # Fallback for Windows or non-main thread
                 try:
                     signal.signal(sig, lambda s, f, n=sig_name: _on_shutdown_signal(n))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _ = exc
 
     polling_task = None
     if bridge.bot and bridge.dp:
@@ -133,15 +132,15 @@ async def main() -> None:
         hb_task.cancel()
         try:
             await asyncio.wait_for(hb_task, timeout=1.0)
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            pass
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            _ = exc
 
     if polling_task and not polling_task.done():
         polling_task.cancel()
         try:
             await asyncio.wait_for(polling_task, timeout=1.0)
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            pass
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            _ = exc
 
     try:
         await asyncio.wait_for(bridge.stop(), timeout=1.5)

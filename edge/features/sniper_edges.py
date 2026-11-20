@@ -24,9 +24,7 @@ Zero pandas. Pure NumPy & float32. Strict zero-division safety.
 
 from __future__ import annotations
 
-import math
 from typing import Any
-
 
 # =====================================================================
 # Phase 3: Alpha Wave 1 (Core Edges)
@@ -143,7 +141,7 @@ def evaluate_crowding_cluster(
     Blueprint Forensic Upgrade: Group I1, I2, I4 together.
     Prevents positioning sizing inflation from correlated derivatives crowding metrics.
     """
-    i1_trig, i1_bias, i1_boost = evaluate_i1_funding_fade(funding_z, price_change_k_bars, atr_val)
+    i1_trig, _i1_bias, i1_boost = evaluate_i1_funding_fade(funding_z, price_change_k_bars, atr_val)
     i2_data = classify_i2_oi_quadrant(delta_price, delta_oi)
     i4_data = evaluate_i4_basis_reversion(mark_price, index_price, basis_z)
 
@@ -358,7 +356,7 @@ def evaluate_i7_order_flow(
     tot_qty = max(1e-6, bid_qty + ask_qty)
     microprice = (best_bid * ask_qty + best_ask * bid_qty) / tot_qty
     mid = (best_bid + best_ask) / 2.0 if (best_bid and best_ask) else microprice
-    spread = max(1e-6, best_ask - best_bid)
+    max(1e-6, best_ask - best_bid)
     micro_offset_bps = ((microprice - mid) / mid) * 10000.0 if mid > 0 else 0.0
 
     return {

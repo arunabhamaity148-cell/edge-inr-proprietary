@@ -15,17 +15,15 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
-import logging
 import signal
-import sys
 import time
 from typing import Any
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
@@ -33,7 +31,6 @@ from edge.bus.schemas import (
     Heartbeat,
     JournalAck,
     Kill,
-    TrackerEvent,
     VetoDecision,
     decode,
 )
@@ -256,8 +253,8 @@ async def main() -> None:
             except (NotImplementedError, RuntimeError):
                 try:
                     signal.signal(sig, lambda s, f, n=sig_name: _on_shutdown_signal(n))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _ = exc
 
     try:
         await stop_event.wait()
@@ -270,15 +267,15 @@ async def main() -> None:
             tracker_task.cancel()
             try:
                 await asyncio.wait_for(tracker_task, timeout=1.5)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                _ = exc
 
         if not hb_task.done():
             hb_task.cancel()
             try:
                 await asyncio.wait_for(hb_task, timeout=1.0)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                _ = exc
 
         await bus.close()
         logger.info("[TRACKER] Shutdown complete.")

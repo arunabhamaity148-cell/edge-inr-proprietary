@@ -7,10 +7,11 @@ Fail-safe, deterministic, <1GB RAM compliant.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import re
 import time
+from dataclasses import dataclass
 from typing import Any
+
 import structlog
 
 logger = structlog.get_logger("mcp.news")

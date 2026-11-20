@@ -7,6 +7,7 @@ Blueprint §2:
 """
 
 import time
+
 import numpy as np
 
 from edge.bus.schemas import Candidate, SubScores
@@ -58,7 +59,7 @@ class SweepFailScanner:
         body_range_ratio = sweep_body / sweep_range
 
         # Displacement Candle
-        disp_h, disp_l = float(highs_15m[-1]), float(lows_15m[-1])
+        _disp_h, _disp_l = float(highs_15m[-1]), float(lows_15m[-1])
         disp_o, disp_c = float(opens_15m[-1]), float(closes_15m[-1])
         disp_body = abs(disp_c - disp_o)
 

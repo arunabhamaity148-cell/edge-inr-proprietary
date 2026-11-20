@@ -8,8 +8,8 @@ RESEARCH_AND_OPTIMIZATION_REPORT.md:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)

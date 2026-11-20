@@ -6,6 +6,7 @@ Blueprint §2:
 """
 
 import time
+
 import numpy as np
 
 from edge.bus.schemas import Candidate, SubScores

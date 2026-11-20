@@ -8,7 +8,6 @@ Verifies:
 """
 
 import numpy as np
-import pytest
 
 from edge.config import RiskLimitsConfig
 from edge.features.indicators import (

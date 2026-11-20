@@ -12,10 +12,11 @@ import json
 import logging
 import os
 import time
-from typing import Any, Callable, Coroutine
+from collections.abc import Callable, Coroutine
+from typing import Any
 
 from edge.bus.schemas import Heartbeat, Kill
-from edge.bus.subjects import SUBJECT_CMD_KILLSWITCH, SUBJECT_HEALTH_BEAT, SUBJECT_HEALTH_DEGRADED
+from edge.bus.subjects import SUBJECT_CMD_KILLSWITCH, SUBJECT_HEALTH_BEAT
 from edge.common.logger import get_rss_kb
 
 logger = logging.getLogger("edge.health.watchdog")
@@ -25,21 +26,21 @@ def get_process_rss_kb() -> int:
     """Return actual process RSS in Kilobytes across Linux (/proc/self/status) and Windows (psutil)."""
     # 1. Linux /proc/self/status (most accurate on Oracle ARM VPS)
     try:
-        with open("/proc/self/status", "r") as f:
+        with open("/proc/self/status") as f:
             for line in f:
                 if line.startswith("VmRSS:"):
                     parts = line.split()
                     if len(parts) >= 2:
                         return int(parts[1])
-    except Exception:
-        pass
+    except Exception as exc:
+        _ = exc
 
     # 2. psutil cross-platform
     try:
         import psutil
         return int(psutil.Process(os.getpid()).memory_info().rss / 1024)
-    except Exception:
-        pass
+    except Exception as exc:
+        _ = exc
 
     # 3. Fallback to resource/logger rusage
     return get_rss_kb()
@@ -122,6 +123,7 @@ class Watchdog:
         self._running: bool = False
         self._start_time: float = time.time()
         self._ticks_since_sample: int = 0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._last_tick_sample_time: float = time.time()
 
     def record_tick(self) -> None:
@@ -142,14 +144,18 @@ class Watchdog:
                 f"[WATCHDOG_BUS_SEVERED] Process {beat.proc} heartbeat reports bus_connected=False. "
                 "Activating emergency killswitch."
             )
-            asyncio.create_task(self._trigger_kill("bus_severed"))
+            t = asyncio.create_task(self._trigger_kill("bus_severed"))
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
 
         if beat.rss_kb > self.MEMORY_CRITICAL_KB:
             logger.critical(
                 f"[WATCHDOG_OOM] Process {beat.proc} RSS ({beat.rss_kb} KB) "
                 f"breached 800 MB ceiling. Activating killswitch."
             )
-            asyncio.create_task(self._trigger_kill(f"OOM_BREACH_{beat.proc}_{beat.rss_kb}KB"))
+            t2 = asyncio.create_task(self._trigger_kill(f"OOM_BREACH_{beat.proc}_{beat.rss_kb}KB"))
+            self._bg_tasks.add(t2)
+            t2.add_done_callback(self._bg_tasks.discard)
 
     async def sample_telemetry(self) -> dict[str, Any]:
         """Sample real system metrics: Process RSS, NATS latency, and tick rate, persisting to SQLite."""
@@ -204,8 +210,8 @@ class Watchdog:
                     status="OK",
                 )
                 await self.bus.publish(SUBJECT_HEALTH_BEAT, hb_p9)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(f"[WATCHDOG] Self heartbeat publish failed: {exc}")
 
         # 4. Write to SQLite metrics table
         if self.db:

@@ -5,8 +5,9 @@ Covers Bar, Tick, Candidate, VetoDecision, NewsEvent, Heartbeat, Kill, JournalAc
 Frozen structs enforce immutability across processes.
 """
 
-from enum import Enum
+from enum import StrEnum
 from typing import Final, TypeVar
+
 import msgspec
 
 SCHEMA_VERSION: Final[str] = "2.0.0"
@@ -14,7 +15,7 @@ SCHEMA_VERSION: Final[str] = "2.0.0"
 T = TypeVar("T", bound=msgspec.Struct)
 
 
-class VetoAction(str, Enum):
+class VetoAction(StrEnum):
     FIRE_T1 = "FIRE_T1"
     FIRE_T2 = "FIRE_T2"
     FIRE_T3 = "FIRE_T3"

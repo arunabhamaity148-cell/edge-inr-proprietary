@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Callable, Coroutine
+from collections.abc import Callable, Coroutine
+from typing import Any
+
 import structlog
 
 from edge.bus.nats_client import AsyncNatsBus
@@ -21,7 +23,7 @@ from edge.bus.schemas import TrackerEvent, encode
 from edge.bus.subjects import SUBJECT_TRACKER_EVENT
 from edge.mcp.ccxt_client import MCPCCXTClient
 from edge.store.db import Database
-from edge.tracker.state_machine import TradeStateMachine, TradeState
+from edge.tracker.state_machine import TradeState, TradeStateMachine
 
 logger = structlog.get_logger("tracker.agent")
 
@@ -223,7 +225,7 @@ class TradeTracker:
                     if res.is_terminal:
                         self._active_trades.pop(sig_id, None)
 
-            except Exception as loop_err:
+            except Exception:
                 logger.error("error_evaluating_trade", sig_id=sig_id, exc_info=True)
 
         return events
@@ -251,8 +253,8 @@ class TradeTracker:
                         "low_wick": now_low,
                         "ts": tick.ts,
                     }
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning(f"[TRACKER] Error handling tick in cache: {exc}")
 
             try:
                 await self.nats.subscribe("v2.tick.>", _on_tick)
@@ -266,7 +268,7 @@ class TradeTracker:
                 await asyncio.sleep(self.poll_interval_s)
             except asyncio.CancelledError:
                 break
-            except Exception as exc:
+            except Exception:
                 logger.error("trade_tracker_loop_error", exc_info=True)
                 await asyncio.sleep(3.0)
 

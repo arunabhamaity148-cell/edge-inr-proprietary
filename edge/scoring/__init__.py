@@ -2,4 +2,4 @@
 
 from edge.scoring.calibration import CalibrationBin, CompositeScorer
 
-__all__ = ["CompositeScorer", "CalibrationBin"]
+__all__ = ["CalibrationBin", "CompositeScorer"]

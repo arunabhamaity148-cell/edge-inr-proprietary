@@ -2,10 +2,10 @@
 
 **Probe Date & Time:** 2026-11-19T03:31:00+05:30  
 **Environment:** Windows (PowerShell)  
-**Workspace:** `C:\Users\Arun\OneDrive\Desktop\edge-inr-proprietary`  
+**Workspace:** `/opt/edge`  
 **Configuration Sources:**  
 - Global: `C:\Users\Arun\.gemini\config\mcp_config.json`
-- Workspace: `C:\Users\Arun\OneDrive\Desktop\edge-inr-proprietary\.agents\mcp_config.json`
+- Workspace: `/opt/edge\.agents\mcp_config.json`
 
 ---
 
@@ -30,7 +30,7 @@ Every configured MCP server was probed via direct tool execution. Unreachable se
 
 ### 1.3 `filesystem`
 - **Status:** **REACHABLE**
-- **Runtime Execution:** Confirmed functional via `list_allowed_directories` (bound to workspace `C:\Users\Arun\OneDrive\Desktop\edge-inr-proprietary`).
+- **Runtime Execution:** Confirmed functional via `list_allowed_directories` (bound to workspace `/opt/edge`).
 - **Tool Count:** 16
 - **Exposed Tools:**
   1. `append_file`
@@ -174,11 +174,11 @@ ModuleNotFoundError: No module named 'mcp.server.fastmcp'. This is mcp 2.x, wher
 - **Exact Error Text:**
 ```
 server name dbhub failed to load: npm notice run npx
-npm notice run dbhub --transport stdio --config C:\Users\Arun\OneDrive\Desktop\edge-inr-proprietary\dbhub.toml
+npm notice run dbhub --transport stdio --config /opt/edge\dbhub.toml
 Configuration source: dbhub.toml
 Connecting to 1 database source(s)...
-  - edge_db: sqlite:///C:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/data/edge.db
-Fatal error: Error: Unable to open SQLite database file 'C:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/data/edge.db': the file does not exist. It was not created because no tool on this source can write to it. A SQLite DSN path is absolute after three slashes (sqlite:///path/to/database.db); write sqlite:///./database.db for a relative path.
+  - edge_db: sqlite:////opt/edge/data/edge.db
+Fatal error: Error: Unable to open SQLite database file '/opt/edge/data/edge.db': the file does not exist. It was not created because no tool on this source can write to it. A SQLite DSN path is absolute after three slashes (sqlite:///path/to/database.db); write sqlite:///./database.db for a relative path.
     at openFailure (file:///C:/Users/Arun/AppData/Local/npm-cache/_npx/d622e0cd94113b69/node_modules/@bytebase/dbhub/dist/sqlite-4G6BNU7N.js:80:12)
     at _SQLiteConnector.connect (file:///C:/Users/Arun/AppData/Local/npm-cache/_npx/d622e0cd94113b69/node_modules/@bytebase/dbhub/dist/sqlite-4G6BNU7N.js:181:13)
     at async ConnectorManager.connectSource (file:///C:/Users/Arun/AppData/Local/npm-cache/_npx/d622e0cd94113b69/node_modules/@bytebase/dbhub/dist/chunk-TKSRDSWR.js:2306:7)
@@ -232,7 +232,7 @@ ModuleNotFoundError: No module named 'mcp.server.fastmcp'. This is mcp 2.x, wher
    - Serena was configured with `--context ide-assistant` in `C:\Users\Arun\.gemini\config\mcp_config.json`.
    - Tool cache reveals `serena_repl.json` and `initial_instructions.json`, indicating **REPL mode** (`serena_repl`), not standard tool mode.
 2. **Project Path Bound:**
-   - Bound to `--project C:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary`.
+   - Bound to `--project /opt/edge`.
 3. **Symbolic Editing Tools Callable Status:**
    - `find_symbol`, `replace_symbol_body`, `find_referencing_symbols`, `search_for_pattern` are **NOT CALLABLE**.
    - Invocation fails with:
@@ -286,16 +286,16 @@ ModuleNotFoundError: No module named 'mcp.server.fastmcp'. This is mcp 2.x, wher
      ```toml
      [[sources]]
      id = "edge_db"
-     dsn = "sqlite:///C:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/data/edge.db"
+     dsn = "sqlite:////opt/edge/data/edge.db"
      ```
-   - Loaded DSN: `sqlite:///C:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/data/edge.db`
+   - Loaded DSN: `sqlite:////opt/edge/data/edge.db`
 2. **Database Existence:**
-   - Evaluated `Test-Path "C:\Users\Arun\OneDrive\Desktop\edge-inr-proprietary\data\edge.db"`: **`False`** (File does not exist).
+   - Evaluated `Test-Path "/opt/edge\data\edge.db"`: **`False`** (File does not exist).
    - Only `cold` and `parquet` subdirectories exist inside `data/`.
 3. **Query Execution (`SELECT name FROM sqlite_master WHERE type='table' LIMIT 20;`):**
    - Could **NOT** be executed. The `dbhub` server refuses to initialize and aborts immediately with:
      ```
-     Fatal error: Error: Unable to open SQLite database file 'C:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/data/edge.db': the file does not exist.
+     Fatal error: Error: Unable to open SQLite database file '/opt/edge/data/edge.db': the file does not exist.
      ```
 
 ---

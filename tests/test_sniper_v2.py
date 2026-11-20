@@ -9,7 +9,9 @@ Verifies:
 6. 14 Quantitative Edges (I1 through I14 mathematical verification).
 """
 
+import asyncio
 import time
+
 import pytest
 
 from edge.bus.schemas import Candidate, SubScores
@@ -26,17 +28,10 @@ from edge.features.sniper_edges import (
     evaluate_i1_funding_fade,
     evaluate_i3_liquidation_cascade,
     evaluate_i4_basis_reversion,
-    evaluate_i5_fiat_premium,
-    evaluate_i6_sweep_pattern,
-    evaluate_i7_order_flow,
-    evaluate_i10_lead_lag,
-    evaluate_i11_seasonality,
-    evaluate_i14_adl_tilt,
 )
 from edge.risk.sizing import RiskManager
-from edge.tracker.state_machine import TradeStateMachine, TradeState
+from edge.tracker.state_machine import TradeState, TradeStateMachine
 from edge.veto.gates import GateContext, VetoEngine
-
 
 # =====================================================================
 # 1. Futures Short & Long State Machine Logic
@@ -433,8 +428,9 @@ def test_i13_asymmetric_targets():
 @pytest.mark.asyncio
 async def test_calib_table_schema_and_crud(tmp_path):
     """Verify calib table creation with required columns and async CRUD operations."""
-    from edge.store.db import Database, init_db
     import aiosqlite
+
+    from edge.store.db import init_db
 
     db_path = tmp_path / "test_edge.db"
     db = await init_db(db_path)
@@ -470,6 +466,7 @@ async def test_calib_table_schema_and_crud(tmp_path):
 async def test_telegram_bridge_graceful_shutdown():
     """Verify TelegramBridge stop() shuts down within 3 seconds without hanging."""
     import time
+
     from edge.tg.bot import TelegramBridge
 
     cfg = EdgeConfig()  # telegram.enabled is False by default
@@ -486,6 +483,7 @@ async def test_telegram_bridge_graceful_shutdown():
 async def test_coindcx_ws_503_backoff_and_15m_rest_fallback():
     """Verify CoinDCXFeed switches to REST-only for 15 minutes after 3 WS failures and calculates backoff."""
     import time
+
     from edge.ingest.coindcx import CoinDCXFeed
 
     feed = CoinDCXFeed(mock_mode=False)
@@ -594,6 +592,7 @@ def test_veto_sub_hurdle_and_missing_ev_rejection():
 def test_telegram_admin_authorization():
     """Verify that unauthorized Telegram senders are rejected."""
     from unittest.mock import MagicMock
+
     from edge.config import EdgeConfig, TelegramConfig
     from edge.tg.bot import TelegramBridge
 
@@ -735,6 +734,7 @@ async def test_nats_in_memory_wildcard_matching():
 def test_telegram_fail_closed_when_empty_admin_list():
     """Verify that empty admin_chat_ids enforces fail-closed (rejects all commands)."""
     from unittest.mock import MagicMock
+
     from edge.config import EdgeConfig, TelegramConfig
     from edge.tg.bot import TelegramBridge
 
@@ -750,9 +750,9 @@ def test_telegram_fail_closed_when_empty_admin_list():
 @pytest.mark.asyncio
 async def test_live_execution_engine_axiom_a1_disabled():
     """Verify that LiveExecutionEngine raises NotImplementedError per Axiom A1."""
+    from edge.bus.schemas import OrderRequest
     from edge.config import EdgeConfig
     from edge.execution.engine import LiveExecutionEngine
-    from edge.bus.schemas import OrderRequest
 
     cfg = EdgeConfig(execution_mode="live")
     engine = LiveExecutionEngine(cfg)
@@ -784,6 +784,7 @@ def test_cost_modeler_institutional_hurdles():
 async def test_nats_msg_handler_safe_ack_core_vs_jetstream():
     """Verify AsyncNatsBus._msg_handler only acks JetStream messages and suppresses NotJSMessageError."""
     from unittest.mock import AsyncMock, MagicMock
+
     from edge.bus.nats_client import AsyncNatsBus
     from edge.bus.subjects import get_subject_meta
 
@@ -847,10 +848,11 @@ async def test_nats_msg_handler_safe_ack_core_vs_jetstream():
 @pytest.mark.asyncio
 async def test_watchdog_telemetry_sampling_and_db_persistence(tmp_path):
     """Verify Watchdog samples real Process RSS, NATS latency, tick rate, and persists to DB."""
+    import sqlite3
     from unittest.mock import AsyncMock
+
     from edge.health.watchdog import Watchdog
     from edge.store.db import Database
-    import sqlite3
 
     db_path = tmp_path / "test_telemetry.db"
     db = Database(db_path=db_path)
@@ -891,9 +893,10 @@ async def test_telegram_status_command_real_metrics_and_empty_db_fallback(tmp_pa
     """Verify Telegram /status outputs real values from SQLite and falls back gracefully when DB is empty."""
     import json
     from unittest.mock import AsyncMock, MagicMock
-    from edge.config import EdgeConfig, TelegramConfig, DatabaseConfig
-    from edge.tg.bot import TelegramBridge
+
+    from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig
     from edge.store.db import Database
+    from edge.tg.bot import TelegramBridge
 
     db_path = tmp_path / "status_test.db"
     db = Database(db_path=db_path)
@@ -904,7 +907,7 @@ async def test_telegram_status_command_real_metrics_and_empty_db_fallback(tmp_pa
         db=DatabaseConfig(path=str(db_path)),
     )
     bridge = TelegramBridge(cfg)
-    cmd_status = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_status"][0]
+    cmd_status = next(h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_status")
 
     # 1. Empty DB: fallback message
     msg = MagicMock()
@@ -944,9 +947,10 @@ async def test_telegram_status_command_real_metrics_and_empty_db_fallback(tmp_pa
 async def test_veto_service_fail_closed_and_real_geometry():
     """Verify VetoService enforces strict fail-closed on missing spread/funding and computes real geometry."""
     from unittest.mock import AsyncMock
-    from edge.veto.main import VetoService
+
+    from edge.bus.schemas import Candidate, FundingEvent, MarkPriceEvent, SubScores, Tick, encode
     from edge.veto.gates import VetoEngine
-    from edge.bus.schemas import Candidate, SubScores, Tick, FundingEvent, MarkPriceEvent, encode
+    from edge.veto.main import VetoService
 
     engine = VetoEngine(EdgeConfig())
     mock_bus = AsyncMock()
@@ -1040,9 +1044,11 @@ async def test_veto_service_fail_closed_and_real_geometry():
 async def test_strategist_dead_edges_wiring_and_unified_targets():
     """Verify all 14 edges are active: I6 sweep filter, I7 order-flow veto, I10 lead-lag, unified R-multiples."""
     from unittest.mock import AsyncMock
-    from edge.strategist.main import StrategistService
-    from edge.bus.schemas import Bar, Candidate, SubScores
+
     import numpy as np
+
+    from edge.bus.schemas import Bar, Candidate, SubScores
+    from edge.strategist.main import StrategistService
 
     cfg = EdgeConfig()
     mock_bus = AsyncMock()
@@ -1094,9 +1100,10 @@ async def test_strategist_dead_edges_wiring_and_unified_targets():
 async def test_watchdog_three_missed_heartbeats_killswitch():
     """Phase 3: Verify Watchdog halts and emits killswitch if any agent misses 3 heartbeats (90s)."""
     from unittest.mock import AsyncMock
-    from edge.health.watchdog import Watchdog
+
     from edge.bus.schemas import Heartbeat
     from edge.bus.subjects import SUBJECT_CMD_KILLSWITCH
+    from edge.health.watchdog import Watchdog
 
     mock_bus = AsyncMock()
     mock_kill_cb = AsyncMock()
@@ -1125,6 +1132,7 @@ async def test_watchdog_three_missed_heartbeats_killswitch():
 async def test_orchestrator_nats_timeout_and_sentinel():
     """Phase 3: Verify CognitiveOrchestrator enforces strict timeouts on NATS calls."""
     from unittest.mock import AsyncMock
+
     from edge.bus.orchestrator import CognitiveOrchestrator
 
     mock_nats = AsyncMock()
@@ -1147,10 +1155,10 @@ async def test_orchestrator_nats_timeout_and_sentinel():
 @pytest.mark.asyncio
 async def test_telegram_send_with_retry_exponential_backoff():
     """Phase 3: Verify TelegramBridge implements exponential backoff on API timeouts."""
-    import asyncio
     from unittest.mock import AsyncMock, MagicMock
-    from edge.tg.bot import TelegramBridge
+
     from edge.config import EdgeConfig, TelegramConfig
+    from edge.tg.bot import TelegramBridge
 
     cfg = EdgeConfig(telegram=TelegramConfig(enabled=True, bot_token="123456:FAKE_TOKEN_ABC", chat_id="99999", admin_chat_ids=["99999"]))
     bridge = TelegramBridge(cfg)
@@ -1163,7 +1171,7 @@ async def test_telegram_send_with_retry_exponential_backoff():
         nonlocal attempts
         attempts += 1
         if attempts < 3:
-            raise asyncio.TimeoutError("Connection timed out")
+            raise TimeoutError("Connection timed out")
         return MagicMock()
 
     mock_bot.send_message = AsyncMock(side_effect=mock_send_msg)
@@ -1179,8 +1187,9 @@ async def test_news_harvester_staleness_triggers_veto():
     """Phase 3: Verify NewsHarvester staleness (>300s) emits structural_adverse event."""
     import asyncio
     from unittest.mock import AsyncMock
-    from edge.news.harvester import NewsHarvester
+
     from edge.bus.schemas import NewsEvent
+    from edge.news.harvester import NewsHarvester
 
     published_events: list[NewsEvent] = []
 
@@ -1261,8 +1270,9 @@ def test_coindcx_futures_migration_and_fee_epsilon():
 def test_s1_basis_snap_coindcx_usdt_futures():
     """Verify S1 Basis-Snap evaluates Binance vs CoinDCX USDT-M Futures without Spot INR distortion."""
     import numpy as np
-    from edge.strategies.s1_basis import BasisSnapScanner
+
     from edge.features.regime import RegimeState
+    from edge.strategies.s1_basis import BasisSnapScanner
 
     regime_up = RegimeState("TREND_UP", "VOL_LOW", 95000.0, 94000.0, 0.001, 0.4)
     # CoinDCX Futures at 93,500 USDT vs Binance Futures at 96,000 USDT (discount ~ -2.6%)
@@ -1421,7 +1431,7 @@ def test_soft_veto_firing_threshold_and_tiers():
         ev_net=25.0,
         hurdle=15.0,
     )
-    ctx_veto = GateContext(funding_rate_ann=0.20)  # Funding penalty ~0.10 -> 0.85 - 0.10 = 0.75? Let's use 0.25 -> penalty 0.20 -> 0.65
+    GateContext(funding_rate_ann=0.20)  # Funding penalty ~0.10 -> 0.85 - 0.10 = 0.75? Let's use 0.25 -> penalty 0.20 -> 0.65
     dec_veto = engine.evaluate(cand_veto, GateContext(spread_bps=18.0))
     assert dec_veto.passed is False
     assert dec_veto.action == "VETO"
@@ -1475,6 +1485,7 @@ async def test_telegram_positions_command_empty_and_active(tmp_path):
     """Verify /positions returns 'No active positions found.' when empty, and lists open trades when active."""
     import time
     from unittest.mock import AsyncMock, MagicMock
+
     from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig
     from edge.store.db import Database
     from edge.tg.bot import TelegramBridge
@@ -1488,7 +1499,7 @@ async def test_telegram_positions_command_empty_and_active(tmp_path):
         db=DatabaseConfig(path=str(db_path)),
     )
     bridge = TelegramBridge(cfg, db=db)
-    cmd_positions = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_positions"][0]
+    cmd_positions = next(h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_positions")
 
     # 1. Empty positions
     msg = MagicMock()
@@ -1545,6 +1556,7 @@ async def test_telegram_positions_command_empty_and_active(tmp_path):
 async def test_heartbeat_deduplication_and_10_of_10(tmp_path):
     """Verify alias deduplication maps all processes to 10 canonical IDs and shows 10/10."""
     from unittest.mock import AsyncMock, MagicMock
+
     from edge.bus.schemas import Heartbeat
     from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig
     from edge.health.watchdog import CANONICAL_PROCESSES, Watchdog
@@ -1604,7 +1616,7 @@ async def test_heartbeat_deduplication_and_10_of_10(tmp_path):
     assert metrics["ts"] > 0
 
     # 2. Check /status in TelegramBridge
-    cmd_status = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_status"][0]
+    cmd_status = next(h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_status")
     msg = MagicMock()
     msg.from_user.id = 99999
     msg.chat.id = 99999
@@ -1624,6 +1636,7 @@ async def test_soft_reject_logging_and_vetolog_display(tmp_path):
     """Verify Final Score < 0.75 logs LOW_SCORE_REJECT in veto_log and /vetolog displays reason."""
     import time
     from unittest.mock import AsyncMock, MagicMock
+
     from edge.bus.schemas import Candidate, SubScores
     from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig
     from edge.tg.bot import TelegramBridge
@@ -1682,7 +1695,7 @@ async def test_soft_reject_logging_and_vetolog_display(tmp_path):
     assert "G11 Wide Spread" in soft_records[0]["detail"]
 
     # Check /vetolog in TelegramBridge
-    cmd_vetolog = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_vetolog"][0]
+    cmd_vetolog = next(h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_vetolog")
     msg = MagicMock()
     msg.from_user.id = 99999
     msg.chat.id = 99999

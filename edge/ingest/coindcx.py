@@ -15,7 +15,9 @@ import json
 import logging
 import random
 import time
-from typing import Any, Callable, Coroutine
+from collections.abc import Callable, Coroutine
+from typing import Any
+
 import aiohttp
 import websockets
 
@@ -262,8 +264,8 @@ class CoinDCXFeed:
                         for p in self.pairs:
                             try:
                                 await ws.send(json.dumps({"channelName": f"{p}_1m"}))
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.warning(f"[CoinDCX] Failed to join channel {p}_1m: {exc}")
 
                         async for msg in ws:
                             if not self._running:

@@ -10,19 +10,18 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
-from datetime import datetime, timedelta, timezone
 import json
-from pathlib import Path
 import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
+
 import aiosqlite
 import pytest
 
 from edge.bus.schemas import (
     Candidate,
     Heartbeat,
-    JournalAck,
     Kill,
     NewsEvent,
     OpenInterestEvent,
@@ -32,20 +31,16 @@ from edge.bus.schemas import (
     encode,
 )
 from edge.bus.subjects import (
-    SUBJECT_CMD_KILLSWITCH,
-    SUBJECT_EXECUTION_FILL,
-    SUBJECT_HEALTH_BEAT,
-    SUBJECT_JOURNAL_ACK,
     SUBJECT_VETO_DECISION,
 )
-from edge.config import EdgeConfig, TelegramConfig, DatabaseConfig
+from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig
 from edge.store.db import Database
+from edge.strategist.main import StrategistService
 from edge.tg.bot import TelegramBridge
 from edge.tracker.main import TrackerService
 from edge.tracker.tracker import TradeTracker
 from edge.veto.gates import VetoEngine
 from edge.veto.main import VetoService
-from edge.strategist.main import StrategistService
 
 
 @pytest.mark.asyncio
@@ -140,7 +135,7 @@ async def test_task2_telegram_db_persistence_and_callback_auth(tmp_path):
     bridge._last_signal_id = sig_id
 
     # 1. Test cmd_fill persists fill in DB
-    cmd_fill_fn = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_fill"][0]
+    cmd_fill_fn = next(h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_fill")
     msg = MagicMock()
     msg.from_user.id = 88888
     msg.chat.id = 88888
@@ -161,7 +156,7 @@ async def test_task2_telegram_db_persistence_and_callback_auth(tmp_path):
             assert float(row["px"]) == 5005000.0
 
     # 2. Test Callback Query Authorization Check
-    handle_cb_fn = [h.callback for h in bridge.dp.callback_query.handlers if h.callback.__name__ == "handle_callback_query"][0]
+    handle_cb_fn = next(h.callback for h in bridge.dp.callback_query.handlers if h.callback.__name__ == "handle_callback_query")
 
     # 2a. Unauthorized callback click
     unauth_call = MagicMock()

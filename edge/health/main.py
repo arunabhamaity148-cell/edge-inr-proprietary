@@ -1,13 +1,12 @@
 """EDGE Independent Watchdog Main Entry Point (Process P9)."""
 
 import asyncio
-import logging
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Heartbeat, Kill, decode

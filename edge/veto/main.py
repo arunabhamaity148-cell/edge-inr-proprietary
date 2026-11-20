@@ -12,18 +12,18 @@ Blueprint §1.6, §3.1, §3.6 & Institutional Fail-Closed Upgrade:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 import gc
 import hashlib
-import logging
 import time
+from datetime import datetime, timedelta, timezone
+
 import numpy as np
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (

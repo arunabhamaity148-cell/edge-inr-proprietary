@@ -8,16 +8,15 @@ A0 broadcasts a degraded status alert to A4 (Risk & Veto Architect).
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
 import time
+from dataclasses import dataclass
 from typing import Any
+
 import structlog
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import Heartbeat, Kill, decode, encode
+from edge.bus.schemas import Heartbeat, encode
 from edge.bus.subjects import (
-    SUBJECT_CMD_KILLSWITCH,
-    SUBJECT_HEALTH_BEAT,
     SUBJECT_HEALTH_DEGRADED,
 )
 
@@ -146,7 +145,7 @@ class CognitiveOrchestrator:
             payload = encode(message) if not isinstance(message, bytes) else message
             await asyncio.wait_for(self.nats.publish(subject, payload), timeout=timeout_s)
             return True
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error("nats_publish_timeout", subject=subject, timeout_s=timeout_s)
             return False
         except Exception as exc:
@@ -166,7 +165,7 @@ class CognitiveOrchestrator:
         try:
             res = await asyncio.wait_for(self.nats.request(subject, payload, timeout=timeout_s), timeout=timeout_s)
             return res.data if hasattr(res, "data") else bytes(res)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error("nats_request_timeout_fail_closed", subject=subject, timeout_s=timeout_s)
             return None
         except Exception as exc:
@@ -200,7 +199,7 @@ class CognitiveOrchestrator:
                 await asyncio.sleep(10.0)
             except asyncio.CancelledError:
                 break
-            except Exception as exc:
+            except Exception:
                 logger.error("orchestrator_loop_exception", exc_info=True)
                 await asyncio.sleep(3.0)
 

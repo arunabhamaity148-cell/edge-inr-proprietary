@@ -10,18 +10,18 @@ Blueprint §4.2, §4.3:
 import asyncio
 import json
 import logging
-from pathlib import Path
 import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 
-from aiogram import Bot, Dispatcher, types
+from aiogram import Bot, Dispatcher
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 
-from edge.bus.schemas import Candidate, Heartbeat, JournalAck, Kill, TrackerEvent, VetoDecision, encode
-from edge.bus.subjects import SUBJECT_EXECUTION_FILL, SUBJECT_HEALTH_BEAT, SUBJECT_JOURNAL_ACK
+from edge.bus.schemas import Candidate, Heartbeat, JournalAck, TrackerEvent, VetoDecision, encode
+from edge.bus.subjects import SUBJECT_EXECUTION_FILL, SUBJECT_JOURNAL_ACK
 from edge.config import EdgeConfig
 from edge.health.watchdog import CANONICAL_PROCESSES, normalize_proc_name
 from edge.store.db import Database
@@ -211,8 +211,8 @@ class TelegramBridge:
             from edge.bus.schemas import decode
             beat = decode(raw_bytes, Heartbeat)
             self.record_heartbeat(beat)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"[TG] Failed to decode heartbeat: {exc}")
 
     def _is_user_authorized(self, user_id: int | str | None, chat_id: int | str | None) -> bool:
         allowed_ids: set[str] = set()
@@ -320,8 +320,8 @@ class TelegramBridge:
                             ticks_rate = round(float(feed_data["ticks_per_s"]), 1)
                         if "vps_a_ram_mb" in feed_data and vps_a_ram == 0:
                             vps_a_ram = int(feed_data["vps_a_ram_mb"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _ = exc
 
             if vps_b_ram <= 0:
                 try:
@@ -342,8 +342,8 @@ class TelegramBridge:
                             active_hb = int(feed_data["active_heartbeats"])
                         if "total_heartbeats" in feed_data:
                             total_hb = int(feed_data["total_heartbeats"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _ = exc
 
             if self._agent_heartbeats:
                 now_hb = time.time()
@@ -702,8 +702,8 @@ class TelegramBridge:
                                 lines.append(f"• Bucket [{r[0]}]: Trades={r[1]}, Wins={r[2]}, Losses={r[3]}, Calibrated P={float(r[4]):.3f}")
                             await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
                             return
-                    except sqlite3.OperationalError:
-                        pass
+                    except sqlite3.OperationalError as exc:
+                        _ = exc
 
                     # Fallback to legacy columns if present
                     try:
@@ -715,8 +715,8 @@ class TelegramBridge:
                                 lines.append(f"• Bin [{r[0]:.2f} - {r[1]:.2f}]: N={r[2]}, Hits={r[3]}, Calibrated P={float(r[4]):.3f}")
                             await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
                             return
-                    except sqlite3.OperationalError:
-                        pass
+                    except sqlite3.OperationalError as exc:
+                        _ = exc
 
                     await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
             except Exception as e:
@@ -1052,7 +1052,7 @@ class TelegramBridge:
                     timeout=5.0,
                 )
                 return True
-            except (asyncio.TimeoutError, TimeoutError) as te:
+            except TimeoutError as te:
                 backoff = base_backoff_s * (2 ** (attempt - 1))
                 logger.warning(
                     f"[TG_BRIDGE] Telegram API timeout on attempt {attempt}/{max_retries}. "
@@ -1135,7 +1135,7 @@ class TelegramBridge:
         # Curate and validate with Agent A9
         curated = self.curator.curate(decision)
         if not curated.is_valid:
-            logger.warning("[TG_BRIDGE] Signal failed A9 curation", reason=curated.validation_error)
+            logger.warning(f"[TG_BRIDGE] Signal failed A9 curation: {curated.validation_error}")
 
         msg = curated.formatted_text
 

@@ -8,9 +8,10 @@ Blueprint §1.7:
 
 import json
 import logging
-from pathlib import Path
 import time
+from pathlib import Path
 from typing import Any
+
 import aiosqlite
 
 logger = logging.getLogger("edge.store.db")
@@ -144,8 +145,8 @@ class Database:
             # Automatic schema migration for existing databases
             try:
                 await db.execute("ALTER TABLE metrics ADD COLUMN tick_rate REAL DEFAULT 0.0;")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"[DB] Migration notice: {exc}")
             await db.commit()
             logger.info(f"[DB] Initialized schema at {self.db_path}")
 

@@ -9,11 +9,10 @@ Strict institutional trading rules:
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 import asyncio
-from dataclasses import dataclass, field
 import time
-from typing import Any
+from abc import ABC, abstractmethod
+
 import structlog
 
 from edge.bus.schemas import OrderFill, OrderRequest
@@ -157,7 +156,10 @@ class LiveExecutionEngine(BaseExecutionEngine):
 
     async def execute_order(self, order: OrderRequest) -> OrderFill:
         """Submit live order to exchange via CCXT."""
-        # Enforce Axiom A1: No direct programmatic order placement allowed in production
+        logger.critical(
+            "Axiom A1 violation: Direct API execution is permanently disabled. Manual execution only.",
+            order_id=order.sig_id,
+        )
         raise NotImplementedError("Direct API execution is permanently disabled by Axiom A1. Manual execution only.")
 
     async def cancel_order(self, order_id: str) -> bool:

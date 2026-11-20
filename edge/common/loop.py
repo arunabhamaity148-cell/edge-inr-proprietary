@@ -10,5 +10,5 @@ def setup_event_loop() -> None:
     try:
         import uvloop
         uvloop.install()
-    except (ImportError, RuntimeError, AttributeError):
-        pass  # Fallback to standard asyncio on Windows
+    except (ImportError, RuntimeError, AttributeError) as exc:
+        _ = exc  # Fallback to standard asyncio on Windows

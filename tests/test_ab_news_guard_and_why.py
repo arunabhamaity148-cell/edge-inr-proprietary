@@ -1,30 +1,38 @@
 """Tests for News Guard A/B Test Toggle and /why Signal Diagnosis Telegram Command."""
 
-import asyncio
 import logging
-from pathlib import Path
-import sqlite3
 import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from edge.bus.schemas import Candidate, SubScores
-from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig, VetoConfig, load_config
+from edge.config import (
+    ConfigValidationError,
+    DatabaseConfig,
+    EdgeConfig,
+    TelegramConfig,
+    VetoConfig,
+    load_config,
+    validate_config,
+)
 from edge.tg.bot import TelegramBridge
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
-from edge.veto.main import VetoService
 
 
 def test_config_news_guard_toggle():
-    """Verify config/edge.yaml sets news_guard_enabled: false and parses into VetoConfig."""
+    """Verify config/edge.yaml sets news_guard_enabled: true and parses into VetoConfig."""
     cfg = load_config()
-    assert cfg.veto.news_guard_enabled is False
+    assert cfg.veto.news_guard_enabled is True
 
     # Default without explicit yaml is True
     default_veto = VetoConfig()
     assert default_veto.news_guard_enabled is True
+
+    # P0-14: Disabling outside backtest/test must fail validation
+    with pytest.raises(ConfigValidationError):
+        validate_config(EdgeConfig(env="paper", veto=VetoConfig(news_guard_enabled=False)))
 
 
 def test_news_guard_disabled_bypasses_macro_blackout_and_structural_news(caplog):
@@ -273,7 +281,7 @@ async def test_help_menu_includes_why():
         )
     )
     bridge = TelegramBridge(cfg)
-    cmd_help = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_help"][0]
+    cmd_help = next(h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_help")
 
     msg = MagicMock()
     msg.from_user.id = 12345

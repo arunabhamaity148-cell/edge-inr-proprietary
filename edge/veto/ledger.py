@@ -6,9 +6,9 @@ Blueprint §1.7, §3.7:
 """
 
 import logging
-from pathlib import Path
 import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 
 from edge.bus.schemas import VetoDecision
@@ -71,12 +71,12 @@ class VetoLedger:
                             for k, v in sorted_penalties:
                                 clean_k = k.replace("_", " ").title()
                                 penalty_reasons.append(f"{clean_k} (-{v:.2f})")
-                        
+
                         why_str = ", ".join(penalty_reasons[:2]) if penalty_reasons else "Score below 0.75 threshold"
                         cand_pair = decision.candidate.pair if (decision.candidate and getattr(decision.candidate, "pair", None)) else ""
                         pair_prefix = f"[{cand_pair}] " if cand_pair else ""
                         soft_detail = f"{pair_prefix}Score {decision.conf_final:.2f} due to {why_str}"
-                        
+
                         conn.execute(
                             """
                             INSERT INTO veto_log (ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash)

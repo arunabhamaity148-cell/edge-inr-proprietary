@@ -12,7 +12,7 @@ import numpy as np
 class Ring:
     """Circular ring buffer for zero-allocation rolling window feature calculation."""
 
-    __slots__ = ("buf", "n", "i", "full")
+    __slots__ = ("buf", "full", "i", "n")
 
     def __init__(self, cols: int, cap: int):
         self.buf: np.ndarray = np.empty((cap, cols), dtype=np.float32)
