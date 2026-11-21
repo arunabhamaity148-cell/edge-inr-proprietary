@@ -149,6 +149,7 @@ class StrategistService:
         self._pending_live_bars: list[Bar] = []
         self._last_backfilled_close_ts: dict[tuple[str, str, str], int] = {}
         self._last_s1_warn_ts: dict[str, float] = {}
+        self._last_fx_warn_ts: float = 0.0
 
         self._last_event_ts = time.time()
 
@@ -497,15 +498,16 @@ class StrategistService:
             )
             if c2:
                 logger.info(f"[DEBUG] Candidate generated: {c2.pair} - {c2.strat}")
-                # I6: Liquidity sweep validation confirmation
+                # I6: Liquidity sweep validation confirmation (evaluate sweep candle tail_15m[-2])
                 prior_swing = float(np.min(tail_15m[-20:-2, 3])) if c2.dir.upper() == "LONG" else float(np.max(tail_15m[-20:-2, 2]))
+                sweep_idx = -2 if len(tail_15m) >= 2 else -1
                 i6_trig, i6_score = evaluate_i6_sweep_pattern(
                     prior_swing=prior_swing,
-                    candle_high=float(tail_15m[-1, 2]),
-                    candle_low=float(tail_15m[-1, 3]),
-                    candle_close=float(tail_15m[-1, 4]),
+                    candle_high=float(tail_15m[sweep_idx, 2]),
+                    candle_low=float(tail_15m[sweep_idx, 3]),
+                    candle_close=float(tail_15m[sweep_idx, 4]),
                     atr_val=feat.atr_14 if (feat and feat.atr_14 > 0) else bar.close * 0.015,
-                    bar_vol=float(tail_15m[-1, 5]),
+                    bar_vol=float(tail_15m[sweep_idx, 5]),
                     adv_bar_vol=float(np.mean(tail_15m[:, 5])),
                     is_long_sweep=(c2.dir.upper() == "LONG"),
                 )
@@ -754,11 +756,20 @@ class StrategistService:
 
         # I5: Fiat Premium Divergence (w=0.05)
         inr_px = self._latest_price.get(f"coindcx:{norm_sym}", self._latest_price.get(norm_sym, bar.close))
-        usdt_rate = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr"))
-        if not usdt_rate:
-            if self.config.env != "test" and "pytest" not in sys.modules:
-                raise ValueError("Missing USDT/INR live FX rate in price cache")
-            usdt_rate = 90.0
+        usdt_rate = (
+            self._latest_price.get("coindcx:usdt_inr")
+            or self._latest_price.get("usdt_inr")
+            or self._latest_price.get("coindcx:usdtinr")
+            or self._latest_price.get("usdtinr")
+        )
+        has_inr_spot = usdt_rate is not None and usdt_rate > 0
+        if not usdt_rate or usdt_rate <= 0:
+            now_ts = time.time()
+            if now_ts - self._last_fx_warn_ts > 60.0:
+                logger.warning("[STRATEGIST] Missing live USDT/INR FX rate in price cache; falling back to 90.0")
+                self._last_fx_warn_ts = now_ts
+            usdt_rate = float(getattr(self.config, "default_usdt_inr", 90.0))
+
         binance_px = self._latest_price.get(f"binance:{norm_sym}", self._latest_price.get("btcusdt", bar.close / usdt_rate))
         i5_res = evaluate_i5_fiat_premium(
             coindcx_btc_inr=inr_px,
@@ -766,7 +777,11 @@ class StrategistService:
             usdt_inr=usdt_rate,
             premium_z=basis_z,
         )
-        e_i5 = 1.0 if (not i5_res.get("hard_veto", False) and abs(basis_z) <= 2.5) else 0.0
+        # Treat direct USDT-M futures quotes as e_i5 = 1.0 when INR spot FX is absent or within acceptable premium
+        if not has_inr_spot and raw_cand.is_futures:
+            e_i5 = 1.0
+        else:
+            e_i5 = 1.0 if (not i5_res.get("hard_veto", False) and abs(basis_z) <= 2.5) else 0.0
         if i5_res.get("hard_veto", False):
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} I5 fiat premium divergence; penalizing I5 edge")
 
@@ -776,13 +791,14 @@ class StrategistService:
             if (len(tail_15m) >= 20 and raw_cand.dir.upper() == "LONG")
             else (float(np.max(tail_15m[-20:-2, 2])) if len(tail_15m) >= 20 else bar.close)
         )
+        sweep_idx = -2 if len(tail_15m) >= 2 else -1
         i6_trig, _i6_score = evaluate_i6_sweep_pattern(
             prior_swing=prior_swing,
-            candle_high=float(tail_15m[-1, 2]) if len(tail_15m) > 0 else bar.high,
-            candle_low=float(tail_15m[-1, 3]) if len(tail_15m) > 0 else bar.low,
-            candle_close=float(tail_15m[-1, 4]) if len(tail_15m) > 0 else bar.close,
+            candle_high=float(tail_15m[sweep_idx, 2]) if len(tail_15m) > 0 else bar.high,
+            candle_low=float(tail_15m[sweep_idx, 3]) if len(tail_15m) > 0 else bar.low,
+            candle_close=float(tail_15m[sweep_idx, 4]) if len(tail_15m) > 0 else bar.close,
             atr_val=atr_val,
-            bar_vol=float(tail_15m[-1, 5]) if len(tail_15m) > 0 else bar.volume,
+            bar_vol=float(tail_15m[sweep_idx, 5]) if len(tail_15m) > 0 else bar.volume,
             adv_bar_vol=float(np.mean(tail_15m[:, 5])) if len(tail_15m) > 0 else bar.volume,
             is_long_sweep=(raw_cand.dir.upper() == "LONG"),
         )
@@ -886,7 +902,11 @@ class StrategistService:
         if weighted_edge_score <= 0.0:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: no confirming quantitative edges (score=0.0) (P2-29)")
             return
-        conf_weighted = weighted_edge_score
+
+        # Combine calibrated setup confidence (raw_cand.conf_raw ~0.78-0.95) with normalized edge confirmation.
+        # Measurable active edges ceiling is ~0.60 (accounting for inactive/hardcoded-zero e_i7 and non-fade e_i1/e_i4).
+        norm_edge_score = min(1.0, weighted_edge_score / 0.60)
+        conf_weighted = round(min(0.95, max(0.0, 0.50 * raw_cand.conf_raw + 0.50 * norm_edge_score)), 3)
 
         # Log candidate evaluation and edge score
         logger.info(f"[DEBUG] Candidate score: {raw_cand.pair} - Edge Score: {conf_weighted}")
@@ -957,6 +977,15 @@ class StrategistService:
             )
             return
 
+        # Convert final_notional cleanly to USDT when quote_currency == "USDT" (P0 fix)
+        cand_quote_curr = getattr(raw_cand, "quote_currency", "USDT")
+        cand_is_futures = getattr(raw_cand, "is_futures", True)
+        if cand_is_futures or cand_quote_curr == "USDT":
+            cand_notional = round(final_notional / usdt_rate, 2)
+            cand_quote_curr = "USDT"
+        else:
+            cand_notional = final_notional
+
         # Form finalized, fully-wired Candidate struct
         cand = Candidate(
             sig_id=raw_cand.sig_id,
@@ -972,7 +1001,7 @@ class StrategistService:
             tp=final_tp,
             tp_pct=raw_cand.tp_pct,
             risk_pct=final_risk_pct,
-            notional_inr=final_notional,
+            notional_inr=cand_notional,
             conf_raw=conf_weighted,
             sub_scores=raw_cand.sub_scores,
             ttl_s=raw_cand.ttl_s,
@@ -985,8 +1014,8 @@ class StrategistService:
             ev_net=eff_ev,
             hurdle=eff_hurdle,
             is_futures=raw_cand.is_futures,
-            quote_currency="USDT",
-            settle_currency="USDT",
+            quote_currency=cand_quote_curr,
+            settle_currency="USDT" if cand_quote_curr == "USDT" else "INR",
             contract_type="perpetual" if raw_cand.is_futures else "spot",
         )
         assert cand.quote_currency in ("USDT", "INR", "USD"), f"Invalid quote_currency {cand.quote_currency}"
@@ -994,9 +1023,14 @@ class StrategistService:
         # Publish to candidate subjects
         await self.bus.publish(SUBJECT_SIGNAL_CANDIDATE, cand)
         await self.bus.publish(SUBJECT_V2_SIGNAL, cand)
+        notional_disp = (
+            f"{cand.notional_inr:,.2f} USDT"
+            if cand.quote_currency == "USDT"
+            else f"₹{cand.notional_inr:,.0f} INR"
+        )
         logger.info(
             f"[STRATEGIST] 🚀 Emitted candidate {cand.sig_id} ({cand.strat} {cand.dir}): "
-            f"risk={cand.risk_pct*100:.2f}% notional={cand.notional_inr:,.0f} {cand.quote_currency} EV={cand.ev_net:.1f}bps"
+            f"risk={cand.risk_pct*100:.2f}% notional={notional_disp} EV={cand.ev_net:.1f}bps"
         )
 
 

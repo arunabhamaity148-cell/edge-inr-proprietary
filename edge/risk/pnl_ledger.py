@@ -201,7 +201,7 @@ class PnLLedger:
             "exit_px": exit_px,
             "qty": qty,
             "gross_pnl_usd": gross_pnl_usd,
-            "fee_usd": fee_usd,
+            "fee_usd": eff_fee,
             "funding_usd": funding_usd,
             "net_pnl_usd": net_pnl_usd,
             "net_pnl_pct": net_pnl_pct,

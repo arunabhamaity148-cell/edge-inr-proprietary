@@ -160,28 +160,34 @@ class NewsHarvester:
             await asyncio.sleep(self.poll_interval_s)
 
     async def _poll_feeds(self) -> None:
-        """Poll public RSS feed with strict 5.0s network timeout."""
+        """Poll public RSS feeds with strict 5.0s network timeout and multi-feed resilience."""
         headers = {"User-Agent": "EDGE-Proprietary-Bot/1.0"}
         timeout = aiohttp.ClientTimeout(total=5.0)
+        feeds = [
+            ("https://www.coindesk.com/arc/outboundfeeds/rss/", "coindesk_rss", "coindesk.com"),
+            ("https://cointelegraph.com/rss", "cointelegraph_rss", "cointelegraph.com"),
+            ("https://decrypt.co/feed", "decrypt_rss", "decrypt.co"),
+        ]
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            try:
-                async with session.get("https://www.coindesk.com/arc/outboundfeeds/rss/") as resp:
-                    if resp.status == 200:
-                        text = await resp.text()
-                        items = text.split("<item>")
-                        for item in items[1:6]:
-                            if "<title>" in item and "</title>" in item:
-                                title = item.split("<title>")[1].split("</title>")[0]
-                                title = title.replace("<![CDATA[", "").replace("]]>", "").strip()
-                                await self.process_headline(
-                                    title=title,
-                                    src="coindesk_rss",
-                                    domain="coindesk.com",
-                                    tier="T2",
-                                )
-                        self._last_successful_poll_ts = time.time()
-            except Exception as e:
-                logger.debug(f"[NEWS_HARVESTER] Feed fetch notice: {e}")
+            for url, src, domain in feeds:
+                try:
+                    async with session.get(url) as resp:
+                        if resp.status == 200:
+                            text = await resp.text()
+                            items = text.split("<item>")
+                            for item in items[1:6]:
+                                if "<title>" in item and "</title>" in item:
+                                    title = item.split("<title>")[1].split("</title>")[0]
+                                    title = title.replace("<![CDATA[", "").replace("]]>", "").strip()
+                                    await self.process_headline(
+                                        title=title,
+                                        src=src,
+                                        domain=domain,
+                                        tier="T2",
+                                    )
+                            self._last_successful_poll_ts = time.time()
+                except Exception as e:
+                    logger.debug(f"[NEWS_HARVESTER] Feed fetch notice ({domain}): {e}")
 
     def stop(self) -> None:
         self._running = False

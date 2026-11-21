@@ -2,6 +2,7 @@
 
 import asyncio
 import signal
+from collections import deque
 
 try:
     import uvloop
@@ -73,11 +74,22 @@ async def main() -> None:
 
     hb_task = asyncio.create_task(heartbeat_loop())
 
+    seen_tg_sigs: set[str] = set()
+    seen_tg_deque: deque[str] = deque(maxlen=500)
+
     async def on_veto_decision_msg(raw_bytes: bytes) -> None:
         nonlocal last_tg_event_ts
         last_tg_event_ts = time.time()
         try:
             decision = decode(raw_bytes, VetoDecision)
+            if decision.sig_id in seen_tg_sigs:
+                logger.debug(f"[TG_BRIDGE] Duplicate veto decision #{decision.sig_id} skipped.")
+                return
+            seen_tg_sigs.add(decision.sig_id)
+            seen_tg_deque.append(decision.sig_id)
+            if len(seen_tg_deque) == seen_tg_deque.maxlen:
+                seen_tg_sigs.intersection_update(seen_tg_deque)
+
             if decision.passed and decision.action in PASSING_VETO_ACTIONS:
                 await bridge.broadcast_signal(decision)
         except Exception as e:

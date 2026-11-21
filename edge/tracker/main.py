@@ -20,6 +20,7 @@ import gc
 import json
 import signal
 import time
+from collections import deque
 from typing import TYPE_CHECKING, Any
 
 try:
@@ -74,6 +75,8 @@ class TrackerService:
         self.pnl_ledger = pnl_ledger
         self.paused: bool = False
         self._last_event_ts: float = time.time()
+        self._processed_sig_ids: deque[str] = deque(maxlen=500)
+        self._processed_sig_set: set[str] = set()
 
     async def on_veto_decision_msg(self, raw_bytes: bytes) -> None:
         """Register newly approved candidate signals in PENDING state awaiting fill (P0-08, R10)."""
@@ -86,6 +89,14 @@ class TrackerService:
             decision = decode(raw_bytes, VetoDecision)
             if not decision.passed or decision.action not in PASSING_VETO_ACTIONS:
                 return
+
+            if decision.sig_id in self._processed_sig_set:
+                logger.debug(f"[TRACKER] Duplicate veto decision #{decision.sig_id} skipped.")
+                return
+            self._processed_sig_set.add(decision.sig_id)
+            self._processed_sig_ids.append(decision.sig_id)
+            if len(self._processed_sig_ids) == self._processed_sig_ids.maxlen:
+                self._processed_sig_set = set(self._processed_sig_ids)
 
             c = decision.candidate
             if c is None:

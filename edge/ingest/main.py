@@ -254,6 +254,7 @@ async def main() -> None:
         hb_task.cancel()
         binance_feed.stop()
         coindcx_feed.stop()
+        parquet_writer.close()
         await coindcx_feed.close()
         await bus.close()
 

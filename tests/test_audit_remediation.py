@@ -1,6 +1,7 @@
 """Tests for P0-05 audit remediation: pytest backdoor removal and runtime fail-closed."""
 
 import sys
+from datetime import UTC
 from unittest.mock import patch
 
 import msgspec
@@ -711,3 +712,621 @@ async def test_t9_s1_missing_usdtinr_does_not_crash_or_block_s2():
     finally:
         if saved_pytest is not None:
             sys.modules["pytest"] = saved_pytest
+
+
+# ===========================================================================
+# P0 / P1 AUDIT REMEDIATION REGRESSION SUITE
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_p0_1_usdtinr_live_crash_removed():
+    """Verify missing live USDT/INR in production falls back safely without ValueError."""
+    async def _run():
+        import dataclasses
+        import sys
+        import time
+        from unittest.mock import AsyncMock
+
+        import numpy as np
+
+        from edge.bus.schemas import Bar, Candidate, FeatureEvent, SubScores
+        from edge.config import load_config
+        from edge.strategist.main import StrategistService
+
+        cfg = load_config()
+        cfg = dataclasses.replace(cfg, env="production")
+        bus = AsyncMock()
+        svc = StrategistService(bus, cfg)
+
+        now_ms = int(time.time() * 1000)
+        feat = FeatureEvent(
+            venue="coindcx",
+            symbol="BTCUSDT",
+            timeframe="15m",
+            ts=now_ms,
+            close=50050.0,
+            atr_14=750.0,
+            rvol_20=1.5,
+            rsi_14=50.0,
+            ema_50=50000.0,
+            ema_200=49500.0,
+            trend_state="TREND_UP",
+            vol_state="VOL_MED",
+        )
+        svc._latest_features[("coindcx", "btc_usdt", "15m")] = (time.time(), feat)
+        cand = Candidate(
+            sig_id="S2-TEST-P0-1",
+            ts=now_ms,
+            venue="coindcx",
+            pair="BTC/USDT:USDT",
+            dir="LONG",
+            strat="S2-SWEEP",
+            ver="2.0",
+            entry_lo=50000.0,
+            entry_hi=50100.0,
+            sl=49500.0,
+            tp=[51000.0, 52000.0, 0.0],
+            tp_pct=[0.5, 0.5, 0.0],
+            risk_pct=0.01,
+            notional_inr=100000.0,
+            conf_raw=0.88,
+            sub_scores=SubScores(setup=0.90, align=0.85, regime=0.85, rail=0.80, news=0.80),
+            ttl_s=300,
+            max_hold_h=24,
+            reason="S2 sweep test",
+            is_futures=True,
+        )
+
+        bar = Bar(
+            venue="coindcx",
+            symbol="BTCUSDT",
+            timeframe="15m",
+            open_ts=now_ms - 900000,
+            close_ts=now_ms,
+            open=50050.0,
+            high=50200.0,
+            low=49400.0,
+            close=50050.0,
+            volume=50.0,
+            is_closed=True,
+            stale=False,
+        )
+        tail_15m = np.zeros((25, 6), dtype=np.float64)
+        for i in range(25):
+            tail_15m[i] = [now_ms - (25 - i) * 900000, 50000.0, 50300.0, 49700.0, 50050.0, 50.0]
+        # Sweep candle at -2
+        tail_15m[-2, 3] = 49400.0
+        tail_15m[-2, 4] = 49900.0
+        tail_1h = np.zeros((30, 6), dtype=np.float64)
+        for i in range(30):
+            tail_1h[i] = [now_ms - (30 - i) * 3600000, 50000.0, 50500.0, 49500.0, 50050.0, 200.0]
+
+        svc._latest_price["coindcx:btc_usdt"] = 50050.0
+        svc._latest_price["binance:btc_usdt"] = 50050.0
+        svc._latest_funding["btc_usdt"] = 0.0001
+
+        saved_pytest = sys.modules.get("pytest")
+        try:
+            if "pytest" in sys.modules:
+                del sys.modules["pytest"]
+            # Must not crash with ValueError("Missing USDT/INR live FX rate in price cache")
+            await svc._process_and_publish_candidate(cand, bar, "btc_usdt", tail_15m, tail_1h)
+            assert bus.publish.called
+        finally:
+            if saved_pytest is not None:
+                sys.modules["pytest"] = saved_pytest
+
+    import asyncio
+    await asyncio.wait_for(_run(), timeout=10.0)
+
+
+@pytest.mark.asyncio
+async def test_p0_2_confidence_scoring_and_i6_sweep_candle():
+    """Verify e_i6 checks sweep candle tail_15m[-2] and combined score clears 0.75."""
+    async def _run():
+        import time
+        from unittest.mock import AsyncMock
+
+        import numpy as np
+
+        from edge.bus.schemas import Bar, Candidate, SubScores
+        from edge.config import load_config
+        from edge.strategist.main import StrategistService
+
+        cfg = load_config()
+        bus = AsyncMock()
+        svc = StrategistService(bus, cfg)
+
+        now_ms = int(time.time() * 1000)
+        cand = Candidate(
+            sig_id="S2-TEST-P0-2",
+            ts=now_ms,
+            venue="coindcx",
+            pair="BTC/USDT:USDT",
+            dir="LONG",
+            strat="S2-SWEEP",
+            ver="2.0",
+            entry_lo=50000.0,
+            entry_hi=50100.0,
+            sl=49500.0,
+            tp=[51000.0, 52000.0, 0.0],
+            tp_pct=[0.5, 0.5, 0.0],
+            risk_pct=0.01,
+            notional_inr=100000.0,
+            conf_raw=0.86,
+            sub_scores=SubScores(setup=0.92, align=0.85, regime=0.88, rail=0.85, news=0.80),
+            ttl_s=300,
+            max_hold_h=24,
+            reason="S2 sweep test",
+            is_futures=True,
+        )
+
+        bar = Bar(
+            venue="coindcx",
+            symbol="BTCUSDT",
+            timeframe="15m",
+            open_ts=now_ms - 900000,
+            close_ts=now_ms,
+            open=49900.0,
+            high=50200.0,
+            low=49800.0,
+            close=50050.0,
+            volume=80.0,
+            is_closed=True,
+            stale=False,
+        )
+        tail_15m = np.zeros((25, 6), dtype=np.float64)
+        for i in range(25):
+            tail_15m[i] = [now_ms - (25 - i) * 900000, 50000.0, 50300.0, 49700.0, 50050.0, 50.0]
+        # Sweep candle is at index -2: sweeps prior swing low (49700) down to 49400 and closes at 49850
+        tail_15m[-2] = [now_ms - 1800000, 49900.0, 50100.0, 49400.0, 49850.0, 120.0]
+        # Confirmation candle is at index -1: closes above prior swing low
+        tail_15m[-1] = [now_ms - 900000, 49850.0, 50200.0, 49800.0, 50050.0, 80.0]
+
+        tail_1h = np.zeros((30, 6), dtype=np.float64)
+        for i in range(30):
+            tail_1h[i] = [now_ms - (30 - i) * 3600000, 50000.0, 50500.0, 49500.0, 50050.0, 200.0]
+
+        svc._latest_price["coindcx:btc_usdt"] = 50050.0
+        svc._latest_price["binance:btc_usdt"] = 50050.0
+        svc._latest_price["usdt_inr"] = 90.0
+        svc._latest_funding["btc_usdt"] = 0.0001
+
+        await svc._process_and_publish_candidate(cand, bar, "btc_usdt", tail_15m, tail_1h)
+        assert bus.publish.called
+        emitted_cand = bus.publish.call_args[0][1]
+        assert emitted_cand.conf_raw >= 0.78, f"Expected conf >= 0.78, got {emitted_cand.conf_raw}"
+        assert emitted_cand.conf_raw <= 0.95
+
+    import asyncio
+    await asyncio.wait_for(_run(), timeout=10.0)
+
+
+@pytest.mark.asyncio
+async def test_p0_3_veto_dedup_rvol_and_g11_depth():
+    """Verify Veto deduplication, RVOL breakout safety, and G11 depth ratio."""
+    async def _run():
+        import time
+        from unittest.mock import AsyncMock
+
+        from edge.bus.schemas import Candidate, FeatureEvent, SubScores, encode
+        from edge.config import load_config
+        from edge.veto.gates import VetoEngine
+        from edge.veto.ledger import VetoLedger
+        from edge.veto.main import VetoService
+
+        cfg = load_config()
+        bus = AsyncMock()
+        engine = VetoEngine(cfg)
+        ledger = AsyncMock(spec=VetoLedger)
+        svc = VetoService(engine, ledger, bus)
+
+        now = time.time()
+        norm = "btc_usdt"
+        svc._last_tick_ts[norm] = now
+        svc._latest_price[norm] = 50000.0
+        svc._latest_funding_ann[norm] = 0.05
+        svc._latest_basis_bps[norm] = 2.0
+        svc._latest_spread_bps[norm] = 5.0
+        svc._latest_depth_notional[norm] = 100000.0  # $100k depth
+        svc._latest_depth_mult[norm] = 100000.0
+
+        # RVOL 2.2 breakout bar: must NOT trigger G05 hard veto
+        feat = FeatureEvent(
+            venue="binance",
+            symbol="BTCUSDT",
+            timeframe="1h",
+            ts=int(now * 1000),
+            close=50000.0,
+            atr_14=750.0,
+            rvol_20=2.2,
+            rsi_14=55.0,
+            ema_50=49800.0,
+            ema_200=49500.0,
+            trend_state="CHOP",
+            vol_state="VOL_MED",
+        )
+        await svc.on_feature_msg(encode(feat))
+
+        cand = Candidate(
+            sig_id="VETO-DEDUP-TEST-1",
+            ts=int(now * 1000),
+            venue="coindcx",
+            pair="BTC/USDT:USDT",
+            dir="LONG",
+            strat="S2-SWEEP",
+            ver="2.0",
+            entry_lo=50000.0,
+            entry_hi=50100.0,
+            sl=49500.0,
+            tp=[51000.0, 52000.0, 0.0],
+            tp_pct=[0.5, 0.5, 0.0],
+            risk_pct=0.01,
+            notional_inr=1000.0,  # $1,000 USD notional -> $100k depth / $1k = 100x depth ratio
+            conf_raw=0.88,
+            sub_scores=SubScores(setup=0.90, align=0.85, regime=0.85, rail=0.80, news=0.80),
+            ttl_s=300,
+            max_hold_h=24,
+            reason="Test breakout",
+            is_futures=True,
+            ev_net=35.0,
+            hurdle=15.0,
+        )
+
+        ctx = svc._build_context(cand)
+        assert ctx.depth_mult_05pct is not None and ctx.depth_mult_05pct >= 50.0, f"Expected depth ratio >= 50, got {ctx.depth_mult_05pct}"
+        assert ctx.rvol_pctl is not None and ctx.rvol_pctl < 0.95, f"RVOL 2.2 breakout should not reach p95, got {ctx.rvol_pctl}"
+
+        # Test deduplication: feed candidate message twice
+        cand_bytes = encode(cand)
+        await svc.on_candidate_msg(cand_bytes)
+        first_call_count = bus.publish.call_count
+        assert first_call_count >= 1
+
+        # Second publication with same sig_id must be dropped immediately
+        await svc.on_candidate_msg(cand_bytes)
+        assert bus.publish.call_count == first_call_count, "Duplicate sig_id was not dropped!"
+
+    import asyncio
+    await asyncio.wait_for(_run(), timeout=10.0)
+
+
+def test_p0_4_sub_dollar_pricing_and_notional_formatting():
+    """Verify dynamic magnitude price formatting and clean USDT/INR notional display."""
+    from edge.bus.schemas import Candidate, SubScores, VetoDecision
+    from edge.config import load_config
+    from edge.tg.eval_curator import EvalCurator, format_price
+
+    # 1. Price formatting by magnitude
+    assert format_price(65432.10) == "65,432.10"
+    assert format_price(12.3456) == "12.3456"
+    assert format_price(0.54321) == "0.54321"
+    assert format_price(0.08234) == "0.08234"
+
+    # 2. Callback button under 64 bytes for sub-$1 coin
+    cfg = load_config()
+    curator = EvalCurator(cfg)
+    kb = curator.build_inline_keyboard("2026-XRP-001", 0.52345)
+    btn = kb.inline_keyboard[0][0]
+    assert btn.callback_data == "act:fill:2026-XRP-001:0.52345"
+    assert len(btn.callback_data.encode("utf-8")) <= 64
+
+    # 3. Clean notional without displaying INR with USDT suffix
+    cand = Candidate(
+        sig_id="2026-DOGE-001",
+        ts=1700000000000,
+        venue="coindcx",
+        pair="DOGE/USDT:USDT",
+        dir="LONG",
+        strat="S2-SWEEP",
+        ver="2.0",
+        entry_lo=0.14200,
+        entry_hi=0.14250,
+        sl=0.13800,
+        tp=[0.15000, 0.16000, 0.0],
+        tp_pct=[0.5, 0.5, 0.0],
+        risk_pct=0.01,
+        notional_inr=1000.0,
+        conf_raw=0.88,
+        sub_scores=SubScores(setup=0.90, align=0.85, regime=0.85, rail=0.80, news=0.80),
+        ttl_s=300,
+        max_hold_h=24,
+        reason="DOGE sweep test",
+        is_futures=True,
+    )
+    decision = VetoDecision(
+        sig_id="2026-DOGE-001",
+        ts=1700000000000,
+        passed=True,
+        action="FIRE_T1",
+        conf_raw=0.88,
+        conf_cal=0.88,
+        conf_final=0.88,
+        sub_scores=cand.sub_scores,
+        candidate=cand,
+        veto_reasons=[],
+        veto_hash="abc",
+        size_multiplier=1.0,
+    )
+    curated = curator.curate(decision)
+    assert curated.is_valid
+    # Must show 1,000.00 USDT, NOT "90,000 USDT"
+    assert "1,000.00 USDT" in curated.formatted_text
+    assert "90,000" not in curated.formatted_text
+
+
+def test_p1_5_coindcx_endpoints_and_new_perpetuals():
+    """Verify CoinDCX REST endpoints, symbol matching, and perpetual catalog."""
+    from edge.common.instruments import InstrumentRegistry
+    from edge.ingest.coindcx import CoinDCXFeed
+
+    # Catalog check
+    for sym in ("DOGE_USDT", "LINK_USDT", "ADA_USDT"):
+        inst = InstrumentRegistry.resolve(sym, venue="coindcx")
+        assert inst is not None, f"Missing {sym} in coindcx registry"
+        assert inst.is_futures is True
+        assert inst.raw_symbol.startswith("B-")
+
+    # REST endpoint selection
+    feed = CoinDCXFeed()
+    assert feed.FUTURES_REST_URL == "https://public.coindcx.com"
+
+
+def test_p1_6_news_lexer_contextual_regex():
+    """Verify non-adverse headlines (SEC approval, bridge launch) don't trigger structural adverse."""
+    from edge.news.lexer import NewsLexer
+
+    # 1. Bullish / neutral SEC headlines must NOT trigger structural_adverse
+    res1 = NewsLexer.analyze("SEC approves Bitcoin ETF applications across all issuers")
+    assert not res1.is_structural_adverse, "SEC approval misclassified as structural adverse"
+
+    # 2. Tech bridge launch must NOT trigger structural_adverse
+    res2 = NewsLexer.analyze("New decentralized liquidity bridge launched on Solana")
+    assert not res2.is_structural_adverse, "Bridge launch misclassified as structural adverse"
+
+    # 3. Contextual SEC lawsuit must trigger structural_adverse
+    res3 = NewsLexer.analyze("SEC lawsuit charges crypto exchange with fraud")
+    assert res3.is_structural_adverse is True
+
+    # 4. Contextual bridge hack must trigger structural_adverse
+    res4 = NewsLexer.analyze("Major bridge hack drains $100M in cross-chain exploit")
+    assert res4.is_structural_adverse is True
+
+    # 5. Liquidations matching liquidat\w*
+    res5 = NewsLexer.analyze("Massive long liquidations sweep futures market")
+    assert res5.is_structural_adverse is True
+
+
+def test_p1_7_s3_coil_release_thresholds():
+    """Verify S3 coil relaxes funding to 0.0003 and allows tight coils."""
+    import numpy as np
+
+    from edge.features.regime import RegimeState
+    from edge.strategies.s3_coil import CoilReleaseScanner
+
+    regime = RegimeState(trend="CHOP", vol="VOL_MED", ema50=100.0, ema200=100.0, slope=0.0, rvol_percentile=0.5)
+
+    # 54 bars of tight coil with small bar range (highs ~ 100.8, lows ~ 99.2)
+    highs_tight = np.array([100.0 + np.sin(i) * 0.8 for i in range(55)], dtype=np.float64)
+    lows_tight = np.array([100.0 + np.sin(i) * 0.8 - 0.4 for i in range(55)], dtype=np.float64)
+    opens_tight = np.array([100.0 + np.sin(i) * 0.8 - 0.2 for i in range(55)], dtype=np.float64)
+    closes_tight = np.array([100.0 + np.sin(i) * 0.8 - 0.1 for i in range(55)], dtype=np.float64)
+    volumes_tight = np.full(55, 100.0)
+
+    # Bar [-1]: Directional breakdown downward
+    opens_tight[-1] = 99.0
+    closes_tight[-1] = 97.0
+    highs_tight[-1] = 99.1
+    lows_tight[-1] = 96.9
+    volumes_tight[-1] = 250.0  # RVOL > 1.8
+
+    # Funding rate at 0.0002 (0.02% per 8h, within the new 0.0003 band)
+    cand = CoilReleaseScanner.evaluate(
+        pair="B-BTC_USDT",
+        highs_1h=highs_tight,
+        lows_1h=lows_tight,
+        opens_1h=opens_tight,
+        closes_1h=closes_tight,
+        volumes_1h=volumes_tight,
+        regime=regime,
+        funding_rate=0.0002,
+    )
+    assert cand is not None, "S3 candidate rejected on 0.0002 funding or tight coil"
+    assert cand.strat == "S3-COIL"
+    assert cand.dir == "SHORT"
+    assert cand.sl > cand.entry_hi
+    assert cand.tp[0] < cand.entry_lo
+
+
+@pytest.mark.asyncio
+async def test_p1_8_tracker_normalization_and_pnl_fee(tmp_path):
+    """Verify tracker tick key normalization, pnl ledger fee persistence, and parquet safety."""
+    async def _run():
+        import time
+        from datetime import datetime
+
+        from edge.risk.pnl_ledger import PnLLedger
+        from edge.store.parquet_writer import ParquetDailyWriter
+        from edge.tracker.tracker import _normalize_key
+
+        # 1. Key normalization
+        assert _normalize_key("BTCUSDT", venue="binance") == "BTC_USDT"
+        assert _normalize_key("B-BTC_USDT", venue="coindcx") == "BTC_USDT"
+        assert _normalize_key("BTC/USDT:USDT", venue="binance") == "BTC_USDT"
+
+        # 2. PnL ledger fee_usd persistence
+        db_path = str(tmp_path / "test_pnl.db")
+        ledger = PnLLedger(db_path=db_path, default_equity_usd=10000.0)
+        await ledger.initialize()
+
+        rec = await ledger.record_trade(
+            sig_id="FEE-TEST-1",
+            venue="coindcx",
+            symbol="BTCUSDT",
+            direction="LONG",
+            entry_px=50000.0,
+            exit_px=51000.0,
+            qty=0.1,
+            fee_usd=12.50,
+        )
+        assert rec["fee_usd"] == 12.50
+
+        # 3. Parquet writer does not overwrite existing shard
+        writer = ParquetDailyWriter(base_dir=tmp_path / "parquet")
+        target = writer._get_shard_path("coindcx", "BTC_USDT", datetime.now(UTC))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"existing_shard_bytes")
+
+        # Writing new bar must preserve existing file and create part file
+        writer.write_bar(
+            venue="coindcx",
+            symbol="BTC_USDT",
+            ts_utc_ms=int(time.time() * 1000),
+            open_=50000.0,
+            high=50100.0,
+            low=49900.0,
+            close=50050.0,
+            volume=10.0,
+        )
+        writer.flush_all()
+        writer.close()
+        assert target.read_bytes() == b"existing_shard_bytes"
+
+    import asyncio
+    await asyncio.wait_for(_run(), timeout=10.0)
+
+
+@pytest.mark.asyncio
+async def test_end_to_end_pipeline_strategist_veto_curator():
+    """End-to-end integration test: Strategist -> Veto -> Curator emits exactly 1 valid card."""
+    async def _run():
+        import time
+        from unittest.mock import AsyncMock
+
+        import numpy as np
+
+        from edge.bus.schemas import Bar, Candidate, FeatureEvent, SubScores, encode
+        from edge.config import load_config
+        from edge.strategist.main import StrategistService
+        from edge.tg.eval_curator import EvalCurator
+        from edge.veto.gates import VetoEngine
+        from edge.veto.ledger import VetoLedger
+        from edge.veto.main import VetoService
+
+        cfg = load_config()
+        bus = AsyncMock()
+
+        # 1. Initialize services
+        strat_svc = StrategistService(bus, cfg)
+        veto_engine = VetoEngine(cfg)
+        veto_ledger = AsyncMock(spec=VetoLedger)
+        veto_svc = VetoService(veto_engine, veto_ledger, bus)
+        curator = EvalCurator(cfg)
+
+        now = time.time()
+        now_ms = int(now * 1000)
+        norm = "btc_usdt"
+
+        # Prime market caches
+        strat_svc._latest_price[f"coindcx:{norm}"] = 50000.0
+        strat_svc._latest_price[f"binance:{norm}"] = 50000.0
+        strat_svc._latest_price["usdt_inr"] = 90.0
+        strat_svc._latest_funding[norm] = 0.0001
+
+        veto_svc._last_tick_ts[norm] = now
+        veto_svc._latest_price[norm] = 50000.0
+        veto_svc._latest_funding_ann[norm] = 0.03
+        veto_svc._latest_basis_bps[norm] = 2.0
+        veto_svc._latest_spread_bps[norm] = 4.0
+        veto_svc._latest_depth_notional[norm] = 250000.0
+        veto_svc._latest_depth_mult[norm] = 250000.0
+
+        feat = FeatureEvent(
+            venue="binance",
+            symbol="BTCUSDT",
+            timeframe="1h",
+            ts=now_ms,
+            close=50000.0,
+            atr_14=600.0,
+            rvol_20=2.1,
+            rsi_14=55.0,
+            ema_50=49800.0,
+            ema_200=49500.0,
+            trend_state="TREND_UP",
+            vol_state="VOL_MED",
+        )
+        await veto_svc.on_feature_msg(encode(feat))
+
+        # 2. Strategist candidate processing
+        raw_cand = Candidate(
+            sig_id="E2E-TEST-SIG-01",
+            ts=now_ms,
+            venue="coindcx",
+            pair="BTC/USDT:USDT",
+            dir="LONG",
+            strat="S2-SWEEP",
+            ver="2.0",
+            entry_lo=50000.0,
+            entry_hi=50100.0,
+            sl=49400.0,
+            tp=[51200.0, 52500.0, 0.0],
+            tp_pct=[0.5, 0.5, 0.0],
+            risk_pct=0.01,
+            notional_inr=90000.0,
+            conf_raw=0.88,
+            sub_scores=SubScores(setup=0.92, align=0.85, regime=0.88, rail=0.85, news=0.85),
+            ttl_s=300,
+            max_hold_h=24,
+            reason="Confirmed liquidity sweep",
+            is_futures=True,
+        )
+
+        bar = Bar(
+            venue="coindcx",
+            symbol="BTCUSDT",
+            timeframe="15m",
+            open_ts=now_ms - 900000,
+            close_ts=now_ms,
+            open=49900.0,
+            high=50200.0,
+            low=49400.0,
+            close=50050.0,
+            volume=80.0,
+            is_closed=True,
+            stale=False,
+        )
+        tail_15m = np.zeros((25, 6), dtype=np.float64)
+        for i in range(25):
+            tail_15m[i] = [now_ms - (25 - i) * 900000, 50000.0, 50300.0, 49700.0, 50050.0, 50.0]
+        tail_15m[-2] = [now_ms - 1800000, 49900.0, 50100.0, 49400.0, 49850.0, 120.0]
+        tail_15m[-1] = [now_ms - 900000, 49850.0, 50200.0, 49800.0, 50050.0, 80.0]
+
+        tail_1h = np.zeros((30, 6), dtype=np.float64)
+        for i in range(30):
+            tail_1h[i] = [now_ms - (30 - i) * 3600000, 50000.0, 50500.0, 49500.0, 50050.0, 200.0]
+
+        # Strategist evaluates candidate
+        await strat_svc._process_and_publish_candidate(raw_cand, bar, norm, tail_15m, tail_1h)
+        assert bus.publish.called
+        emitted_cand = bus.publish.call_args[0][1]
+        assert emitted_cand.conf_raw >= 0.78, f"Candidate score {emitted_cand.conf_raw} < 0.78"
+
+        # 3. Veto engine evaluates candidate
+        ctx = veto_svc._build_context(emitted_cand)
+        ctx.is_dead_zone = False
+        decision = veto_engine.evaluate(emitted_cand, ctx)
+        assert decision.passed is True, f"Veto failed with reasons: {decision.veto_reasons}"
+        assert decision.conf_final >= 0.75, f"Final score {decision.conf_final} < 0.75"
+
+        # 4. Telegram curator builds card
+        curated = curator.curate(decision)
+        assert curated.is_valid is True
+        assert "FIRE_T1" in curated.formatted_text or "FIRE" in curated.formatted_text
+        assert "BTC/USDT:USDT" in curated.formatted_text
+        assert f"{decision.approved_notional:,.2f} USDT" in curated.formatted_text
+        assert "₹" not in curated.formatted_text
+        assert curated.inline_keyboard is not None
+
+    import asyncio
+    await asyncio.wait_for(_run(), timeout=10.0)

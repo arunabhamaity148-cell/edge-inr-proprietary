@@ -142,12 +142,13 @@ class CoinDCXFeed:
                     if isinstance(tickers, list):
                         ticker_map = {t.get("market"): t for t in tickers if isinstance(t, dict)}
                         for pair in self.pairs:
-                            norm_p = pair.replace("-", "").replace("_", "")
                             clean_p = pair.replace("B-", "").replace("I-", "")
+                            norm_p = clean_p.replace("_", "").replace("-", "")
                             t_data = (
                                 ticker_map.get(pair)
                                 or ticker_map.get(norm_p)
                                 or ticker_map.get(clean_p)
+                                or ticker_map.get(pair.replace("-", "").replace("_", ""))
                                 or ticker_map.get(pair.upper())
                             )
                             if t_data:
@@ -176,7 +177,8 @@ class CoinDCXFeed:
             return
 
         session = await self._get_session()
-        url = f"{self.REST_URL}/market_data/candles"
+        base_url = self.FUTURES_REST_URL if pair.startswith("B-") else self.REST_URL
+        url = f"{base_url}/market_data/candles"
         # Context7: CoinDCX Futures endpoint accepts pair='B-BTC_USDT'
         params = {"pair": pair, "interval": interval, "limit": 5}
         async with session.get(url, params=params) as resp:
@@ -293,7 +295,8 @@ class CoinDCXFeed:
         if time.time() < self._rate_limited_until:
             return
         session = await self._get_session()
-        url = f"{self.REST_URL}/market_data/orderbook"
+        base_url = self.FUTURES_REST_URL if pair.startswith("B-") else self.REST_URL
+        url = f"{base_url}/market_data/orderbook"
         params = {"pair": pair}
         try:
             async with session.get(url, params=params) as resp:

@@ -8,6 +8,7 @@ Blueprint §1.3, §1.4, §5.3:
 
 import json
 import logging
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,20 @@ class ParquetDailyWriter:
         day_key = dt.strftime("%Y%m%d")
         key = (venue.lower(), symbol.upper(), day_key)
 
+        # Close prior-day writers for this venue/symbol on UTC rollover
+        prior_keys = [
+            ek for ek in list(self._writers.keys())
+            if ek[0] == venue.lower() and ek[1] == symbol.upper() and ek[2] != day_key
+        ]
+        for old_k in prior_keys:
+            self.flush(old_k)
+            old_w = self._writers.pop(old_k, None)
+            if old_w is not None:
+                try:
+                    old_w.close()
+                except Exception as exc:
+                    _ = exc
+
         if key not in self._buffers:
             self._buffers[key] = []
 
@@ -108,7 +123,11 @@ class ParquetDailyWriter:
                 # P1-42: Append row groups directly via ParquetWriter to avoid O(n^2) table rewrites
                 writer = self._writers.get(k)
                 if writer is None:
-                    writer = pq.ParquetWriter(shard_path, schema=schema, compression="zstd")
+                    # Avoid overwriting existing same-day .parquet shards on restart
+                    target_path = shard_path
+                    if target_path.exists():
+                        target_path = shard_path.parent / f"{shard_path.stem}_part_{int(time.time())}.parquet"
+                    writer = pq.ParquetWriter(target_path, schema=schema, compression="zstd")
                     self._writers[k] = writer
                 writer.write_table(table)
             elif HAVE_POLARS:
@@ -122,8 +141,7 @@ class ParquetDailyWriter:
                     pl.col("stale").cast(pl.Boolean),
                 ])
                 if shard_path.exists():
-                    part_count = len(list(shard_path.parent.glob(f"{shard_path.stem}*.parquet")))
-                    part_path = shard_path.parent / f"{shard_path.stem}_part_{part_count:04d}.parquet"
+                    part_path = shard_path.parent / f"{shard_path.stem}_part_{int(time.time())}.parquet"
                     df.write_parquet(part_path, compression="zstd")
                 else:
                     df.write_parquet(shard_path, compression="zstd")

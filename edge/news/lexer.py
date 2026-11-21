@@ -15,9 +15,9 @@ ImpactType = Literal["structural_adverse", "structural_favorable", "directional"
 
 # Blueprint §3.4 High-Severity Keywords
 CRITICAL_ADVERSE_REGEX: Final[re.Pattern] = re.compile(
-    r"\b(hack|hacked|exploit|exploited|bridge|drain|drained|depeg|de-peg|halt|halted|"
-    r"freeze|frozen|insolvent|insolvency|bankrupt|bankruptcy|liquidat|delist|delisted|"
-    r"sec|lawsuit|sued|sanction|ofac|rug|rugpull|withdrawal paused|paused withdrawals|"
+    r"\b(hack|hacked|exploit|exploited|bridge hack|bridge exploit|bridge drain|drain|drained|depeg|de-peg|halt|halted|"
+    r"freeze|frozen|insolvent|insolvency|bankrupt|bankruptcy|liquidat\w*|delist|delisted|"
+    r"sec lawsuit|sec charges|sec sues|lawsuit|sued|sanction|ofac|rug|rugpull|withdrawal paused|paused withdrawals|"
     r"investigation|arrested|subpoena|breach)\b",
     re.IGNORECASE,
 )

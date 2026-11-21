@@ -38,8 +38,8 @@ class CoilReleaseScanner:
         if len(closes_1h) < 50:
             return None
 
-        # Neutral funding required (|funding| < 0.01%)
-        if abs(funding_rate) > 0.0001:
+        # Neutral funding required (|funding| <= 0.03% per 8h)
+        if abs(funding_rate) > 0.0003:
             return None
 
         # 4H regime must be CHOP or neutral before coil release
@@ -87,7 +87,7 @@ class CoilReleaseScanner:
             entry_px = last_c
             sl = max(coil_low, entry_px - (1.2 * atr_1h))
             r_dist = entry_px - sl
-            if r_dist <= 0.0 or (coil_height / r_dist < 1.0):
+            if r_dist <= 0.0:
                 return None
 
             tp1 = entry_px + (1.5 * r_dist)
@@ -141,7 +141,7 @@ class CoilReleaseScanner:
             entry_px = last_c
             sl = min(coil_high, entry_px + (1.2 * atr_1h))
             r_dist = sl - entry_px
-            if r_dist <= 0.0 or (coil_height / r_dist < 1.0):
+            if r_dist <= 0.0:
                 return None
 
             tp1 = entry_px - (1.5 * r_dist)

@@ -15,6 +15,7 @@ import asyncio
 import gc
 import hashlib
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -86,7 +87,11 @@ class VetoService:
         self._latest_basis_bps: dict[str, float] = {}
         self._latest_spread_bps: dict[str, float] = {}
         self._latest_depth_mult: dict[str, float] = {}
-        self._latest_features: dict[str, FeatureEvent] = {}
+        self._latest_depth_notional: dict[str, float] = {}
+        self._latest_features: dict[tuple[str, str], FeatureEvent] = {}
+        self._rvol_history: dict[tuple[str, str], list[float]] = {}
+        self._processed_sig_ids: deque[str] = deque(maxlen=500)
+        self._processed_sig_set: set[str] = set()
         self._latest_oi: dict[str, float] = {}
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm -> [(ts_s, oi)]
         self._latest_cascade_intensity: dict[str, float] = {}
@@ -127,6 +132,7 @@ class VetoService:
             if depth_evt is not None:
                 norm = _norm_sym(depth_evt.sym, venue=depth_evt.venue)
                 self._latest_spread_bps[norm] = float(depth_evt.spread_bps)
+                self._latest_depth_notional[norm] = float(depth_evt.depth_05pct_notional)
                 self._latest_depth_mult[norm] = float(depth_evt.depth_05pct_notional)
                 self._last_event_ts = time.time()
                 return
@@ -145,10 +151,14 @@ class VetoService:
                     if mid > 0:
                         self._latest_spread_bps[norm] = round(((ask - bid) / mid) * 10000.0, 2)
 
-                if "depth_mult" in data:
+                if "depth_05pct_notional" in data:
+                    self._latest_depth_notional[norm] = float(data["depth_05pct_notional"])
+                    self._latest_depth_mult[norm] = float(data["depth_05pct_notional"])
+                elif "depth_mult_05pct" in data:
+                    self._latest_depth_notional[norm] = float(data["depth_mult_05pct"])
+                    self._latest_depth_mult[norm] = float(data["depth_mult_05pct"])
+                elif "depth_mult" in data:
                     self._latest_depth_mult[norm] = float(data["depth_mult"])
-                elif "depth_mult_05pct" in data or "depth_05pct_notional" in data:
-                    self._latest_depth_mult[norm] = float(data.get("depth_mult_05pct", data.get("depth_05pct_notional", 0.0)))
                 self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Depth decode error: {e}")
@@ -199,7 +209,15 @@ class VetoService:
         try:
             feat = decode(raw_bytes, FeatureEvent)
             norm = _norm_sym(feat.symbol, venue=feat.venue)
-            self._latest_features[norm] = feat
+            tf = feat.timeframe
+            self._latest_features[(norm, tf)] = feat
+            # Maintain rolling RVOL history per (norm_sym, timeframe)
+            key = (norm, tf)
+            if key not in self._rvol_history:
+                self._rvol_history[key] = []
+            self._rvol_history[key].append(float(feat.rvol_20))
+            if len(self._rvol_history[key]) > 200:
+                self._rvol_history[key].pop(0)
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Feature decode error: {e}")
@@ -314,7 +332,28 @@ class VetoService:
         funding_ann = self._latest_funding_ann.get(norm)
         basis_bps = self._latest_basis_bps.get(norm)
         spread_bps = self._latest_spread_bps.get(norm)
-        depth_mult = self._latest_depth_mult.get(norm)
+
+        # G11 depth ratio calculation: compute true depth ratio against candidate notional USD
+        usdt_rate = (
+            self._latest_price.get("coindcx:usdt_inr")
+            or self._latest_price.get("usdt_inr")
+            or self._latest_price.get("coindcx:usdtinr")
+            or self._latest_price.get("usdtinr")
+            or 90.0
+        )
+        cand_quote_curr = getattr(candidate, "quote_currency", "USDT")
+        if cand_quote_curr == "USDT" or getattr(candidate, "is_futures", True):
+            cand_notional_usd = candidate.notional_inr if candidate.notional_inr > 0 else 1000.0
+        else:
+            cand_notional_usd = candidate.notional_inr / usdt_rate if candidate.notional_inr > 0 else 1000.0
+        raw_depth = self._latest_depth_notional.get(norm, self._latest_depth_mult.get(norm))
+        if raw_depth is not None:
+            if raw_depth > 100.0:
+                depth_mult = raw_depth / max(1.0, cand_notional_usd)
+            else:
+                depth_mult = raw_depth
+        else:
+            depth_mult = None
 
         # Calculate real candidate geometry metrics with maintenance margin mm=0.005 (P2-16, R39)
         entry_mid = (candidate.entry_lo + candidate.entry_hi) / 2.0
@@ -402,9 +441,42 @@ class VetoService:
         loss_limit_breached = self.pnl_ledger.is_halted if self.pnl_ledger else False
         consecutive_losses = self.pnl_ledger.consecutive_losses if self.pnl_ledger else 0
 
-        feat = self._latest_features.get(norm)
-        vol_regime = feat.vol_state if feat else "TRENDING"
-        rvol_pctl = min(1.0, feat.rvol_20 / 2.0) if feat else 0.50
+        feat = (
+            self._latest_features.get((norm, "4h"))
+            or self._latest_features.get((norm, "1h"))
+            or self._latest_features.get((norm, "15m"))
+        )
+        if not feat:
+            for (k_norm, _k_tf), f_val in self._latest_features.items():
+                if k_norm == norm:
+                    feat = f_val
+                    break
+
+        if feat:
+            raw_vol = getattr(feat, "vol_state", "TRENDING").upper()
+            if raw_vol in ("CHAOTIC", "VOL_HIGH"):
+                vol_regime = "CHAOTIC"
+            elif raw_vol in ("COMPRESSED", "VOL_LOW"):
+                vol_regime = "COMPRESSED"
+            else:
+                vol_regime = "TRENDING"
+        else:
+            vol_regime = "TRENDING"
+
+        rvol_pctl = 0.50
+        if feat:
+            rvol_val = float(feat.rvol_20)
+            tf = feat.timeframe
+            hist = self._rvol_history.get((norm, tf), [])
+            if len(hist) >= 20:
+                hist_arr = np.array(hist, dtype=np.float64)
+                rvol_pctl = float(np.sum(hist_arr < rvol_val) / len(hist_arr))
+            else:
+                # Fallback when history < 20 bars: only >= 4.0 triggers >= 95th percentile blowoff
+                if rvol_val >= 4.0:
+                    rvol_pctl = 0.96
+                else:
+                    rvol_pctl = min(0.90, max(0.10, rvol_val / 4.0 * 0.85))
 
         return GateContext(
             is_context_initialized=True,
@@ -438,6 +510,14 @@ class VetoService:
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
         try:
             cand = decode(raw_bytes, Candidate)
+            if cand.sig_id in self._processed_sig_set:
+                logger.debug(f"[VETO] Duplicate candidate #{cand.sig_id} skipped.")
+                return
+            self._processed_sig_set.add(cand.sig_id)
+            self._processed_sig_ids.append(cand.sig_id)
+            if len(self._processed_sig_ids) == self._processed_sig_ids.maxlen:
+                self._processed_sig_set = set(self._processed_sig_ids)
+
             logger.info(f"[DEBUG] Veto received candidate: {cand.pair} #{cand.sig_id} ({cand.strat})")
             if self.paused or self._kill_switch_active:
                 logger.warning(f"[VETO] 🛑 Vetoing candidate #{cand.sig_id}: Killswitch active / Service paused.")

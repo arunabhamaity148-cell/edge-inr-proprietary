@@ -25,6 +25,15 @@ class CuratedSignal:
     inline_keyboard: InlineKeyboardMarkup | None = None
 
 
+def format_price(px: float, include_commas: bool = True) -> str:
+    """Format price dynamically based on magnitude: >= 100 -> 2 dec, >= 1 -> 4 dec, < 1 -> 5 dec."""
+    if px >= 100:
+        return f"{px:,.2f}" if include_commas else f"{px:.2f}"
+    if px >= 1:
+        return f"{px:,.4f}" if include_commas else f"{px:.4f}"
+    return f"{px:,.5f}" if include_commas else f"{px:.5f}"
+
+
 class EvalCurator:
     """Agent A9: Signal Evaluator & Premium Notification Curator."""
 
@@ -69,9 +78,13 @@ class EvalCurator:
 
     def build_inline_keyboard(self, sig_id: str, entry_price: float) -> InlineKeyboardMarkup:
         """Create interactive Telegram action buttons for human operator."""
+        formatted_px = format_price(entry_price, include_commas=False)
+        cb_data = f"act:fill:{sig_id}:{formatted_px}"
+        if len(cb_data.encode("utf-8")) > 64:
+            cb_data = f"act:fill:{sig_id}:{entry_price:.4f}"
         buttons = [
             [
-                InlineKeyboardButton(text="⚡ Confirm Fill", callback_data=f"act:fill:{sig_id}:{entry_price:.0f}"),
+                InlineKeyboardButton(text="⚡ Confirm Fill", callback_data=cb_data),
                 InlineKeyboardButton(text="🚫 Cancel", callback_data=f"act:cancel:{sig_id}"),
             ],
             [
@@ -133,9 +146,20 @@ class EvalCurator:
         curr_suf = f" {quote_curr}"
 
         # Sizing binding from VetoDecision (P0-11, R11)
-        app_risk_pct = getattr(decision, "approved_risk_pct", c.risk_pct * decision.size_multiplier)
-        app_notional = getattr(decision, "approved_notional", c.notional_inr * decision.size_multiplier)
-        notional_str = f"{app_notional:,.2f}{curr_suf}"
+        app_risk_pct = (
+            decision.approved_risk_pct
+            if getattr(decision, "approved_risk_pct", 0.0) > 0.0
+            else (c.risk_pct * decision.size_multiplier)
+        )
+        app_notional = (
+            decision.approved_notional
+            if getattr(decision, "approved_notional", 0.0) > 0.0
+            else (c.notional_inr * decision.size_multiplier)
+        )
+        if quote_curr == "USDT":
+            notional_str = f"{app_notional:,.2f} USDT"
+        else:
+            notional_str = f"₹{app_notional:,.2f} INR"
 
         # HTML-safe card formatting (P1-51)
         safe_sig_id = html.escape(str(c.sig_id))
@@ -146,15 +170,22 @@ class EvalCurator:
         safe_reason = html.escape(str(c.reason))
         safe_inval = html.escape(str(inval_str))
 
+        entry_lo_str = format_price(c.entry_lo)
+        entry_hi_str = format_price(c.entry_hi)
+        sl_str = format_price(c.sl)
+        tp1_str = format_price(tp1)
+        tp2_str = format_price(tp2)
+        entry_mid_plain = format_price(entry_mid, include_commas=False)
+
         card = (
             f"<b>{action_tag}</b> · <b>#{safe_sig_id}</b> · TTL: {c.ttl_s}s\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
             f"• <b>Instrument:</b> <code>{safe_pair}</code> ({safe_venue} {contract_type})\n"
             f"• <b>Setup:</b> <code>{safe_strat}</code> (v{safe_ver}) · {dir_emoji}\n"
-            f"• <b>Entry Zone:</b> <code>{c.entry_lo:,.2f}{curr_suf} - {c.entry_hi:,.2f}{curr_suf}</code> (Limit IOC)\n"
-            f"• <b>Stop Loss:</b> <code>{c.sl:,.2f}{curr_suf}</code> ({sl_pct:+.2f}% · Risk Protected)\n"
-            f"• <b>TP1 (50%):</b> <code>{tp1:,.2f}{curr_suf}</code> ({tp1_pct_gain:+.2f}% · Move SL to BE)\n"
-            f"• <b>TP2 (30%):</b> <code>{tp2:,.2f}{curr_suf}</code> ({tp2_pct_gain:+.2f}% · Trail to TP1)\n"
+            f"• <b>Entry Zone:</b> <code>{entry_lo_str}{curr_suf} - {entry_hi_str}{curr_suf}</code> (Limit IOC)\n"
+            f"• <b>Stop Loss:</b> <code>{sl_str}{curr_suf}</code> ({sl_pct:+.2f}% · Risk Protected)\n"
+            f"• <b>TP1 (50%):</b> <code>{tp1_str}{curr_suf}</code> ({tp1_pct_gain:+.2f}% · Move SL to BE)\n"
+            f"• <b>TP2 (30%):</b> <code>{tp2_str}{curr_suf}</code> ({tp2_pct_gain:+.2f}% · Trail to TP1)\n"
             f"• <b>TP3 (20%):</b> Trail 1H EMA20\n"
             f"• <b>Risk Sizing:</b> <code>{app_risk_pct*100:.2f}%</code> equity ({notional_str} notional)\n"
             f"• <b>Confidence:</b> <code>{decision.conf_final:.2f}</code>\n"
@@ -162,7 +193,7 @@ class EvalCurator:
             f"• <b>Invalidation:</b> <code>{safe_inval}</code>\n"
             f"• <b>Rationale:</b> <i>{safe_reason}</i>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💡 <b>Action:</b> Tap button below or type <code>/fill {safe_sig_id} {entry_mid:.2f}</code>"
+            f"💡 <b>Action:</b> Tap button below or type <code>/fill {safe_sig_id} {entry_mid_plain}</code>"
         )
 
         keyboard = self.build_inline_keyboard(c.sig_id, entry_mid)

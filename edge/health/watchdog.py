@@ -199,12 +199,21 @@ class Watchdog:
 
         # 1. Process RSS (Measure local VPS B Watchdog RSS and active VPS A processes)
         local_rss_kb = get_process_rss_kb()
-        vps_a_procs = ["P1:ingest.binance", "P2:ingest.coindcx", "P3:features", "P4:strategist"]
-        active_vps_a_rss = [
+        # Avoid double-counting edge-ingest RSS when P1:ingest.binance and P2:ingest.coindcx share a process
+        active_ingest_rss = [
             self._proc_rss[p]
-            for p in vps_a_procs
+            for p in ["P1:ingest.binance", "P2:ingest.coindcx"]
             if p in self._proc_rss and (now - self._last_heartbeat.get(p, 0)) < 120
         ]
+        active_other_rss = [
+            self._proc_rss[p]
+            for p in ["P3:features", "P4:strategist"]
+            if p in self._proc_rss and (now - self._last_heartbeat.get(p, 0)) < 120
+        ]
+        active_vps_a_rss: list[int] = []
+        if active_ingest_rss:
+            active_vps_a_rss.append(max(active_ingest_rss))
+        active_vps_a_rss.extend(active_other_rss)
         # P1-50: Do NOT report local watchdog RSS as VPS-A RSS when no A heartbeats exist!
         vps_a_rss_kb = sum(active_vps_a_rss) if active_vps_a_rss else None
 
@@ -300,12 +309,19 @@ class Watchdog:
             except Exception as e:
                 logger.error(f"[WATCHDOG] Failed to persist killswitch state: {e}")
 
+        kill_already_published = False
         if self.emit_kill_cb:
             try:
+                prev_call_count = getattr(getattr(self.bus, "publish", None), "call_count", None)
                 await self.emit_kill_cb(kill)
+                if prev_call_count is not None and getattr(self.bus.publish, "call_count", 0) > prev_call_count:
+                    kill_already_published = True
+                elif getattr(self.emit_kill_cb, "__name__", "") in ("emit_kill", "_emit_kill"):
+                    kill_already_published = True
             except Exception as e:
                 logger.error(f"[WATCHDOG] emit_kill_cb exception: {e}")
-        if self.bus and hasattr(self.bus, "publish"):
+
+        if not kill_already_published and self.bus and hasattr(self.bus, "publish"):
             try:
                 await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
                 logger.critical(f"[WATCHDOG] Killswitch command published to {SUBJECT_CMD_KILLSWITCH}")

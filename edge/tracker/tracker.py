@@ -23,11 +23,19 @@ import structlog
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import TrackerEvent
 from edge.bus.subjects import SUBJECT_TRACKER_EVENT
+from edge.common.instruments import InstrumentRegistry
 from edge.mcp.ccxt_client import MCPCCXTClient
 from edge.store.db import Database
 from edge.tracker.state_machine import TradeState, TradeStateMachine
 
 logger = structlog.get_logger("tracker.agent")
+
+
+def _normalize_key(sym: str, venue: str | None = None) -> str:
+    try:
+        return InstrumentRegistry.to_canonical(sym, venue=venue).upper()
+    except Exception:
+        return sym.upper().replace("/", "").replace(":", "").replace("-", "")
 
 
 class ActiveTradesDict(dict[str, dict[str, Any]]):
@@ -171,8 +179,9 @@ class TradeTracker:
             cur_state = trade.get("state", TradeState.ACTIVE.value)
 
             try:
-                clean_sym = symbol.upper().replace("/", "").replace(":", "").replace("-", "")
-                cached_tick = self._tick_cache.get(clean_sym)
+                clean_sym = _normalize_key(symbol, venue=venue)
+                raw_sym = symbol.upper().replace("/", "").replace(":", "").replace("-", "")
+                cached_tick = self._tick_cache.get(clean_sym) or self._tick_cache.get(raw_sym)
                 recv_ts = cached_tick.get("local_recv_ts", cached_tick.get("ts", 0)) if cached_tick else 0
 
                 # Check freshness using local receive clock (P1-37: prevents exchange clock skew)
@@ -192,10 +201,10 @@ class TradeTracker:
                         continue
                     bid = float(ticker.get("bid") or current_price)
                     ask = float(ticker.get("ask") or current_price)
-                    prev_c = self._tick_cache.get(clean_sym)
+                    prev_c = self._tick_cache.get(clean_sym) or self._tick_cache.get(raw_sym)
                     high_wick = max(prev_c["high_wick"], ask, current_price) if prev_c and "high_wick" in prev_c else max(ask, current_price)
                     low_wick = min(prev_c["low_wick"], bid, current_price) if prev_c and "low_wick" in prev_c else min(bid, current_price)
-                    self._tick_cache[clean_sym] = {
+                    tick_entry = {
                         "price": current_price,
                         "bid": bid,
                         "ask": ask,
@@ -205,6 +214,9 @@ class TradeTracker:
                         "local_recv_ts": now_ms,
                         "ts": now_ms,
                     }
+                    self._tick_cache[clean_sym] = tick_entry
+                    if raw_sym != clean_sym:
+                        self._tick_cache[raw_sym] = tick_entry
 
                 # Catch interval wicks for SL/TP evaluation including TP2 (P1-37)
                 eval_px = current_price
@@ -324,12 +336,13 @@ class TradeTracker:
                 try:
                     from edge.bus.schemas import Tick, decode
                     tick = decode(raw_bytes, Tick)
-                    sym_norm = tick.symbol.upper().replace("/", "").replace(":", "").replace("-", "")
+                    sym_norm = _normalize_key(tick.symbol, venue=tick.venue)
+                    raw_sym = tick.symbol.upper().replace("/", "").replace(":", "").replace("-", "")
                     now_ms = int(time.time() * 1000)
-                    prev = self._tick_cache.get(sym_norm)
+                    prev = self._tick_cache.get(sym_norm) or self._tick_cache.get(raw_sym)
                     now_high = max(prev["high_wick"], tick.price) if prev and "high_wick" in prev else tick.price
                     now_low = min(prev["low_wick"], tick.price) if prev and "low_wick" in prev else tick.price
-                    self._tick_cache[sym_norm] = {
+                    entry = {
                         "price": tick.price,
                         "bid": tick.price,
                         "ask": tick.price,
@@ -339,6 +352,9 @@ class TradeTracker:
                         "local_recv_ts": now_ms,
                         "ts": now_ms,
                     }
+                    self._tick_cache[sym_norm] = entry
+                    if raw_sym != sym_norm:
+                        self._tick_cache[raw_sym] = entry
                 except Exception as exc:
                     logger.warning(f"[TRACKER] Error handling tick in cache: {exc}")
 
