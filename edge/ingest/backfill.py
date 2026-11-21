@@ -41,7 +41,7 @@ TIMEFRAME_LIMITS: Final[dict[str, int]] = {
 
 def _clean_binance_symbol(sym: str) -> str:
     """Normalize trading pair to Binance USDS-M format (e.g. BTCUSDT)."""
-    return sym.replace("/", "").replace("_", "").replace("-", "").replace(":", "").upper()
+    return sym.split(":", 1)[0].replace("/", "").replace("_", "").replace("-", "").upper()
 
 
 async def fetch_klines_for_symbol_tf(
