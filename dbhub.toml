@@ -1,6 +1,6 @@
 [[sources]]
 id = "edge_db"
-dsn = "sqlite:///C:/Users/Arun/OneDrive/Desktop/edge-inr-proprietary/data/edge.db"
+dsn = "sqlite://data/edge.db"
 
 [[tools]]
 name = "search_objects"

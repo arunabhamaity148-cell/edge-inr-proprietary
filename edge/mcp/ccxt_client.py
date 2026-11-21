@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
+
 import ccxt.async_support as ccxt_async
 import structlog
 
@@ -209,7 +210,7 @@ class MCPCCXTClient:
         except Exception as exc:
             logger.warning("ccxt_ticker_failed_using_cache", symbol=symbol, venue=venue, error=str(exc))
             if self.enable_mock_fallback:
-                cached = self._futures_cache.get(cache_key) or list(self._futures_cache.values())[0]
+                cached = self._futures_cache.get(cache_key) or next(iter(self._futures_cache.values()))
                 now_ms = int(time.time() * 1000)
                 cached_copy = dict(cached)
                 cached_copy["timestamp"] = now_ms - 120000  # 2m ago (stale)
@@ -261,7 +262,7 @@ class MCPCCXTClient:
         except Exception as exc:
             logger.warning("ccxt_mark_price_failed_using_cache", symbol=symbol, error=str(exc))
             if self.enable_mock_fallback:
-                cached = self._futures_cache.get(cache_key) or list(self._futures_cache.values())[0]
+                cached = self._futures_cache.get(cache_key) or next(iter(self._futures_cache.values()))
                 return {
                     "symbol": symbol,
                     "venue": venue,
@@ -316,7 +317,7 @@ class MCPCCXTClient:
         except Exception as exc:
             logger.warning("ccxt_funding_rate_failed_using_cache", symbol=symbol, error=str(exc))
             if self.enable_mock_fallback:
-                cached = self._futures_cache.get(cache_key) or list(self._futures_cache.values())[0]
+                cached = self._futures_cache.get(cache_key) or next(iter(self._futures_cache.values()))
                 return {
                     "symbol": symbol,
                     "venue": venue,
@@ -371,7 +372,7 @@ class MCPCCXTClient:
         except Exception as exc:
             logger.warning("ccxt_open_interest_failed_using_cache", symbol=symbol, error=str(exc))
             if self.enable_mock_fallback:
-                cached = self._futures_cache.get(cache_key) or list(self._futures_cache.values())[0]
+                cached = self._futures_cache.get(cache_key) or next(iter(self._futures_cache.values()))
                 return {
                     "symbol": symbol,
                     "venue": venue,

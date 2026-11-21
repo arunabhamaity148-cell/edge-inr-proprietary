@@ -2,14 +2,14 @@
 
 Validates signal candidate geometry, mathematical invariants, and risk parameters
 before formatting premium Telegram execution cards with interactive action buttons.
-Blueprint §1.6, §4.3.
+Blueprint §1.6, §4.3, R11, R14, P0-11, P0-18, P1-51, P1-53.
 """
 
 from __future__ import annotations
 
+import html
 from dataclasses import dataclass
-import json
-from typing import Any
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from edge.bus.schemas import Candidate, VetoDecision
@@ -62,7 +62,7 @@ class EvalCurator:
         else:
             return False, f"Invalid direction: {direction}"
 
-        if candidate.risk_pct > self.config.risk.max_risk_pct:
+        if candidate.risk_pct > self.config.risk.max_risk_pct * (1.0 + 1e-9):
             return False, f"Risk pct {candidate.risk_pct*100:.2f}% exceeds hard cap {self.config.risk.max_risk_pct*100:.2f}%"
 
         return True, "Valid"
@@ -82,14 +82,14 @@ class EvalCurator:
         return InlineKeyboardMarkup(inline_keyboard=buttons)
 
     def curate(self, decision: VetoDecision) -> CuratedSignal:
-        """Validate and construct rich notification card for Telegram dispatch."""
+        """Validate and construct rich notification card for Telegram dispatch (HTML formatted)."""
         c = decision.candidate
         if not c:
             return CuratedSignal(
                 is_valid=False,
                 validation_error="VetoDecision missing candidate",
                 decision=decision,
-                formatted_text=f"🚨 Veto Decision: {decision.sig_id} | Action: {decision.action}",
+                formatted_text=f"🚨 Veto Decision: {html.escape(decision.sig_id)} | Action: {html.escape(decision.action)}",
             )
 
         valid, err = self.validate_candidate(c)
@@ -98,15 +98,12 @@ class EvalCurator:
                 is_valid=False,
                 validation_error=err,
                 decision=decision,
-                formatted_text=f"❌ Signal #{c.sig_id} REJECTED BY A9 (Eval Curator): {err}",
+                formatted_text=f"❌ Signal #{html.escape(c.sig_id)} REJECTED BY A9 (Eval Curator): {html.escape(err)}",
             )
 
         subs = decision.sub_scores
         tp1 = c.tp[0]
         tp2 = c.tp[1]
-        tp1_pct = int(c.tp_pct[0] * 100) if len(c.tp_pct) > 0 else 50
-        tp2_pct = int(c.tp_pct[1] * 100) if len(c.tp_pct) > 1 else 30
-        tp3_pct = int(c.tp_pct[2] * 100) if len(c.tp_pct) > 2 else 20
 
         entry_mid = (c.entry_lo + c.entry_hi) / 2.0
         sl_pct = ((c.sl - entry_mid) / entry_mid) * 100.0 if entry_mid > 0 else 0.0
@@ -115,29 +112,57 @@ class EvalCurator:
         inval_str = " OR ".join(c.inval) if c.inval else "price breach"
 
         dir_emoji = "🟢 LONG" if c.dir.upper() == "LONG" else "🔴 SHORT"
-        action_tag = "🚀 FIRE FULL SIZE" if decision.action == "FIRE_FULL" else "⚡ FIRE HALF SIZE"
-        quote_curr = getattr(c, "quote_currency", "USDT")
-        contract_type = getattr(c, "contract_type", "perpetual" if getattr(c, "is_futures", True) else "spot")
-        curr_sym = "₹" if quote_curr == "INR" else ""
-        curr_suf = f" {quote_curr}" if quote_curr != "INR" else ""
+
+        # Explicit tier mapping (P1-53)
+        act = decision.action
+        if act in ("FIRE_T1", "FIRE_FULL"):
+            action_tag = f"🔥 FIRE T1 (100% Size · Multiplier: {decision.size_multiplier:.2f}x)"
+        elif act == "FIRE_T2":
+            action_tag = f"⚡ FIRE T2 (75% Size · Multiplier: {decision.size_multiplier:.2f}x)"
+        elif act in ("FIRE_T3", "FIRE_HALF"):
+            action_tag = f"🛡️ FIRE T3 (50% Defensive Size · Multiplier: {decision.size_multiplier:.2f}x)"
+        elif act == "WATCHLIST":
+            action_tag = "👁️ WATCHLIST (Observation Only)"
+        else:
+            action_tag = f"⚡ {act}"
+
+        # Contract metadata: for futures always render perpetual/futures and USDT (P0-18)
+        is_futures = getattr(c, "is_futures", True)
+        quote_curr = "USDT" if is_futures else getattr(c, "quote_currency", "USDT")
+        contract_type = "perpetual" if is_futures else "spot"
+        curr_suf = f" {quote_curr}"
+
+        # Sizing binding from VetoDecision (P0-11, R11)
+        app_risk_pct = getattr(decision, "approved_risk_pct", c.risk_pct * decision.size_multiplier)
+        app_notional = getattr(decision, "approved_notional", c.notional_inr * decision.size_multiplier)
+        notional_str = f"{app_notional:,.2f}{curr_suf}"
+
+        # HTML-safe card formatting (P1-51)
+        safe_sig_id = html.escape(str(c.sig_id))
+        safe_pair = html.escape(str(c.pair))
+        safe_venue = html.escape(str(c.venue).upper())
+        safe_strat = html.escape(str(c.strat))
+        safe_ver = html.escape(str(c.ver))
+        safe_reason = html.escape(str(c.reason))
+        safe_inval = html.escape(str(inval_str))
 
         card = (
-            f"{action_tag} · *#{c.sig_id}* · TTL: {c.ttl_s}s\n"
+            f"<b>{action_tag}</b> · <b>#{safe_sig_id}</b> · TTL: {c.ttl_s}s\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• *Instrument:* `{c.pair}` ({c.venue.upper()} {contract_type})\n"
-            f"• *Setup:* `{c.strat}` (v{c.ver}) · {dir_emoji}\n"
-            f"• *Entry Zone:* `{curr_sym}{c.entry_lo:,.0f}{curr_suf} - {curr_sym}{c.entry_hi:,.0f}{curr_suf}` (Limit IOC)\n"
-            f"• *Stop Loss:* `{curr_sym}{c.sl:,.0f}{curr_suf}` ({sl_pct:+.2f}% · Risk Protected)\n"
-            f"• *TP1 (50%):* `{curr_sym}{tp1:,.0f}{curr_suf}` ({tp1_pct_gain:+.2f}% · Move SL to BE)\n"
-            f"• *TP2 (30%):* `{curr_sym}{tp2:,.0f}{curr_suf}` ({tp2_pct_gain:+.2f}% · Trail to TP1)\n"
-            f"• *TP3 (20%):* Trail 1H EMA20\n"
-            f"• *Risk Sizing:* `{c.risk_pct*100:.2f}%` equity ({curr_sym}{c.notional_inr:,.0f}{curr_suf} notional)\n"
-            f"• *Confidence:* `{decision.conf_final:.2f}` (Calibrated Isotonic)\n"
-            f"  `[Setup {subs.setup:.2f} | Align {subs.align:.2f} | Regime {subs.regime:.2f} | Rail {subs.rail:.2f}]`\n"
-            f"• *Invalidation:* `{inval_str}`\n"
-            f"• *Rationale:* _{c.reason}_\n"
+            f"• <b>Instrument:</b> <code>{safe_pair}</code> ({safe_venue} {contract_type})\n"
+            f"• <b>Setup:</b> <code>{safe_strat}</code> (v{safe_ver}) · {dir_emoji}\n"
+            f"• <b>Entry Zone:</b> <code>{c.entry_lo:,.2f}{curr_suf} - {c.entry_hi:,.2f}{curr_suf}</code> (Limit IOC)\n"
+            f"• <b>Stop Loss:</b> <code>{c.sl:,.2f}{curr_suf}</code> ({sl_pct:+.2f}% · Risk Protected)\n"
+            f"• <b>TP1 (50%):</b> <code>{tp1:,.2f}{curr_suf}</code> ({tp1_pct_gain:+.2f}% · Move SL to BE)\n"
+            f"• <b>TP2 (30%):</b> <code>{tp2:,.2f}{curr_suf}</code> ({tp2_pct_gain:+.2f}% · Trail to TP1)\n"
+            f"• <b>TP3 (20%):</b> Trail 1H EMA20\n"
+            f"• <b>Risk Sizing:</b> <code>{app_risk_pct*100:.2f}%</code> equity ({notional_str} notional)\n"
+            f"• <b>Confidence:</b> <code>{decision.conf_final:.2f}</code>\n"
+            f"  <code>[Setup {subs.setup:.2f} | Align {subs.align:.2f} | Regime {subs.regime:.2f} | Rail {subs.rail:.2f}]</code>\n"
+            f"• <b>Invalidation:</b> <code>{safe_inval}</code>\n"
+            f"• <b>Rationale:</b> <i>{safe_reason}</i>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💡 *Action:* Tap button below or type `/fill {c.sig_id} {entry_mid:.0f}`"
+            f"💡 <b>Action:</b> Tap button below or type <code>/fill {safe_sig_id} {entry_mid:.2f}</code>"
         )
 
         keyboard = self.build_inline_keyboard(c.sig_id, entry_mid)

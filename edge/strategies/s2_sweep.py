@@ -7,6 +7,7 @@ Blueprint §2:
 """
 
 import time
+
 import numpy as np
 
 from edge.bus.schemas import Candidate, SubScores
@@ -58,7 +59,7 @@ class SweepFailScanner:
         body_range_ratio = sweep_body / sweep_range
 
         # Displacement Candle
-        disp_h, disp_l = float(highs_15m[-1]), float(lows_15m[-1])
+        _disp_h, _disp_l = float(highs_15m[-1]), float(lows_15m[-1])
         disp_o, disp_c = float(opens_15m[-1]), float(closes_15m[-1])
         disp_body = abs(disp_c - disp_o)
 
@@ -98,6 +99,7 @@ class SweepFailScanner:
                 )
 
                 norm_pair = pair.replace("/", "").replace(":", "_")
+                conf_raw = round(min(0.95, 0.78 + 0.05 * min(2.0, fvg_size / atr_curr)), 3)
                 return Candidate(
                     sig_id=f"S2-LONG-{norm_pair}-{now_ms}",
                     ts=now_ms,
@@ -113,7 +115,7 @@ class SweepFailScanner:
                     tp_pct=[0.50, 0.30, 0.20],
                     risk_pct=0.01,
                     notional_inr=184000.0,
-                    conf_raw=0.887,
+                    conf_raw=conf_raw,
                     sub_scores=sub_scores,
                     ttl_s=cls.TTL_S,
                     max_hold_h=cls.MAX_HOLD_H,
@@ -123,6 +125,68 @@ class SweepFailScanner:
                     ),
                     inval=[f"1H close < {sl * 0.995:.0f}", "funding_z > 2.5 same dir"],
                     feature_vector=[rvol_val, body_range_ratio, fvg_size, atr_curr],
+                    is_futures=True,
+                )
+
+        # BEARISH SWEEP (Sweep of equal highs / prior resistance, R41, P1-18)
+        # Condition: Body/range < 0.40, close back inside, RVOL > 1.5, displacement down
+        prior_pool_high = float(np.max(highs_15m[-20:-2]))
+        if (
+            sweep_h > prior_pool_high
+            and sweep_c < prior_pool_high
+            and body_range_ratio < 0.40
+            and rvol_val > 1.5
+            and disp_c < sweep_l
+            and disp_body > (1.5 * atr_curr)
+            and regime.trend != "TREND_UP"
+        ):
+            fvg_size = sweep_l - disp_c
+            if fvg_size >= 0.3 * atr_curr:
+                entry_target = sweep_l - (0.5 * fvg_size)
+                sl = sweep_h + (0.25 * atr_curr)
+                # Hard cap on SL at 1.8% adverse
+                sl = min(sl, entry_target * (1.0 + 0.018))
+
+                r_dist = sl - entry_target
+                tp1 = entry_target - (1.5 * r_dist)
+                tp2 = entry_target - (3.0 * r_dist)
+
+                sub_scores = SubScores(
+                    setup=0.94,
+                    align=0.90 if regime.trend == "TREND_DOWN" else 0.75,
+                    regime=0.88,
+                    rail=0.86,
+                    news=0.97,
+                )
+
+                norm_pair = pair.replace("/", "").replace(":", "_")
+                conf_raw = round(min(0.95, 0.78 + 0.05 * min(2.0, fvg_size / atr_curr)), 3)
+                return Candidate(
+                    sig_id=f"S2-SHORT-{norm_pair}-{now_ms}",
+                    ts=now_ms,
+                    venue="coindcx",
+                    pair=pair,
+                    dir="SHORT",
+                    strat=cls.STRAT_ID,
+                    ver=cls.VERSION,
+                    entry_lo=float(entry_target * 0.999),
+                    entry_hi=float(entry_target * 1.001),
+                    sl=float(sl),
+                    tp=[float(tp1), float(tp2), 0.0],
+                    tp_pct=[0.50, 0.30, 0.20],
+                    risk_pct=0.01,
+                    notional_inr=184000.0,
+                    conf_raw=conf_raw,
+                    sub_scores=sub_scores,
+                    ttl_s=cls.TTL_S,
+                    max_hold_h=cls.MAX_HOLD_H,
+                    reason=(
+                        f"15m sweep of highs failed (RVOL={rvol_val:.1f}) + displacement "
+                        f"FVG {fvg_size/atr_curr:.2f} ATR"
+                    ),
+                    inval=[f"1H close > {sl * 1.005:.0f}", "funding_z < -2.5 same dir"],
+                    feature_vector=[rvol_val, body_range_ratio, fvg_size, atr_curr],
+                    is_futures=True,
                 )
 
         return None

@@ -1,0 +1,6 @@
+# Model Enforcement Rule
+- MANDATORY MODEL: Gemini 4 Carbon
+- DO NOT fallback to Gemini 3.8 Flash unless explicit network failure occurs.
+- Enforce strict reasoning engine parameters and high-level thinking loops before generating code blocks.
+- ZERO PLACEHOLDERS: Never output `# TODO` or truncated snippets.
+-

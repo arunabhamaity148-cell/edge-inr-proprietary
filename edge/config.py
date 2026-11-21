@@ -4,10 +4,12 @@ Strict dataclasses + YAML configuration with fail-closed validation.
 Zero heavy libraries (no pydantic), <400 LOC. Blueprint §0 A3, §1.3.
 """
 
-from dataclasses import dataclass, field, fields, is_dataclass
 import os
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from types import UnionType
+from typing import Any, TypeVar, Union, get_args, get_origin
+
 import yaml
 
 T = TypeVar("T")
@@ -142,8 +144,87 @@ class EdgeConfig:
     resources: SystemResourceConfig = field(default_factory=SystemResourceConfig)
 
 
+def _coerce_field(target_type: Any, val: Any, field_name: str) -> Any:
+    """Coerce and validate a single scalar/composite field value fail-closed."""
+    if val is None:
+        origin = get_origin(target_type)
+        if origin in (Union, UnionType):
+            args = get_args(target_type)
+            if type(None) in args:
+                return None
+        raise ConfigValidationError(f"Field '{field_name}' cannot be None")
+
+    if is_dataclass(target_type):
+        if isinstance(val, dict):
+            return _populate_dataclass(target_type, val)
+        if isinstance(val, target_type):
+            return val
+        raise ConfigValidationError(f"Field '{field_name}' must be a mapping, got {type(val).__name__}")
+
+    origin = get_origin(target_type)
+    if origin in (Union, UnionType):
+        args = get_args(target_type)
+        # Handle Optional[X] / X | None
+        non_none_args = [a for a in args if a is not type(None)]
+        for arg in non_none_args:
+            try:
+                return _coerce_field(arg, val, field_name)
+            except ConfigValidationError:
+                continue
+        raise ConfigValidationError(f"Field '{field_name}' with value '{val}' could not match union types {args}")
+
+    if target_type is bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("true", "1", "yes", "on"):
+                return True
+            if low in ("false", "0", "no", "off"):
+                return False
+            raise ConfigValidationError(f"Field '{field_name}' invalid boolean string: '{val}'")
+        if isinstance(val, (int, float)):
+            return bool(val)
+        raise ConfigValidationError(f"Field '{field_name}' expects bool, got {type(val).__name__}")
+
+    if target_type is int:
+        if isinstance(val, bool):
+            raise ConfigValidationError(f"Field '{field_name}' expects int, got bool")
+        try:
+            return int(val)
+        except (ValueError, TypeError) as exc:
+            raise ConfigValidationError(f"Field '{field_name}' invalid int: '{val}'") from exc
+
+    if target_type is float:
+        if isinstance(val, bool):
+            raise ConfigValidationError(f"Field '{field_name}' expects float, got bool")
+        try:
+            return float(val)
+        except (ValueError, TypeError) as exc:
+            raise ConfigValidationError(f"Field '{field_name}' invalid float: '{val}'") from exc
+
+    if target_type is str:
+        return str(val)
+
+    if origin is list:
+        elem_types = get_args(target_type)
+        elem_type = elem_types[0] if elem_types else Any
+        if isinstance(val, str):
+            items = [s.strip() for s in val.split(",") if s.strip()]
+            if elem_type is str or elem_type is Any:
+                return items
+            return [_coerce_field(elem_type, item, f"{field_name}[]") for item in items]
+        if isinstance(val, (list, tuple)):
+            if elem_type is Any:
+                return list(val)
+            return [_coerce_field(elem_type, item, f"{field_name}[]") for item in val]
+        raise ConfigValidationError(f"Field '{field_name}' expects list, got {type(val).__name__}")
+
+    return val
+
+
 def _populate_dataclass(dc_cls: type[T], data: dict[str, Any]) -> T:
-    """Recursively instantiate a dataclass from a nested dict."""
+    """Recursively instantiate and coerce a dataclass from a nested dict."""
     if not is_dataclass(dc_cls):
         raise TypeError(f"{dc_cls} is not a dataclass")
 
@@ -153,13 +234,7 @@ def _populate_dataclass(dc_cls: type[T], data: dict[str, Any]) -> T:
         if val is None:
             # Let default or default_factory populate it if not present
             continue
-        if is_dataclass(f.type):
-            if isinstance(val, dict):
-                kwargs[f.name] = _populate_dataclass(f.type, val)
-            else:
-                kwargs[f.name] = val
-        else:
-            kwargs[f.name] = val
+        kwargs[f.name] = _coerce_field(f.type, val, f.name)
     return dc_cls(**kwargs)
 
 
@@ -175,6 +250,10 @@ def validate_config(config: EdgeConfig) -> None:
     valid_exec_modes = {"paper", "live"}
     if config.execution_mode not in valid_exec_modes:
         raise ConfigValidationError(f"Invalid execution_mode '{config.execution_mode}'. Must be one of {valid_exec_modes}")
+
+    # News guard requirement: cannot be false outside backtest or test
+    if config.env not in ("backtest", "test") and not config.veto.news_guard_enabled:
+        raise ConfigValidationError("veto.news_guard_enabled cannot be false outside backtest/test")
 
     # Fail closed on Production requirements
     if config.env == "production":
@@ -252,6 +331,8 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
     out = dict(raw)
     if env_val := os.getenv("EDGE_ENV"):
         out["env"] = env_val
+    if exec_val := os.getenv("EDGE_EXECUTION_MODE"):
+        out["execution_mode"] = exec_val
     if node_val := os.getenv("EDGE_NODE_ID"):
         out["node_id"] = node_val
 
@@ -263,12 +344,16 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
         nats_data["nkey_seed"] = nkey
     out["nats"] = nats_data
 
-    # Telegram overrides
+    # Telegram overrides: support TELEGRAM_* and TG_*
     tg_data = dict(out.get("telegram", {}))
-    if token := os.getenv("TELEGRAM_BOT_TOKEN"):
+    if token := (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TG_BOT_TOKEN")):
         tg_data["bot_token"] = token
-    if chat_id := os.getenv("TELEGRAM_CHAT_ID"):
+    if chat_id := (os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TG_CHAT_ID")):
         tg_data["chat_id"] = chat_id
+    if admin_ids := (os.getenv("TELEGRAM_ADMIN_CHAT_IDS") or os.getenv("TG_ADMIN_CHAT_IDS")):
+        tg_data["admin_chat_ids"] = [s.strip() for s in admin_ids.split(",") if s.strip()]
+    if enabled_str := (os.getenv("TELEGRAM_ENABLED") or os.getenv("TG_ENABLED")):
+        tg_data["enabled"] = enabled_str.strip().lower() in ("true", "1", "yes", "on")
     out["telegram"] = tg_data
 
     # Risk overrides
@@ -279,6 +364,12 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
         except ValueError as exc:
             raise ConfigValidationError(f"Invalid EDGE_EQUITY_INR: {eq_str}") from exc
     out["risk"] = risk_data
+
+    # Database overrides
+    db_data = dict(out.get("db", {}))
+    if db_path := os.getenv("EDGE_DB_PATH"):
+        db_data["path"] = db_path
+    out["db"] = db_data
 
     return out
 

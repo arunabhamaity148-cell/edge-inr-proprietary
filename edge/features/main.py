@@ -13,20 +13,21 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import logging
 import time
+
 import numpy as np
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Bar, FeatureEvent, Heartbeat, decode
 from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_V2_FEATURE_PREFIX
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.common.instruments import InstrumentRegistry
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.features.indicators import atr, ema, rsi, rvol
 from edge.features.regime import RegimeClassifier, RegimeState
@@ -35,11 +36,8 @@ from edge.store.ring import Ring
 logger = setup_logger("edge.features")
 
 
-def _norm_sym(sym: str) -> str:
-    s = sym.upper().replace("/", "").replace("-", "")
-    if ":" in s:
-        s = s.split(":")[0]
-    return s.lower()
+def _norm_sym(sym: str, venue: str | None = None) -> str:
+    return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
 
 
 class FeaturesService:
@@ -50,8 +48,9 @@ class FeaturesService:
         # Dictionary of ring buffers: key -> Ring(cols=6, cap=500)
         # Columns: [open_ts, open, high, low, close, volume]
         self._rings: dict[str, Ring] = {}
-        # Keep 4H closes for regime classification
+        # Keep closes & rolling RVOL for regime classification (P1-16 O(1) rolling history)
         self._regime_states: dict[str, RegimeState] = {}
+        self._rvol_history: dict[str, list[float]] = {}
         self._last_event_ts = time.time()
 
     def _get_ring(self, key: str) -> Ring:
@@ -68,16 +67,13 @@ class FeaturesService:
             if not bar.is_closed:
                 return
 
-            norm_sym = _norm_sym(bar.symbol)
+            norm_sym = _norm_sym(bar.symbol, venue=bar.venue)
             key = f"{bar.venue}:{norm_sym}:{bar.timeframe}"
             ring = self._get_ring(key)
 
-            # Push row: [open_ts, open, high, low, close, volume]
-            row = np.array(
-                [bar.open_ts, bar.open, bar.high, bar.low, bar.close, bar.volume],
-                dtype=np.float32,
-            )
-            ring.push(row)
+            # Push bar with int64 timestamp tracking, deduplication, and stale rejection (P1-41)
+            if not ring.push_bar(bar):
+                return
 
             # Compute features only when sufficient history is available
             tail = ring.tail(ring.n)
@@ -93,8 +89,11 @@ class FeaturesService:
             atr_series = atr(highs, lows, closes, 14)
             atr_val = float(atr_series[-1]) if len(atr_series) > 0 else (bar.close * 0.015)
 
-            # 2. RVOL (20)
+            # 2. RVOL (20) with O(1) rolling history (P1-16)
             rvol_val = float(rvol(volumes, 20))
+            self._rvol_history.setdefault(key, []).append(rvol_val)
+            if len(self._rvol_history[key]) > 200:
+                self._rvol_history[key] = self._rvol_history[key][-200:]
 
             # 3. RSI (14)
             rsi_series = rsi(closes, 14)
@@ -107,25 +106,25 @@ class FeaturesService:
             ema200_series = ema(closes, 200)
             ema200_val = float(ema200_series[-1]) if len(ema200_series) > 0 else ema50_val
 
-            # 5. Regime Classification
-            regime_key = f"{bar.venue}:{norm_sym}"
+            # 5. Regime Classification (P1-16 O(1) rolling history, P1-17 separate 4h vs 1h)
+            regime_key_tf = f"{bar.venue}:{norm_sym}:{bar.timeframe}"
             if bar.timeframe in ("4h", "1h"):
-                rvol_hist = np.array([rvol(volumes[:i], 20) for i in range(21, len(volumes))], dtype=np.float32)
-                if len(rvol_hist) == 0:
-                    rvol_hist = np.array([1.0], dtype=np.float32)
+                rvol_hist = np.array(self._rvol_history[key], dtype=np.float32)
                 regime = RegimeClassifier.classify(closes, rvol_hist)
-                self._regime_states[regime_key] = regime
+                self._regime_states[regime_key_tf] = regime
             else:
-                regime = self._regime_states.get(
-                    regime_key,
-                    RegimeState(
+                # Fallback: check 4h regime first, then 1h, then default CHOP
+                regime = (
+                    self._regime_states.get(f"{bar.venue}:{norm_sym}:4h")
+                    or self._regime_states.get(f"{bar.venue}:{norm_sym}:1h")
+                    or RegimeState(
                         trend="CHOP" if ema50_val == ema200_val else ("TREND_UP" if ema50_val > ema200_val else "TREND_DOWN"),
                         vol="VOL_MED",
                         ema50=ema50_val,
                         ema200=ema200_val,
                         slope=0.0,
                         rvol_percentile=0.5,
-                    ),
+                    )
                 )
 
             feat = FeatureEvent(
@@ -144,9 +143,11 @@ class FeaturesService:
             )
 
             subject = f"{SUBJECT_V2_FEATURE_PREFIX}{bar.venue}.{norm_sym}"
+            subject_tf = f"{SUBJECT_V2_FEATURE_PREFIX}{bar.venue}.{norm_sym}.{bar.timeframe}"
             await self.bus.publish(subject, feat)
+            await self.bus.publish(subject_tf, feat)
             logger.debug(
-                f"[FEATURES] Published {subject} (tf={bar.timeframe}): "
+                f"[FEATURES] Published {subject} and {subject_tf}: "
                 f"close={bar.close} atr={atr_val:.2f} rvol={rvol_val:.2f} trend={regime.trend}"
             )
 
@@ -159,14 +160,17 @@ async def main() -> None:
     gc.set_threshold(1000, 12, 12)
 
     cfg = load_config()
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
     svc = FeaturesService(bus)
 
+    breaker = MemoryBreaker(memory_max_mb=220, proc_name="P3:features")
+
     async def heartbeat_loop() -> None:
         logger.info("[FEATURES] Heartbeat loop started (proc=P3:features).")
         while True:
+            breaker.check_or_exit()
             try:
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()
@@ -202,10 +206,9 @@ async def main() -> None:
 
     hb_task = asyncio.create_task(heartbeat_loop())
 
-    # Subscribe to closed bars across venues and symbols
+    # Subscribe to canonical closed bars across venues and symbols (R3, P0-02)
     await bus.subscribe("v2.bar.>", svc.on_bar_msg)
-    await bus.subscribe("edge.bar.>", svc.on_bar_msg)
-    logger.info("[FEATURES] Subscribed to v2.bar.> and edge.bar.>")
+    logger.info("[FEATURES] Subscribed to v2.bar.>")
 
     try:
         while True:

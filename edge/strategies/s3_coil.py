@@ -6,10 +6,11 @@ Blueprint §2:
 """
 
 import time
+
 import numpy as np
 
 from edge.bus.schemas import Candidate, SubScores
-from edge.features.indicators import atr, bollinger_bandwidth, rvol
+from edge.features.indicators import atr, bollinger_bandwidth, bollinger_bandwidth_percentile, rvol
 from edge.features.regime import RegimeState
 
 
@@ -58,8 +59,15 @@ class CoilReleaseScanner:
         if coil_height <= 0.0:
             return None
 
-        # Compression criteria: BB bandwidth tight
+        # Compression criteria: BB bandwidth tight (P1-19, R41)
         bw = bollinger_bandwidth(closes_1h[:-1], 20)
+        if len(closes_1h) >= 200:
+            bw_pctl = bollinger_bandwidth_percentile(closes_1h[:-1], 200, 20)
+            if bw_pctl > 0.35 and bw > 0.08:
+                return None
+        elif bw > 0.10:
+            return None
+
         # RVOL on expansion bar
         rvol_1h = rvol(volumes_1h, 20)
 
@@ -94,6 +102,7 @@ class CoilReleaseScanner:
             )
 
             norm_pair = pair.replace("/", "").replace(":", "_")
+            conf_raw = round(min(0.95, 0.77 + 0.05 * min(2.0, last_body / atr_1h)), 3)
             return Candidate(
                 sig_id=f"S3-LONG-{norm_pair}-{now_ms}",
                 ts=now_ms,
@@ -109,7 +118,7 @@ class CoilReleaseScanner:
                 tp_pct=[0.40, 0.30, 0.30],
                 risk_pct=0.01,
                 notional_inr=160000.0,
-                conf_raw=0.875,
+                conf_raw=conf_raw,
                 sub_scores=sub_scores,
                 ttl_s=cls.TTL_S,
                 max_hold_h=cls.MAX_HOLD_H,
@@ -119,6 +128,61 @@ class CoilReleaseScanner:
                 ),
                 inval=[f"1H close < {coil_high:.0f}", "RVOL < 1.8 on close"],
                 feature_vector=[bw, rvol_1h, coil_height, atr_1h],
+                is_futures=True,
+            )
+
+        # BEARISH COIL RELEASE (P1-18, R41)
+        # Close outside coil low with strong body (>1.2 ATR) and volume (>1.8 RVOL)
+        if (
+            last_c < coil_low
+            and last_body > (1.2 * atr_1h)
+            and rvol_1h > 1.8
+        ):
+            entry_px = last_c
+            sl = min(coil_high, entry_px + (1.2 * atr_1h))
+            r_dist = sl - entry_px
+            if r_dist <= 0.0 or (coil_height / r_dist < 1.0):
+                return None
+
+            tp1 = entry_px - (1.5 * r_dist)
+            tp2 = entry_px - (3.0 * r_dist)
+
+            sub_scores = SubScores(
+                setup=0.92,
+                align=0.85,
+                regime=0.95,
+                rail=0.88,
+                news=0.92,
+            )
+
+            norm_pair = pair.replace("/", "").replace(":", "_")
+            conf_raw = round(min(0.95, 0.77 + 0.05 * min(2.0, last_body / atr_1h)), 3)
+            return Candidate(
+                sig_id=f"S3-SHORT-{norm_pair}-{now_ms}",
+                ts=now_ms,
+                venue="coindcx",
+                pair=pair,
+                dir="SHORT",
+                strat=cls.STRAT_ID,
+                ver=cls.VERSION,
+                entry_lo=float(entry_px * 0.9975),
+                entry_hi=float(entry_px * 1.0015),
+                sl=float(sl),
+                tp=[float(tp1), float(tp2), 0.0],
+                tp_pct=[0.40, 0.30, 0.30],
+                risk_pct=0.01,
+                notional_inr=160000.0,
+                conf_raw=conf_raw,
+                sub_scores=sub_scores,
+                ttl_s=cls.TTL_S,
+                max_hold_h=cls.MAX_HOLD_H,
+                reason=(
+                    f"1H Coil breakdown downward: body={last_body/atr_1h:.1f}x ATR, "
+                    f"RVOL={rvol_1h:.1f}, coil height={coil_height:.0f}"
+                ),
+                inval=[f"1H close > {coil_low:.0f}", "RVOL < 1.8 on close"],
+                feature_vector=[bw, rvol_1h, coil_height, atr_1h],
+                is_futures=True,
             )
 
         return None

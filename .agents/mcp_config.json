@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "antigravity-bridge": {
+      "command": "uvx",
+      "args": ["antigravity-bridge"]
+    },
+    "godkiller": {
+      "command": "godkiller-mcp",
+      "env": {
+        "GODKILLER_SEAL_KEY": "d3888664027a53348e9e64a5a6a271805252fcfc0afe95bf11bc0ff8e57a5d3"
+      }
+    }
+  }
+}

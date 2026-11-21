@@ -7,23 +7,32 @@ Provides:
 """
 
 import asyncio
+import logging
 import os
+import random
 import sys
 from collections import defaultdict
-import logging
-import random
-from typing import Any, Callable, Coroutine
+from collections.abc import Callable, Coroutine
+from typing import Any
+
 import msgspec
 
 # Windows/Linux cross-platform event loop policy
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
-from edge.bus.schemas import decode, encode
-from edge.bus.subjects import JETSTREAM_MAX_BYTES, JETSTREAM_STREAM_NAME, JETSTREAM_SUBJECTS, SubjectMeta, get_subject_meta
+from edge.bus.schemas import encode
+from edge.bus.subjects import (
+    JETSTREAM_MAX_AGE_DEFAULT_S,
+    JETSTREAM_MAX_BYTES,
+    JETSTREAM_STREAM_NAME,
+    JETSTREAM_SUBJECTS,
+    SubjectMeta,
+    get_subject_meta,
+)
 from edge.common.errors import NatsTransportError
 
 logger = logging.getLogger("edge.nats")
@@ -31,8 +40,8 @@ logger = logging.getLogger("edge.nats")
 try:
     import nats
     from nats.aio.client import Client as NATSClient
-    from nats.js import JetStreamContext
     from nats.errors import MsgAlreadyAckdError, NotJSMessageError
+    from nats.js import JetStreamContext
     HAVE_NATS = True
 except ImportError:
     HAVE_NATS = False
@@ -73,22 +82,31 @@ class AsyncNatsBus:
         max_reconnect_attempts: int = 60,
         connect_timeout_s: float = 5.0,
         env: str | None = None,
+        nkey_seed: str | None = None,
+        tls_ca: str | None = None,
+        tls_cert: str | None = None,
+        tls_key: str | None = None,
     ):
         self.url = url
         self.reconnect_delay_s = reconnect_delay_s
         self.max_reconnect_attempts = max_reconnect_attempts
         self.connect_timeout_s = connect_timeout_s
         self.env = env or os.getenv("EDGE_ENV", "production")
+        self.nkey_seed = nkey_seed
+        self.tls_ca = tls_ca
+        self.tls_cert = tls_cert
+        self.tls_key = tls_key
         self.nc: NATSClient | None = None
         self.js: JetStreamContext | None = None
         self.is_connected = False
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         # In-memory subscription registry for mock/offline fallback
         self._in_memory_subs: dict[str, list[Callable[[bytes], Coroutine[Any, Any, None]]]] = defaultdict(list)
 
     async def connect(self) -> bool:
         """Connect to NATS cluster with retry and exponential backoff."""
-        is_test_mode = "pytest" in sys.modules or getattr(self, "env", "") in ("test", "backtest") or os.getenv("EDGE_ENV") == "test"
+        is_test_mode = self.env in ("test", "backtest")
         if not HAVE_NATS:
             if is_test_mode:
                 logger.warning("[NATS] 'nats-py' not installed or unavailable. Operating in in-memory simulation mode.")
@@ -100,17 +118,28 @@ class AsyncNatsBus:
                 sys.exit(1)
 
         attempt = 0
+        connect_kwargs: dict[str, Any] = {
+            "servers": [self.url],
+            "connect_timeout": self.connect_timeout_s,
+            "max_reconnect_attempts": self.max_reconnect_attempts,
+            "reconnect_time_wait": self.reconnect_delay_s,
+            "error_cb": self._on_error,
+            "disconnected_cb": self._on_disconnected,
+            "reconnected_cb": self._on_reconnected,
+        }
+        if self.nkey_seed:
+            connect_kwargs["nkeys_seed"] = self.nkey_seed
+        if self.tls_cert and self.tls_key:
+            import ssl
+            tls_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+            if self.tls_ca:
+                tls_ctx.load_verify_locations(self.tls_ca)
+            tls_ctx.load_cert_chain(self.tls_cert, self.tls_key)
+            connect_kwargs["tls"] = tls_ctx
+
         while attempt < self.max_reconnect_attempts:
             try:
-                self.nc = await nats.connect(
-                    servers=[self.url],
-                    connect_timeout=self.connect_timeout_s,
-                    max_reconnect_attempts=self.max_reconnect_attempts,
-                    reconnect_time_wait=self.reconnect_delay_s,
-                    error_cb=self._on_error,
-                    disconnected_cb=self._on_disconnected,
-                    reconnected_cb=self._on_reconnected,
-                )
+                self.nc = await nats.connect(**connect_kwargs)
                 self.js = self.nc.jetstream()
                 self.is_connected = True
                 logger.info(f"[NATS] Connected to {self.url}")
@@ -123,12 +152,12 @@ class AsyncNatsBus:
                 await asyncio.sleep(backoff)
 
         self.is_connected = False
-        is_test_mode = "pytest" in sys.modules or getattr(self, "env", "") in ("test", "backtest") or os.getenv("EDGE_ENV") == "test"
+        is_test_mode = self.env in ("test", "backtest")
         if is_test_mode:
             logger.warning(f"[NATS] Exhausted {self.max_reconnect_attempts} reconnect attempts in test mode. Falling back to in-memory bus.")
             return False
         else:
-            logger.critical(f"[NATS] Connect failed: Exhausted {self.max_reconnect_attempts} reconnect attempts. Failing closed with sys.exit(1).")
+            logger.critical(f"[NATS] Connect failed: Exhausted {self.max_reconnect_attempts} reconnect attempts in {self.env}. Failing closed.")
             sys.exit(1)
 
     async def _ensure_stream(self) -> None:
@@ -140,6 +169,7 @@ class AsyncNatsBus:
                 name=JETSTREAM_STREAM_NAME,
                 subjects=JETSTREAM_SUBJECTS,
                 max_bytes=JETSTREAM_MAX_BYTES,
+                max_age=JETSTREAM_MAX_AGE_DEFAULT_S,
                 storage="file",
             )
         except Exception as e:
@@ -155,13 +185,18 @@ class AsyncNatsBus:
         if self.nc and self.nc.is_connected:
             try:
                 if meta and meta.jetstream and self.js:
-                    await self.js.publish(subject, payload)
+                    await asyncio.wait_for(self.js.publish(subject, payload), timeout=5.0)
                 else:
-                    await self.nc.publish(subject, payload)
+                    await asyncio.wait_for(self.nc.publish(subject, payload), timeout=5.0)
                 return
             except Exception as e:
                 logger.error(f"[NATS] Publish error on {subject}: {e}")
                 raise NatsTransportError(f"Failed to publish to {subject}: {e}") from e
+
+        if self.env not in ("test", "backtest"):
+            self.is_connected = False
+            logger.critical(f"[NATS] Publish attempted while not connected in {self.env} on {subject}. Failing closed.")
+            raise NatsTransportError(f"NATS not connected in {self.env} while publishing to {subject}")
 
         # In-memory delivery path (for tests, local simulation, or offline fallback)
         callbacks: list[Callable[[bytes], Coroutine[Any, Any, None]]] = []
@@ -171,7 +206,9 @@ class AsyncNatsBus:
 
         for cb in callbacks:
             try:
-                asyncio.create_task(cb(payload))
+                t = asyncio.create_task(cb(payload))
+                self._bg_tasks.add(t)
+                t.add_done_callback(self._bg_tasks.discard)
             except Exception as err:
                 logger.error(f"[IN_MEMORY_BUS] Error executing callback on {subject}: {err}")
 
@@ -193,14 +230,19 @@ class AsyncNatsBus:
                 if hasattr(msg, "ack") and isinstance(reply, str) and reply.startswith("$JS.ACK."):
                     try:
                         await msg.ack()
-                    except (NotJSMessageError, MsgAlreadyAckdError):
-                        pass
+                    except (NotJSMessageError, MsgAlreadyAckdError) as ack_err:
+                        logger.debug(f"[NATS] Msg already acked or non-JS: {ack_err}")
                     except Exception as err:
                         logger.debug(f"[NATS] JetStream ack failed on {getattr(msg, 'subject', subject)}: {err}")
 
             if queue:
                 return await self.nc.subscribe(subject, queue=queue, cb=_msg_handler)
             return await self.nc.subscribe(subject, cb=_msg_handler)
+
+        if self.env not in ("test", "backtest"):
+            self.is_connected = False
+            logger.critical(f"[NATS] Subscribe attempted while not connected in {self.env} on {subject}. Failing closed.")
+            raise NatsTransportError(f"NATS not connected in {self.env} while subscribing to {subject}")
 
         # In-memory registration
         self._in_memory_subs[subject].append(handler)

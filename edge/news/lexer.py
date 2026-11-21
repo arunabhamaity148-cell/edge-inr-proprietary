@@ -7,8 +7,8 @@ Blueprint §3.4:
 - Tier B: Mock/Quantized ONNX transformer stub with graceful fallback.
 """
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 from typing import Final, Literal
 
 ImpactType = Literal["structural_adverse", "structural_favorable", "directional", "noise"]

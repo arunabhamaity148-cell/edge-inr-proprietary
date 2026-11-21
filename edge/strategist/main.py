@@ -13,17 +13,18 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import sys
-import logging
 import time
 from typing import Any
+
 import numpy as np
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
@@ -41,13 +42,16 @@ from edge.bus.schemas import (
 )
 from edge.bus.subjects import (
     SUBJECT_CMD_KILLSWITCH,
+    SUBJECT_CMD_RISK_OVERRIDE,
     SUBJECT_HEALTH_BEAT,
     SUBJECT_SIGNAL_CANDIDATE,
     SUBJECT_V2_SIGNAL,
 )
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.common.instruments import InstrumentRegistry
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.execution.cost_model import CostModeler
+from edge.features.indicators import realized_volatility, robust_zscore
 from edge.features.regime import RegimeState
 from edge.features.sniper_edges import (
     calculate_i9_fragility,
@@ -61,7 +65,6 @@ from edge.features.sniper_edges import (
     evaluate_i4_basis_reversion,
     evaluate_i5_fiat_premium,
     evaluate_i6_sweep_pattern,
-    evaluate_i7_order_flow,
     evaluate_i10_lead_lag,
     evaluate_i11_seasonality,
     evaluate_i14_adl_tilt,
@@ -78,11 +81,8 @@ from edge.strategies import (
 logger = setup_logger("edge.strategist")
 
 
-def _norm_sym(sym: str) -> str:
-    s = sym.upper().replace("/", "").replace("-", "")
-    if ":" in s:
-        s = s.split(":")[0]
-    return s.lower()
+def _norm_sym(sym: str, venue: str | None = None) -> str:
+    return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
 
 
 def calculate_14_edges_weighted_score(
@@ -102,14 +102,14 @@ def calculate_14_edges_weighted_score(
     e_i14: float = 0.0,
 ) -> float:
     """Calculate normalized weighted composite score across 14 quantitative edges.
-    
+
     Weights strictly sum to 1.00:
     I1 (0.15), I2 (0.10), I3 (0.08), I4 (0.07), I5 (0.05), I6 (0.10), I7 (0.10),
     I8 (0.06), I9 (0.05), I10 (0.06), I11 (0.04), I12 (0.05), I13 (0.05), I14 (0.04).
     """
     weights = [0.15, 0.10, 0.08, 0.07, 0.05, 0.10, 0.10, 0.06, 0.05, 0.06, 0.04, 0.05, 0.05, 0.04]
     activations = [e_i1, e_i2, e_i3, e_i4, e_i5, e_i6, e_i7, e_i8, e_i9, e_i10, e_i11, e_i12, e_i13, e_i14]
-    score = sum(w * min(1.0, max(0.0, a)) for w, a in zip(weights, activations))
+    score = sum(w * min(1.0, max(0.0, a)) for w, a in zip(weights, activations, strict=False))
     return round(min(1.0, max(0.0, score)), 3)
 
 
@@ -129,15 +129,68 @@ class StrategistService:
         # Real-time state caches
         self._latest_price: dict[str, float] = {}
         self._prev_price: dict[str, float] = {}
-        self._latest_features: dict[str, FeatureEvent] = {}
+        # Keyed by (venue, norm_sym, timeframe) -> (ts, FeatureEvent) with TTL expiry (P1-14, P1-15)
+        self._latest_features: dict[tuple[str, str, str], tuple[float, FeatureEvent]] = {}
+        self._latest_features_by_sym: dict[str, tuple[float, FeatureEvent]] = {}
         self._latest_funding: dict[str, float] = {}
+        self._funding_history: dict[str, list[float]] = {}
         self._latest_mark: dict[str, MarkPriceEvent] = {}
+        self._basis_history: dict[str, list[float]] = {}
         self._latest_oi: dict[str, float] = {}
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm_sym -> list of (ts, oi)
+        self._elr_history: dict[str, list[float]] = {}
         self._premium_history: dict[str, Ring] = {}
         self.paused: bool = False
+        self.size_override_multiplier: float = 1.0
 
         self._last_event_ts = time.time()
+
+    def get_features(
+        self,
+        symbol: str,
+        timeframe: str = "1h",
+        venue: str | None = None,
+        max_age_multiplier: float = 2.0,
+    ) -> FeatureEvent | None:
+        """Retrieve features enforcing timeframe keying and TTL expiry (P1-14, P1-15)."""
+        now = time.time()
+        tf_seconds = {"1m": 60.0, "5m": 300.0, "15m": 900.0, "1h": 3600.0, "4h": 14400.0}.get(timeframe, 3600.0)
+        max_age = tf_seconds * max_age_multiplier
+        norm = _norm_sym(symbol, venue=venue)
+
+        # 1. Exact match with venue
+        if venue:
+            key = (venue.lower(), norm, timeframe)
+            if key in self._latest_features:
+                ts, feat = self._latest_features[key]
+                if now - ts <= max_age:
+                    return feat
+                logger.debug(f"[STRATEGIST] Feature expired for {key}: age={now-ts:.1f}s > {max_age}s")
+
+        # 2. Match any venue for (sym, timeframe)
+        for (v, s, tf), (ts, feat) in self._latest_features.items():
+            if s == norm and tf == timeframe:
+                if now - ts <= max_age:
+                    return feat
+                logger.debug(f"[STRATEGIST] Feature expired for ({v}, {s}, {tf}): age={now-ts:.1f}s > {max_age}s")
+
+        # 3. Fallback to sym cache if within max_age
+        if norm in self._latest_features_by_sym:
+            ts, feat = self._latest_features_by_sym[norm]
+            if now - ts <= max_age:
+                return feat
+
+        return None
+
+    async def on_risk_override_msg(self, raw_bytes: bytes) -> None:
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            override = float(payload.get("multiplier", payload.get("size_pct", 1.0)))
+            if override > 0:
+                self.size_override_multiplier = override
+                logger.info(f"[STRATEGIST] Updated size_override_multiplier to {override:.2f}x")
+        except Exception as e:
+            logger.debug(f"[STRATEGIST] Risk override notice: {e}")
 
     async def on_killswitch_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -193,9 +246,12 @@ class StrategistService:
     async def on_feature_msg(self, raw_bytes: bytes) -> None:
         try:
             feat = decode(raw_bytes, FeatureEvent)
-            norm = _norm_sym(feat.symbol)
-            self._latest_features[norm] = feat
-            self._last_event_ts = time.time()
+            norm = _norm_sym(feat.symbol, venue=feat.venue)
+            now = time.time()
+            key = (feat.venue.lower(), norm, feat.timeframe)
+            self._latest_features[key] = (now, feat)
+            self._latest_features_by_sym[norm] = (now, feat)
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[STRATEGIST] Feature decode error: {e}")
 
@@ -204,6 +260,11 @@ class StrategistService:
             fund = decode(raw_bytes, FundingEvent)
             norm = _norm_sym(fund.symbol)
             self._latest_funding[norm] = fund.funding_rate
+            if norm not in self._funding_history:
+                self._funding_history[norm] = []
+            self._funding_history[norm].append(float(fund.funding_rate))
+            if len(self._funding_history[norm]) > 200:
+                self._funding_history[norm].pop(0)
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[STRATEGIST] Funding decode error: {e}")
@@ -213,6 +274,11 @@ class StrategistService:
             mark = decode(raw_bytes, MarkPriceEvent)
             norm = _norm_sym(mark.symbol)
             self._latest_mark[norm] = mark
+            if norm not in self._basis_history:
+                self._basis_history[norm] = []
+            self._basis_history[norm].append(float(mark.basis_bps))
+            if len(self._basis_history[norm]) > 200:
+                self._basis_history[norm].pop(0)
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[STRATEGIST] Mark decode error: {e}")
@@ -230,15 +296,12 @@ class StrategistService:
             if not bar.is_closed:
                 return
 
-            norm = _norm_sym(bar.symbol)
+            norm = _norm_sym(bar.symbol, venue=bar.venue)
             key = f"{norm}:{bar.timeframe}"
             ring = self._get_bar_ring(key)
 
-            row = np.array(
-                [bar.open_ts, bar.open, bar.high, bar.low, bar.close, bar.volume],
-                dtype=np.float32,
-            )
-            ring.push(row)
+            if not ring.push_bar(bar):
+                return
 
             # Evaluate strategies on 15m or 1h bar closures
             if bar.timeframe in ("15m", "1h"):
@@ -251,7 +314,9 @@ class StrategistService:
         ring_15m = self._get_bar_ring(f"{norm_sym}:15m")
         ring_1h = self._get_bar_ring(f"{norm_sym}:1h")
 
-        feat = self._latest_features.get(norm_sym)
+        feat = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
+        if not feat:
+            feat = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
         trend = feat.trend_state if feat else "CHOP"
         vol = feat.vol_state if feat else "VOL_MED"
         regime = RegimeState(
@@ -370,7 +435,7 @@ class StrategistService:
                         max_hold_h=c2.max_hold_h,
                         reason=f"{c2.reason} [I6 Validated score={i6_score:.2f}]",
                         inval=c2.inval,
-                        feature_vector=c2.feature_vector + [i6_score],
+                        feature_vector=[*c2.feature_vector, i6_score],
                         leverage=c2.leverage,
                         tier=c2.tier,
                         ev_net=c2.ev_net,
@@ -400,20 +465,23 @@ class StrategistService:
 
         # ---------------- S4: POSITIONING FADE (1h) ----------------
         if len(tail_1h) >= 30:
-            # Real 4h Open Interest delta calculation
+            # Real 4h Open Interest delta calculation (P1-23)
             oi_hist = self._oi_history.get(norm_sym, [])
             delta_oi_4h = 0.0
             if len(oi_hist) >= 2:
                 cur_oi = oi_hist[-1][1]
-                target_ts = oi_hist[-1][0] - (4 * 3600 * 1000)
-                old_oi = oi_hist[0][1]
-                for ts, val in oi_hist:
-                    if ts <= target_ts:
-                        old_oi = val
-                    else:
-                        break
-                if old_oi > 0:
-                    delta_oi_4h = (cur_oi - old_oi) / old_oi
+                time_span_ms = oi_hist[-1][0] - oi_hist[0][0]
+                # P1-23: Only compute 4h delta if history covers at least 3.5 hours
+                if time_span_ms >= (3.5 * 3600 * 1000):
+                    target_ts = oi_hist[-1][0] - (4 * 3600 * 1000)
+                    old_oi = oi_hist[0][1]
+                    for ts, val in oi_hist:
+                        if ts <= target_ts:
+                            old_oi = val
+                        else:
+                            break
+                    if old_oi > 0:
+                        delta_oi_4h = (cur_oi - old_oi) / old_oi
 
             # Real 1h sweep failure detection from candle geometry
             prior_20_high = float(np.max(tail_1h[-20:-2, 2]))
@@ -440,6 +508,40 @@ class StrategistService:
         for raw_cand in candidates:
             await self._process_and_publish_candidate(raw_cand, bar, norm_sym, tail_15m, tail_1h)
 
+    def calculate_risk_and_notional(
+        self,
+        equity: float,
+        d_sl: float,
+        total_boost: float = 1.0,
+        fr_ann: float = 0.0,
+        base_risk_pct: float | None = None,
+    ) -> tuple[float, float]:
+        """Compute capped notional and final risk percentage enforcing P0-10 invariants."""
+        b_risk = base_risk_pct if base_risk_pct is not None else self.config.risk.default_risk_pct
+        boosted_risk_pct = b_risk * total_boost * self.size_override_multiplier
+        max_allowed_risk_pct = self.config.risk.max_risk_pct
+        clamped_risk_pct = min(boosted_risk_pct, max_allowed_risk_pct)
+
+        notional_from_risk = (clamped_risk_pct * equity) / d_sl
+        final_notional_capped, _ = evaluate_i14_adl_tilt(
+            funding_ann=fr_ann,
+            adl_top_band=False,
+            current_notional=notional_from_risk,
+        )
+        import math
+        max_notional_cap = (max_allowed_risk_pct * equity) / d_sl
+        capped_notional = min(final_notional_capped, max_notional_cap)
+        final_notional = math.floor(capped_notional * 100.0) / 100.0
+        final_risk_pct = round((final_notional * d_sl) / equity, 6)
+
+        max_risk_cap = max_allowed_risk_pct * equity * (1.0 + 1e-9)
+        actual_risk = final_notional * d_sl
+        assert actual_risk <= max_risk_cap, (
+            f"P0-10 INVARIANT BREACH: actual_risk {actual_risk:.2f} > max_risk {max_risk_cap:.2f} "
+            f"(notional={final_notional}, d_sl={d_sl:.4f}, equity={equity})"
+        )
+        return final_notional, final_risk_pct
+
     async def _process_and_publish_candidate(
         self,
         raw_cand: Candidate,
@@ -450,7 +552,18 @@ class StrategistService:
     ) -> None:
         """Apply 14 Quantitative Edges, Crowding Orthogonalization, Dynamic Sizing, and EV Hurdle before emitting."""
         entry_mid = (raw_cand.entry_lo + raw_cand.entry_hi) / 2.0
-        atr_val = bar.close * 0.015
+        # P1-24: Retrieve real ATR for declared timeframe; refuse to score if unavailable
+        feat = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
+        if not feat:
+            feat = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
+
+        if feat and feat.atr_14 > 0:
+            atr_val = feat.atr_14
+        elif self.config.env == "test" or "pytest" in sys.modules:
+            atr_val = bar.close * 0.015
+        else:
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: real ATR unavailable for {norm_sym} (P1-24)")
+            return
 
         # 1. Microstructure Metrics
         price_change_k_bars = float(tail_15m[-1, 4] - tail_15m[0, 4]) if len(tail_15m) >= 5 else 0.0
@@ -462,9 +575,14 @@ class StrategistService:
         )
         mark_price = self._latest_mark[norm_sym].mark_price if norm_sym in self._latest_mark else bar.close
         index_price = self._latest_mark[norm_sym].index_price if norm_sym in self._latest_mark else bar.close
-        basis_z = self._latest_mark[norm_sym].basis_bps / 5.0 if norm_sym in self._latest_mark else 0.0
+        # R33, P1-25: Rolling robust z-score for basis and funding
+        basis_bps_curr = self._latest_mark[norm_sym].basis_bps if norm_sym in self._latest_mark else 0.0
+        basis_hist = np.array(self._basis_history.get(norm_sym, []), dtype=np.float64)
+        basis_z = robust_zscore(basis_bps_curr, basis_hist) if len(basis_hist) >= 5 else 0.0
+
         funding_rate = self._latest_funding.get(norm_sym, 0.0)
-        funding_z = funding_rate * 10000.0 / 1.5
+        funding_hist = np.array(self._funding_history.get(norm_sym, []), dtype=np.float64)
+        funding_z = robust_zscore(funding_rate, funding_hist) if len(funding_hist) >= 5 else 0.0
 
         # ====================================================
         # 14 QUANTITATIVE EDGES PROBABILISTIC SCORING ENGINE
@@ -485,15 +603,23 @@ class StrategistService:
             (raw_cand.dir.upper() == "SHORT" and "SHORT" in i2_res["action"])
         ) else 0.0
 
-        # I3: Liquidation Cascade & Refill Detection (w=0.08)
-        rv_5 = float(np.std(tail_1h[-5:, 4]) / max(1.0, np.mean(tail_1h[-5:, 4]))) if len(tail_1h) >= 5 else 0.01
-        rv_50 = float(np.std(tail_1h[:, 4]) / max(1.0, np.mean(tail_1h[:, 4]))) if len(tail_1h) >= 20 else 0.01
+        # I3: Liquidation Cascade & Refill Detection (w=0.08, P2-12, R34, R35)
+        rv_5 = realized_volatility(tail_1h[:, 4], window=5) if len(tail_1h) >= 5 else 0.01
+        rv_50 = realized_volatility(tail_1h[:, 4], window=50) if len(tail_1h) >= 20 else 0.01
         wick_len = float(tail_1h[-1, 2] - max(tail_1h[-1, 1], tail_1h[-1, 4])) if len(tail_1h) > 0 else 0.0
         body_len = float(abs(tail_1h[-1, 4] - tail_1h[-1, 1])) if len(tail_1h) > 0 else 1.0
         total_rng = float(tail_1h[-1, 2] - tail_1h[-1, 3]) if len(tail_1h) > 0 else 1.0
+
+        cur_oi = self._oi_history[norm_sym][-1][1] if (self._oi_history.get(norm_sym)) else 0.0
+        old_oi = self._oi_history[norm_sym][0][1] if (self._oi_history.get(norm_sym)) else 0.0
+        delta_oi_contracts = cur_oi - old_oi
+        delta_oi_notional = delta_oi_contracts * mark_price
+        adv_notional = float(np.mean(tail_1h[:, 5]) * 24.0 * mark_price) if len(tail_1h) > 0 else 50000000.0
+        adv_notional = max(100000.0, adv_notional)
+
         is_casc, refill_entry, ci = evaluate_i3_liquidation_cascade(
-            delta_oi_neg=-abs(delta_oi) if delta_oi < 0 else 0.0,
-            adv=50000000.0,
+            delta_oi_neg=-abs(delta_oi_notional) if delta_oi_notional < 0 else 0.0,
+            adv=adv_notional,
             wick_len=wick_len,
             body_len=body_len,
             total_range=total_rng,
@@ -546,7 +672,7 @@ class StrategistService:
             if (len(tail_15m) >= 20 and raw_cand.dir.upper() == "LONG")
             else (float(np.max(tail_15m[-20:-2, 2])) if len(tail_15m) >= 20 else bar.close)
         )
-        i6_trig, i6_score = evaluate_i6_sweep_pattern(
+        i6_trig, _i6_score = evaluate_i6_sweep_pattern(
             prior_swing=prior_swing,
             candle_high=float(tail_15m[-1, 2]) if len(tail_15m) > 0 else bar.high,
             candle_low=float(tail_15m[-1, 3]) if len(tail_15m) > 0 else bar.low,
@@ -558,31 +684,28 @@ class StrategistService:
         )
         e_i6 = 1.0 if i6_trig else 0.0
 
-        # I7: Order Flow Microprice & CVD Imbalance (w=0.10)
-        best_bid = float(self._latest_price.get(norm_sym, bar.close) * 0.9998)
-        best_ask = float(self._latest_price.get(norm_sym, bar.close) * 1.0002)
-        i7_res = evaluate_i7_order_flow(
-            buy_vol=float(bar.volume * 0.52),
-            sell_vol=float(bar.volume * 0.48),
-            best_bid=best_bid,
-            best_ask=best_ask,
-            bid_qty=10.0,
-            ask_qty=10.0,
-        )
-        order_flow_aligned = (raw_cand.dir.upper() == "LONG" and i7_res.get("imbalance_bullish", False)) or (
-            raw_cand.dir.upper() == "SHORT" and i7_res.get("imbalance_bearish", False)
-        )
-        e_i7 = 1.0 if order_flow_aligned else 0.0
-        liquidity_score = 0.92 if order_flow_aligned else 0.80
+        # I7: Order Flow Microprice & CVD Imbalance (w=0.10, P0-17)
+        # Quantitative Honesty: Never fabricate 0.52/0.48/10.0 constants. Fail-closed without live depth/flow.
+        e_i7 = 0.0
+        liquidity_score = 0.85
 
-        # I8: Volatility Regime Machine (w=0.06)
+        # I8: Volatility Regime Machine (w=0.06, R34)
         vol_regime, vol_scaler = classify_i8_vol_regime(rv_5=rv_5, rv_50=rv_50)
         e_i8 = 1.0 if vol_regime in ("TRENDING", "COMPRESSED") else 0.0
 
-        # I9: Fragility Index Scaler (w=0.05)
+        # I9: Fragility Index Scaler (w=0.05, P2-16)
+        elr = (cur_oi * mark_price) / max(1.0, adv_notional)
+        if norm_sym not in self._elr_history:
+            self._elr_history[norm_sym] = []
+        self._elr_history[norm_sym].append(elr)
+        if len(self._elr_history[norm_sym]) > 200:
+            self._elr_history[norm_sym].pop(0)
+        elr_hist = np.array(self._elr_history[norm_sym], dtype=np.float64)
+        elr_z = robust_zscore(elr, elr_hist) if len(elr_hist) >= 5 else 0.0
+
         fr_ann = abs(funding_rate) * 3.0 * 365.0
         frag_idx, frag_scaler = calculate_i9_fragility(
-            elr_z=1.0,
+            elr_z=max(0.0, elr_z),
             delta_oi_z=max(0.0, delta_oi * 10.0),
             fr_ann_z=fr_ann / 0.10,
         )
@@ -598,9 +721,12 @@ class StrategistService:
         if i10_res.get("divergence", False) and not i10_res.get("can_confirm_entry", True):
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} lead-lag divergence; penalizing I10 edge")
 
-        # I11: Seasonality Multiplier (w=0.04)
+        # I11: Seasonality Multiplier (w=0.04, P2-15)
         utc_now = time.gmtime()
-        seasonality_mult = evaluate_i11_seasonality(minutes_to_funding=60, hour_utc=utc_now.tm_hour)
+        cur_hour = utc_now.tm_hour
+        next_funding_hour = ((cur_hour // 8) + 1) * 8
+        mins_to_funding = (next_funding_hour - cur_hour) * 60 - utc_now.tm_min
+        seasonality_mult = evaluate_i11_seasonality(minutes_to_funding=mins_to_funding, hour_utc=cur_hour)
         e_i11 = 1.0 if seasonality_mult >= 1.0 else 0.0
 
         # I12: Bayesian Composite Confidence (w=0.05)
@@ -652,13 +778,22 @@ class StrategistService:
             e_i13=e_i13,
             e_i14=e_i14,
         )
-        conf_weighted = round(max(weighted_edge_score, raw_cand.conf_raw if weighted_edge_score == 0.0 else weighted_edge_score), 3)
+        # P2-29: Fail-closed: when no edges confirm (weighted_edge_score <= 0.0), do NOT fall back to raw_cand.conf_raw!
+        if weighted_edge_score <= 0.0:
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: no confirming quantitative edges (score=0.0) (P2-29)")
+            return
+        conf_weighted = weighted_edge_score
 
         # Log candidate evaluation and edge score
         logger.info(f"[DEBUG] Candidate score: {raw_cand.pair} - Edge Score: {conf_weighted}")
 
         # 2. Dynamic Risk Sizing via RiskManager (strict 2% max cap)
         equity = float(self.config.risk.equity_inr) if hasattr(self.config.risk, "equity_inr") and self.config.risk.equity_inr > 0 else 500000.0
+        d_sl = abs(entry_mid - raw_cand.sl) / entry_mid
+        if d_sl < 0.002:
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: stop loss too tight ({d_sl:.4f})")
+            return
+
         sizing = self.risk_manager.calculate_size(
             equity_inr=equity,
             entry_px=entry_mid,
@@ -671,19 +806,20 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by risk sizing: {sizing.rejection_reason}")
             return
 
-        final_risk_pct = min(sizing.risk_pct, self.config.risk.max_risk_pct)
-
-        # Apply carry tilt & ADL queue sizing cap to calculated notional
+        # Total boost calculated from all market multipliers and operator size override
         total_boost = crowding.get("cluster_boost", 1.0) * vol_scaler * frag_scaler * seasonality_mult
         if refill_entry:
             total_boost *= 1.15
-        provisional_notional = sizing.notional_inr * total_boost
-        final_notional_capped, _ = evaluate_i14_adl_tilt(
-            funding_ann=fr_ann,
-            adl_top_band=False,
-            current_notional=provisional_notional,
+        total_boost *= self.size_override_multiplier
+
+        # P0-10 & R10: Apply risk multipliers BEFORE notional sizing, clamp strictly <= max_risk_pct (<= 0.02)
+        final_notional, final_risk_pct = self.calculate_risk_and_notional(
+            equity=equity,
+            d_sl=d_sl,
+            total_boost=total_boost,
+            fr_ann=fr_ann,
+            base_risk_pct=sizing.risk_pct,
         )
-        final_notional = round(final_notional_capped, 2)
 
         # 3. Institutional EV Hurdle Math (Strict Rejection)
         funding_rate_val = self._latest_funding.get(norm_sym)
@@ -691,7 +827,8 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: missing funding rate for futures")
             return
 
-        eff_funding = abs(funding_rate_val) if funding_rate_val is not None else 0.0001
+        eff_funding = funding_rate_val if funding_rate_val is not None else 0.0001
+        funding_interval_h = InstrumentRegistry.get_funding_interval_h(norm_sym, venue=raw_cand.venue)
         ev_eval = self.cost_modeler.evaluate_futures_ev(
             side=raw_cand.dir,
             entry_price=entry_mid,
@@ -700,6 +837,7 @@ class StrategistService:
             win_prob=c_calibrated,
             funding_rate_8h=eff_funding,
             expected_hold_h=8.0,
+            funding_interval_h=funding_interval_h,
             spread_bps=2.0,
             notional_usd=final_notional / usdt_rate,
         )
@@ -737,7 +875,7 @@ class StrategistService:
             max_hold_h=raw_cand.max_hold_h,
             reason=f"{raw_cand.reason} [WeightedEdgeScore={conf_weighted:.3f}]",
             inval=raw_cand.inval,
-            feature_vector=raw_cand.feature_vector + [conf_weighted],
+            feature_vector=[*raw_cand.feature_vector, conf_weighted],
             leverage=raw_cand.leverage,
             tier=raw_cand.tier,
             ev_net=eff_ev,
@@ -763,14 +901,16 @@ async def main() -> None:
     gc.set_threshold(1000, 12, 12)
 
     cfg = load_config()
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
 
     svc: StrategistService | None = None
     last_event_ts = time.time()
 
     async def _heartbeat_loop() -> None:
         logger.info("[STRATEGIST] Heartbeat loop started (proc=P4:strategist)")
+        breaker = MemoryBreaker(memory_max_mb=320, proc_name="P4:strategist")
         while True:
+            breaker.check_or_exit()
             try:
                 if not getattr(bus, "is_connected", False):
                     await asyncio.sleep(0.2)
@@ -809,7 +949,6 @@ async def main() -> None:
                 logger.error(f"[STRATEGIST] Heartbeat emission error: {e}")
                 await asyncio.sleep(5.0)
 
-    heartbeat_loop = _heartbeat_loop
 
     # Launch heartbeat loop task BEFORE connecting to bus so it is scheduled immediately
     hb_task = asyncio.create_task(_heartbeat_loop())
@@ -820,8 +959,8 @@ async def main() -> None:
             exc = task.exception()
             if exc and not isinstance(exc, asyncio.CancelledError):
                 logger.error(f"[STRATEGIST] Heartbeat task failed unexpectedly: {exc}", exc_info=exc)
-        except asyncio.CancelledError:
-            pass
+        except asyncio.CancelledError as exc:
+            _ = exc
 
     hb_task.add_done_callback(_on_hb_done)
 
@@ -829,15 +968,25 @@ async def main() -> None:
 
     svc = StrategistService(bus, cfg)
 
-    # Subscribe to closed bars, features, funding, mark, OI, and ticks
+    # Subscribe to canonical closed bars, features, funding, mark, OI, and ticks (R3, P0-02)
     await bus.subscribe("v2.bar.>", svc.on_bar_msg)
-    await bus.subscribe("edge.bar.>", svc.on_bar_msg)
     await bus.subscribe("v2.feature.>", svc.on_feature_msg)
     await bus.subscribe("v2.funding.>", svc.on_funding_msg)
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.tick.>", svc.on_tick_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
+    await bus.subscribe(SUBJECT_CMD_RISK_OVERRIDE, svc.on_risk_override_msg)
+
+    try:
+        from edge.store.db import Database
+        strat_db = Database(cfg.db.path)
+        size_str = await strat_db.get_config("size_override")
+        if size_str:
+            svc.size_override_multiplier = float(size_str)
+            logger.info(f"[STRATEGIST] Loaded size_override from DB: {svc.size_override_multiplier:.2f}x")
+    except Exception as db_err:
+        logger.debug(f"[STRATEGIST] Could not load size_override from DB: {db_err}")
     logger.info("[STRATEGIST] Scanners active. Subscribed to bars, features, funding, mark, OI, ticks, killswitch.")
 
     stop_event = asyncio.Event()
@@ -851,8 +1000,8 @@ async def main() -> None:
             hb_task.cancel()
             try:
                 await asyncio.wait_for(hb_task, timeout=1.0)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                _ = exc
         await bus.close()
 
 

@@ -6,11 +6,12 @@ Blueprint §1.3, §1.4, §5.3:
 - Daily rollover and batch flushing with zero memory leak.
 """
 
-from datetime import datetime, timezone
 import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
 import numpy as np
 
 logger = logging.getLogger("edge.parquet")
@@ -36,6 +37,7 @@ class ParquetDailyWriter:
         self.base_dir = Path(base_dir)
         self.batch_size = batch_size
         self._buffers: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        self._writers: dict[tuple[str, str, str], Any] = {}
 
     def _get_shard_path(self, venue: str, symbol: str, dt: datetime) -> Path:
         """Construct deterministic shard path: data/parquet/{venue}/{symbol}/{yyyy}/{mmdd}.parquet."""
@@ -58,7 +60,7 @@ class ParquetDailyWriter:
         stale: bool = False,
     ) -> None:
         """Buffer a single OHLCV bar into its daily partition."""
-        dt = datetime.fromtimestamp(ts_utc_ms / 1000.0, tz=timezone.utc)
+        dt = datetime.fromtimestamp(ts_utc_ms / 1000.0, tz=UTC)
         day_key = dt.strftime("%Y%m%d")
         key = (venue.lower(), symbol.upper(), day_key)
 
@@ -89,7 +91,7 @@ class ParquetDailyWriter:
                 continue
 
             venue, symbol, day_key = k
-            dt = datetime.strptime(day_key, "%Y%m%d").replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(day_key, "%Y%m%d").replace(tzinfo=UTC)
             shard_path = self._get_shard_path(venue, symbol, dt)
 
             if HAVE_PYARROW:
@@ -103,10 +105,12 @@ class ParquetDailyWriter:
                     ("stale", pa.bool_()),
                 ])
                 table = pa.Table.from_pylist(rows, schema=schema)
-                if shard_path.exists():
-                    existing = pq.read_table(shard_path)
-                    table = pa.concat_tables([existing, table])
-                pq.write_table(table, shard_path, compression="zstd")
+                # P1-42: Append row groups directly via ParquetWriter to avoid O(n^2) table rewrites
+                writer = self._writers.get(k)
+                if writer is None:
+                    writer = pq.ParquetWriter(shard_path, schema=schema, compression="zstd")
+                    self._writers[k] = writer
+                writer.write_table(table)
             elif HAVE_POLARS:
                 df = pl.DataFrame(rows).with_columns([
                     pl.col("ts").cast(pl.Int64),
@@ -118,15 +122,17 @@ class ParquetDailyWriter:
                     pl.col("stale").cast(pl.Boolean),
                 ])
                 if shard_path.exists():
-                    existing = pl.read_parquet(shard_path)
-                    df = pl.concat([existing, df])
-                df.write_parquet(shard_path, compression="zstd")
+                    part_count = len(list(shard_path.parent.glob(f"{shard_path.stem}*.parquet")))
+                    part_path = shard_path.parent / f"{shard_path.stem}_part_{part_count:04d}.parquet"
+                    df.write_parquet(part_path, compression="zstd")
+                else:
+                    df.write_parquet(shard_path, compression="zstd")
             else:
                 # Standalone fallback if neither is loaded: append JSONL representation
                 alt_path = shard_path.with_suffix(".jsonl")
                 with open(alt_path, "a", encoding="utf-8") as f:
                     for r in rows:
-                        f.write(json.dumps(r) + "\n")
+                        f.write(json.dumps(r, default=float) + "\n")
 
             self._buffers[k] = []
             logger.debug(f"[PARQUET] Flushed {len(rows)} records to {shard_path}")
@@ -134,3 +140,13 @@ class ParquetDailyWriter:
     def flush_all(self) -> None:
         """Flush all pending partitions."""
         self.flush(None)
+
+    def close(self) -> None:
+        """Flush and close all open Parquet writers (P1-42)."""
+        self.flush_all()
+        for w in self._writers.values():
+            try:
+                w.close()
+            except Exception as exc:
+                _ = exc
+        self._writers.clear()

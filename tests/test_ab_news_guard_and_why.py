@@ -1,30 +1,38 @@
 """Tests for News Guard A/B Test Toggle and /why Signal Diagnosis Telegram Command."""
 
-import asyncio
 import logging
-from pathlib import Path
-import sqlite3
 import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from edge.bus.schemas import Candidate, SubScores
-from edge.config import DatabaseConfig, EdgeConfig, TelegramConfig, VetoConfig, load_config
+from edge.config import (
+    ConfigValidationError,
+    DatabaseConfig,
+    EdgeConfig,
+    TelegramConfig,
+    VetoConfig,
+    load_config,
+    validate_config,
+)
 from edge.tg.bot import TelegramBridge
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
-from edge.veto.main import VetoService
 
 
 def test_config_news_guard_toggle():
-    """Verify config/edge.yaml sets news_guard_enabled: false and parses into VetoConfig."""
+    """Verify config/edge.yaml sets news_guard_enabled: true and parses into VetoConfig."""
     cfg = load_config()
-    assert cfg.veto.news_guard_enabled is False
+    assert cfg.veto.news_guard_enabled is True
 
     # Default without explicit yaml is True
     default_veto = VetoConfig()
     assert default_veto.news_guard_enabled is True
+
+    # P0-14: Disabling outside backtest/test must fail validation
+    with pytest.raises(ConfigValidationError):
+        validate_config(EdgeConfig(env="paper", veto=VetoConfig(news_guard_enabled=False)))
 
 
 def test_news_guard_disabled_bypasses_macro_blackout_and_structural_news(caplog):
@@ -62,10 +70,11 @@ def test_news_guard_disabled_bypasses_macro_blackout_and_structural_news(caplog)
         reason="Test high confidence setup",
         ev_net=25.0,
         hurdle=15.0,
+        is_futures=True,
     )
 
     # Context with active macro blackout and structural adverse news
-    ctx = GateContext(
+    ctx = GateContext.create_valid(
         is_macro_blackout=True,
         has_structural_adverse_news=True,
         spread_bps=10.0,
@@ -108,10 +117,11 @@ def test_news_guard_enabled_enforces_macro_blackout():
         reason="Test high confidence setup",
         ev_net=25.0,
         hurdle=15.0,
+        is_futures=True,
     )
 
     # Both blackout (0.35) and adverse news (0.80) -> total penalty = 1.15 -> VETO
-    ctx = GateContext(
+    ctx = GateContext.create_valid(
         is_macro_blackout=True,
         has_structural_adverse_news=True,
         spread_bps=10.0,
@@ -172,8 +182,9 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
         reason="BTC soft reject",
         ev_net=20.0,
         hurdle=15.0,
+        is_futures=True,
     )
-    ctx_btc = GateContext(spread_bps=18.0)  # Spread penalty ~0.20 -> Score = 0.62
+    ctx_btc = GateContext.create_valid(spread_bps=18.0)  # Spread penalty ~0.20 -> Score = 0.62
     dec_btc = engine.evaluate(cand_btc, ctx_btc)
     ledger.record(dec_btc)
 
@@ -200,6 +211,7 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
         reason="ETH fail closed",
         ev_net=20.0,
         hurdle=15.0,
+        is_futures=True,
     )
     ctx_eth = GateContext(spread_bps=None, depth_mult_05pct=None)
     dec_eth = engine.evaluate(cand_eth, ctx_eth)
@@ -230,8 +242,9 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
         reason="XRP soft reject",
         ev_net=20.0,
         hurdle=15.0,
+        is_futures=True,
     )
-    ctx_xrp = GateContext(spread_bps=16.0)
+    ctx_xrp = GateContext.create_valid(spread_bps=16.0)
     dec_xrp = engine.evaluate(cand_xrp, ctx_xrp)
     ledger.record(dec_xrp)
 
@@ -273,7 +286,7 @@ async def test_help_menu_includes_why():
         )
     )
     bridge = TelegramBridge(cfg)
-    cmd_help = [h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_help"][0]
+    cmd_help = next(h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_help")
 
     msg = MagicMock()
     msg.from_user.id = 12345

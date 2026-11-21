@@ -12,10 +12,11 @@ import json
 import logging
 import os
 import time
-from typing import Any, Callable, Coroutine
+from collections.abc import Callable, Coroutine
+from typing import Any
 
-from edge.bus.schemas import Heartbeat, Kill
-from edge.bus.subjects import SUBJECT_CMD_KILLSWITCH, SUBJECT_HEALTH_BEAT, SUBJECT_HEALTH_DEGRADED
+from edge.bus.schemas import Heartbeat, Kill, decode
+from edge.bus.subjects import SUBJECT_CMD_KILLSWITCH, SUBJECT_HEALTH_BEAT
 from edge.common.logger import get_rss_kb
 
 logger = logging.getLogger("edge.health.watchdog")
@@ -25,28 +26,27 @@ def get_process_rss_kb() -> int:
     """Return actual process RSS in Kilobytes across Linux (/proc/self/status) and Windows (psutil)."""
     # 1. Linux /proc/self/status (most accurate on Oracle ARM VPS)
     try:
-        with open("/proc/self/status", "r") as f:
+        with open("/proc/self/status") as f:
             for line in f:
                 if line.startswith("VmRSS:"):
                     parts = line.split()
                     if len(parts) >= 2:
                         return int(parts[1])
-    except Exception:
-        pass
+    except Exception as exc:
+        _ = exc
 
     # 2. psutil cross-platform
     try:
         import psutil
         return int(psutil.Process(os.getpid()).memory_info().rss / 1024)
-    except Exception:
-        pass
+    except Exception as exc:
+        _ = exc
 
     # 3. Fallback to resource/logger rusage
     return get_rss_kb()
 
 
 CANONICAL_PROCESSES: set[str] = {
-    "A0:orchestrator",
     "P1:ingest.binance",
     "P2:ingest.coindcx",
     "P3:features",
@@ -122,7 +122,45 @@ class Watchdog:
         self._running: bool = False
         self._start_time: float = time.time()
         self._ticks_since_sample: int = 0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._last_tick_sample_time: float = time.time()
+        self._last_re_alert_ts: float = 0.0
+
+    async def init(self) -> None:
+        """Initialize watchdog state from persisted DB config (P1-48)."""
+        if self.db and hasattr(self.db, "get_config"):
+            try:
+                val = await self.db.get_config("killswitch")
+                if val in ("1", "true", "True", "ON", "kill"):
+                    self._kill_active = True
+                    logger.warning("[WATCHDOG] Initialized with persisted killswitch = ON")
+                else:
+                    self._kill_active = False
+            except Exception as e:
+                logger.warning(f"[WATCHDOG] Error reading persisted killswitch: {e}")
+
+    async def on_killswitch_msg(self, raw_bytes_or_msg: Any) -> None:
+        """Handle incoming killswitch messages from NATS, persisting state and resetting latch if resumed (P1-48)."""
+        try:
+            if isinstance(raw_bytes_or_msg, (bytes, bytearray)):
+                kill = decode(raw_bytes_or_msg, Kill)
+            elif isinstance(raw_bytes_or_msg, Kill):
+                kill = raw_bytes_or_msg
+            else:
+                return
+
+            if kill.state:
+                self._kill_active = True
+                logger.critical(f"[WATCHDOG] Killswitch engaged via NATS: {kill.reason}")
+                if self.db and hasattr(self.db, "set_config"):
+                    await self.db.set_config("killswitch", "1")
+            else:
+                self._kill_active = False
+                logger.info(f"[WATCHDOG] Killswitch cleared/resumed via NATS: {kill.reason}")
+                if self.db and hasattr(self.db, "set_config"):
+                    await self.db.set_config("killswitch", "0")
+        except Exception as e:
+            logger.error(f"[WATCHDOG] Error handling killswitch message: {e}", exc_info=True)
 
     def record_tick(self) -> None:
         """Increment incoming tick counter for real-time throughput metrics."""
@@ -142,14 +180,18 @@ class Watchdog:
                 f"[WATCHDOG_BUS_SEVERED] Process {beat.proc} heartbeat reports bus_connected=False. "
                 "Activating emergency killswitch."
             )
-            asyncio.create_task(self._trigger_kill("bus_severed"))
+            t = asyncio.create_task(self._trigger_kill("bus_severed"))
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
 
         if beat.rss_kb > self.MEMORY_CRITICAL_KB:
             logger.critical(
                 f"[WATCHDOG_OOM] Process {beat.proc} RSS ({beat.rss_kb} KB) "
                 f"breached 800 MB ceiling. Activating killswitch."
             )
-            asyncio.create_task(self._trigger_kill(f"OOM_BREACH_{beat.proc}_{beat.rss_kb}KB"))
+            t2 = asyncio.create_task(self._trigger_kill(f"OOM_BREACH_{beat.proc}_{beat.rss_kb}KB"))
+            self._bg_tasks.add(t2)
+            t2.add_done_callback(self._bg_tasks.discard)
 
     async def sample_telemetry(self) -> dict[str, Any]:
         """Sample real system metrics: Process RSS, NATS latency, and tick rate, persisting to SQLite."""
@@ -163,7 +205,8 @@ class Watchdog:
             for p in vps_a_procs
             if p in self._proc_rss and (now - self._last_heartbeat.get(p, 0)) < 120
         ]
-        vps_a_rss_kb = sum(active_vps_a_rss) if active_vps_a_rss else local_rss_kb
+        # P1-50: Do NOT report local watchdog RSS as VPS-A RSS when no A heartbeats exist!
+        vps_a_rss_kb = sum(active_vps_a_rss) if active_vps_a_rss else None
 
         # 2. NATS Latency via Ping/RTT
         nats_latency_ms = 0.0
@@ -204,8 +247,8 @@ class Watchdog:
                     status="OK",
                 )
                 await self.bus.publish(SUBJECT_HEALTH_BEAT, hb_p9)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(f"[WATCHDOG] Self heartbeat publish failed: {exc}")
 
         # 4. Write to SQLite metrics table
         if self.db:
@@ -219,19 +262,19 @@ class Watchdog:
                 total_hb_cnt = len(CANONICAL_PROCESSES)
 
                 feed_meta = json.dumps({
-                    "vps_a_ram_mb": max(1, int(vps_a_rss_kb / 1024)),
+                    "vps_a_ram_mb": max(1, int(vps_a_rss_kb / 1024)) if vps_a_rss_kb is not None else None,
                     "vps_b_ram_mb": max(1, int(local_rss_kb / 1024)),
                     "ticks_per_s": tick_rate,
                     "nats_latency_ms": nats_latency_ms,
                     "active_heartbeats": active_hb_cnt,
                     "total_heartbeats": total_hb_cnt,
-                    "status": "OPERATIONAL",
+                    "status": "OPERATIONAL" if vps_a_rss_kb is not None else "DEGRADED",
                 })
                 insert_fn = getattr(self.db, "insert_metric", getattr(self.db, "record_metrics", None))
                 if insert_fn:
                     await insert_fn(
                         ts=ts_ms,
-                        rss_kb=vps_a_rss_kb,
+                        rss_kb=vps_a_rss_kb if vps_a_rss_kb is not None else 0,
                         lag_ms=int(nats_latency_ms),
                         feed_state=feed_meta,
                         tick_rate=tick_rate,
@@ -242,7 +285,7 @@ class Watchdog:
         return metrics
 
     async def _trigger_kill(self, reason: str) -> None:
-        """Emit emergency kill-switch command and halt all operations."""
+        """Emit emergency kill-switch command and halt all operations (P1-48)."""
         self._kill_active = True
         kill = Kill(
             state=True,
@@ -251,6 +294,12 @@ class Watchdog:
             ts=int(time.time() * 1000),
         )
         logger.critical(f"[WATCHDOG_KILL] Global kill activated: {reason}")
+        if self.db and hasattr(self.db, "set_config"):
+            try:
+                await self.db.set_config("killswitch", "1")
+            except Exception as e:
+                logger.error(f"[WATCHDOG] Failed to persist killswitch state: {e}")
+
         if self.emit_kill_cb:
             try:
                 await self.emit_kill_cb(kill)
@@ -297,13 +346,19 @@ class Watchdog:
 
             # 2. Check heartbeat gaps for critical services (missed 3 heartbeats)
             dead_procs = self.check_heartbeat_timeouts(now)
-            if dead_procs and not self._kill_active:
+            if dead_procs:
                 dead_str = ", ".join(dead_procs)
-                logger.critical(
-                    f"[WATCHDOG_GAP] 3 missed heartbeats detected on critical services: {dead_str}. "
-                    f"Triggering emergency kill."
-                )
-                await self._trigger_kill(f"MISSED_3_HEARTBEATS_{dead_str}")
+                if not self._kill_active:
+                    logger.critical(
+                        f"[WATCHDOG_GAP] 3 missed heartbeats detected on critical services: {dead_str}. "
+                        f"Triggering emergency kill."
+                    )
+                    await self._trigger_kill(f"MISSED_3_HEARTBEATS_{dead_str}")
+                elif now - self._last_re_alert_ts > 60.0:
+                    self._last_re_alert_ts = now
+                    logger.warning(
+                        f"[WATCHDOG_GAP_PERSISTENT] Critical services still dead: {dead_str}. Kill active."
+                    )
 
     async def _telemetry_loop(self) -> None:
         """Periodic loop actively sampling real system telemetry every 5 seconds."""

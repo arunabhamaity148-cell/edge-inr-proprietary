@@ -5,8 +5,9 @@ Covers Bar, Tick, Candidate, VetoDecision, NewsEvent, Heartbeat, Kill, JournalAc
 Frozen structs enforce immutability across processes.
 """
 
-from enum import Enum
+from enum import StrEnum
 from typing import Final, TypeVar
+
 import msgspec
 
 SCHEMA_VERSION: Final[str] = "2.0.0"
@@ -14,7 +15,7 @@ SCHEMA_VERSION: Final[str] = "2.0.0"
 T = TypeVar("T", bound=msgspec.Struct)
 
 
-class VetoAction(str, Enum):
+class VetoAction(StrEnum):
     FIRE_T1 = "FIRE_T1"
     FIRE_T2 = "FIRE_T2"
     FIRE_T3 = "FIRE_T3"
@@ -103,6 +104,23 @@ class LiquidationEvent(msgspec.Struct, frozen=True):
     version: str = SCHEMA_VERSION
 
 
+class DepthEvent(msgspec.Struct, frozen=True):
+    """L2 Order Book Depth Event published on v2.depth.<venue>.<sym>.
+
+    Blueprint §1.2, §3.2. Provides spread and 0.5% depth notional for Gate G11.
+    """
+
+    ts: int  # UTC ms timestamp
+    venue: str  # "binance" | "coindcx"
+    sym: str  # canonical symbol e.g. "BTC_USDT"
+    spread_bps: float  # Top-of-book bid-ask spread in basis points
+    depth_05pct_notional: float  # Total cumulative bid+ask notional within 0.5% of mid
+    best_bid: float = 0.0
+    best_ask: float = 0.0
+    mid: float = 0.0
+    version: str = SCHEMA_VERSION
+
+
 class FuturesState(msgspec.Struct, frozen=True):
     """Combined atomic snapshot of perpetual futures market state."""
 
@@ -188,13 +206,13 @@ class Candidate(msgspec.Struct, frozen=True):
     ttl_s: int  # Signal time-to-live seconds (300s @15m, 900s @1h)
     max_hold_h: int  # Maximum holding time before time-stop exit
     reason: str  # Rationale summary
+    is_futures: bool  # Required: True for perpetual/futures, False for spot
     inval: list[str] = msgspec.field(default_factory=list)  # Invalidation rules
     feature_vector: list[float] = msgspec.field(default_factory=list)  # 64-float vector
     leverage: float = 1.0  # Effective futures leverage
     tier: str = "T2"  # Risk tier: "T1" | "T2" | "T3"
     ev_net: float = 0.0  # Carry and fee adjusted net expected value in bps
     hurdle: float = 0.0  # Minimum EV hurdle in bps
-    is_futures: bool = True
     quote_currency: str = "USDT"
     settle_currency: str = "USDT"
     contract_type: str = "perpetual"
@@ -221,6 +239,8 @@ class VetoDecision(msgspec.Struct, frozen=True):
     news_clearance_id: str = ""  # News clearance reference or "BLOCKED"
     candidate: Candidate | None = None  # Candidate payload if passed or evaluated
     size_multiplier: float = 0.0  # 1.0 (full), 0.5 (half), 0.0 (vetoed)
+    approved_notional: float = 0.0  # Approved notional in quote/settle currency applying size_multiplier
+    approved_risk_pct: float = 0.0  # Approved risk % of equity applying size_multiplier
     version: str = SCHEMA_VERSION
 
 

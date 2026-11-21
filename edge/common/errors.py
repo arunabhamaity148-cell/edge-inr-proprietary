@@ -4,12 +4,13 @@ Implements fail-closed decorators, Sentinel types, and system exceptions.
 Guarantees Axiom A3: Any failure mode is 'NO_SIGNAL', never 'SIGNAL ANYWAY'.
 """
 
-from functools import wraps
 import inspect
 import logging
 import sys
 import traceback
-from typing import Any, Callable, TypeVar
+from collections.abc import Callable
+from functools import wraps
+from typing import Any, TypeVar
 
 F = TypeVar("F", bound=Callable[..., Any])
 

@@ -20,7 +20,7 @@ from edge.execution.engine import (
     MarketOrderProhibitedError,
     PaperExecutionEngine,
 )
-from edge.tracker.state_machine import TradeStateMachine, TradeState
+from edge.tracker.state_machine import TradeState, TradeStateMachine
 
 
 # -------------------------------------------------------------

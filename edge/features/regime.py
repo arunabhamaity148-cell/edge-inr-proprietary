@@ -8,6 +8,7 @@ Blueprint §2:
 
 from dataclasses import dataclass
 from typing import Final, Literal
+
 import numpy as np
 
 from edge.features.indicators import ema

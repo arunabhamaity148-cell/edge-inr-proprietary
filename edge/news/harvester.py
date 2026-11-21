@@ -8,15 +8,16 @@ Blueprint §3.3:
 """
 
 import asyncio
-from collections import defaultdict, deque
 import hashlib
 import logging
 import time
-from typing import Any, Callable, Coroutine
+from collections import defaultdict, deque
+from collections.abc import Callable, Coroutine
+from typing import Any
+
 import aiohttp
 
 from edge.bus.schemas import NewsEvent
-from edge.bus.subjects import SUBJECT_NEWS_EVENT
 from edge.common.errors import fail_closed
 from edge.news.lexer import NewsLexer
 

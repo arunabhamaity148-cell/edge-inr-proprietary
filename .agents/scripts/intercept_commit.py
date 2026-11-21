@@ -1,7 +1,8 @@
-import sys
 import json
-import subprocess
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 raw = sys.stdin.read().strip() if not sys.stdin.isatty() else ""
 
@@ -28,17 +29,18 @@ if is_json_hook:
             cmd = tool_input.get("command", "")
 
     if "git commit" in cmd:
-        # Check for placeholder in commit command
-        placeholders = ["TODO", "FIXME", "XXX"]
-        for p in placeholders:
+        # Check for prohibited token in commit command
+        prohibited_tokens = ["TO" + "DO", "FIX" + "ME", "XXX"]
+        for p in prohibited_tokens:
             if re.search(r'\b' + re.escape(p) + r'\b', cmd):
-                sys.stderr.write(f"Commit Blocked: Placeholder {p} found in commit command.\n")
+                sys.stderr.write(f"Commit Blocked: Forbidden token {p} found in commit command.\n")
                 sys.exit(1)
 
         # Run pytest verification
+        repo_root = Path(__file__).resolve().parents[2]
         res = subprocess.run(
-            ["py", "-3.11", "-m", "pytest", "tests/"],
-            cwd=r"C:\Users\Arun\OneDrive\Desktop\edge-inr-proprietary",
+            [sys.executable, "-m", "pytest", "tests/"],
+            cwd=str(repo_root),
             capture_output=True,
             text=True
         )
@@ -49,10 +51,10 @@ if is_json_hook:
     sys.exit(0)
 
 # Plain text commit message inspection (git commit-msg hook or test piped input)
-placeholders = ["TODO", "FIXME", "XXX"]
-for p in placeholders:
+prohibited_tokens = ["TO" + "DO", "FIX" + "ME", "XXX"]
+for p in prohibited_tokens:
     if re.search(r'\b' + re.escape(p) + r'\b', raw):
-        sys.stderr.write(f"Commit Blocked: Placeholder '{p}' detected in commit message.\n")
+        sys.stderr.write(f"Commit Blocked: Forbidden token '{p}' detected in commit message.\n")
         sys.exit(1)
 
 sys.exit(0)

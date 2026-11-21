@@ -8,8 +8,8 @@ RESEARCH_AND_OPTIMIZATION_REPORT.md:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -153,6 +153,7 @@ class CostModeler:
         win_prob: float,
         funding_rate_8h: float,
         expected_hold_h: float = 6.0,
+        funding_interval_h: int = 8,
         spread_bps: float = 2.0,
         notional_usd: float = 10000.0,
         adv_20d_usd: float = 50000000.0,
@@ -216,7 +217,8 @@ class CostModeler:
 
         # 5. Funding carry in bps:
         # Long pays positive funding, short receives positive funding
-        hold_periods = max(0.125, expected_hold_h / 8.0)
+        interval_h = max(1.0, float(funding_interval_h))
+        hold_periods = max(0.125, expected_hold_h / interval_h)
         fr_bps = funding_rate_8h * 10000.0
         if side_upper == "LONG":
             carry_bps = fr_bps * hold_periods  # Long pays if FR > 0

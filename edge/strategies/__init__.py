@@ -7,7 +7,7 @@ from edge.strategies.s4_positioning import PositioningFadeScanner
 
 __all__ = [
     "BasisSnapScanner",
-    "SweepFailScanner",
     "CoilReleaseScanner",
     "PositioningFadeScanner",
+    "SweepFailScanner",
 ]

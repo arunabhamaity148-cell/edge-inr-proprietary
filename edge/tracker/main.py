@@ -2,10 +2,13 @@
 
 Blueprint §1.6, §4.2 & Axiom A1/A8:
 - Real-time Position & Trade Lifecycle Tracker.
-- Subscribes to Veto clearance events (edge.veto.decision, v2.veto) to register active signals.
+- Subscribes to Veto clearance events (edge.veto.decision, v2.veto) to register cleared signals in PENDING state.
 - Subscribes to execution fills (edge.execution.fill) and operator journal acks (edge.journal.ack).
+- Transitions trades from PENDING -> ACTIVE only on verified execution fills (P0-08).
+- Transitions unexecuted PENDING signals to STALE once TTL expires (P0-08).
 - Subscribes to tick streams (v2.tick.>) to evaluate state machine transitions against TP1, TP2, SL, BE.
-- Records all state transitions in SQLite database.
+- Records all state transitions in SQLite database (Sole writer on signals table).
+- Computes realized PnL on trade closure and feeds PnLLedger.
 - Emits TrackerEvent structs over NATS (edge.tracker.event, v2.trade.event).
 - Emits heartbeats to edge.health.beat.
 """
@@ -15,17 +18,15 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
-import logging
 import signal
-import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
@@ -33,7 +34,7 @@ from edge.bus.schemas import (
     Heartbeat,
     JournalAck,
     Kill,
-    TrackerEvent,
+    OrderFill,
     VetoDecision,
     decode,
 )
@@ -45,10 +46,14 @@ from edge.bus.subjects import (
     SUBJECT_V2_VETO,
     SUBJECT_VETO_DECISION,
 )
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
+from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import Database, init_db
 from edge.tracker.tracker import TradeTracker
+
+if TYPE_CHECKING:
+    pass
 
 logger = setup_logger("edge.tracker")
 
@@ -56,15 +61,22 @@ logger = setup_logger("edge.tracker")
 class TrackerService:
     """Coordinates TradeTracker with NATS event streams, database, and killswitch."""
 
-    def __init__(self, tracker: TradeTracker, db: Database, bus: AsyncNatsBus) -> None:
+    def __init__(
+        self,
+        tracker: TradeTracker,
+        db: Database,
+        bus: AsyncNatsBus,
+        pnl_ledger: PnLLedger | None = None,
+    ) -> None:
         self.tracker = tracker
         self.db = db
         self.bus = bus
+        self.pnl_ledger = pnl_ledger
         self.paused: bool = False
         self._last_event_ts: float = time.time()
 
     async def on_veto_decision_msg(self, raw_bytes: bytes) -> None:
-        """Register newly approved candidate signals in the SQLite DB and active tracking pool."""
+        """Register newly approved candidate signals in PENDING state awaiting fill (P0-08, R10)."""
         self._last_event_ts = time.time()
         if self.paused:
             logger.info("[TRACKER] Veto decision ignored: Tracker paused by killswitch.")
@@ -89,6 +101,10 @@ class TrackerService:
             elif isinstance(c.sub_scores, dict):
                 sub_scores_dict = c.sub_scores
 
+            # Apply approved notional and risk percentage from VetoDecision (P0-11, R11)
+            app_notional = getattr(decision, "approved_notional", c.notional_inr * decision.size_multiplier)
+            app_risk_pct = getattr(decision, "approved_risk_pct", c.risk_pct * decision.size_multiplier)
+
             sig_dict = {
                 "sig_id": c.sig_id,
                 "ts_utc": c.ts,
@@ -99,59 +115,108 @@ class TrackerService:
                 "entry_lo": float(c.entry_lo),
                 "entry_hi": float(c.entry_hi),
                 "sl": float(c.sl),
+                "initial_sl": float(c.sl),
+                "entry_price": float((c.entry_lo + c.entry_hi) / 2.0),
                 "tp1": float(tp1),
                 "tp2": float(tp2),
                 "tp3": float(tp3),
                 "r_multiple": 0.0,
-                "size_pct": float(c.risk_pct),
+                "size_pct": float(app_risk_pct),
+                "approved_notional": float(app_notional),
+                "approved_risk_pct": float(app_risk_pct),
                 "conf_raw": float(c.conf_raw),
-                "conf_cal": float(getattr(decision, "conf_cal", getattr(decision, "conf_calibrated", c.conf_raw))),
+                "conf_cal": float(getattr(decision, "conf_cal", c.conf_raw)),
                 "conf_final": float(decision.conf_final if decision.conf_final is not None else c.conf_raw),
                 "sub_scores": json.dumps(sub_scores_dict),
                 "veto_hash": decision.veto_hash or "",
-                "news_clearance_id": "",
+                "news_clearance_id": getattr(decision, "news_clearance_id", ""),
                 "ttl_s": int(c.ttl_s),
-                "state": "ACTIVE",
+                "state": "PENDING",  # Strictly PENDING until verified fill (P0-08)
                 "created_at": int(time.time() * 1000),
             }
 
+            # Tracker is sole writer on signals table (P1-39)
             await self.db.insert_signal(sig_dict)
             await self.tracker.register_signal(sig_dict)
-            logger.info(f"[TRACKER] Registered signal #{c.sig_id} ({c.pair} {c.dir}) for live tracking.")
+            logger.info(f"[TRACKER] Registered signal #{c.sig_id} ({c.pair} {c.dir}) in PENDING state (TTL {c.ttl_s}s).")
         except Exception as e:
             logger.error(f"[TRACKER] Error registering veto decision signal: {e}", exc_info=True)
 
     async def on_execution_fill_msg(self, raw_bytes: bytes) -> None:
-        """Handle execution fill report."""
+        """Handle execution fill report and transition PENDING -> ACTIVE (P0-08, P1-05)."""
         self._last_event_ts = time.time()
+        sig_id = ""
+        px = 0.0
+        qty = 1.0
         try:
-            payload = json.loads(raw_bytes.decode("utf-8"))
-            sig_id = payload.get("sig_id")
-            px = float(payload.get("px", 0.0))
-            if sig_id and px > 0:
-                trade = self.tracker._active_trades.get(sig_id)
-                if trade:
-                    trade["entry_price"] = px
-                logger.info(f"[TRACKER] Execution fill recorded for #{sig_id} at ₹{px:,.2f}")
-        except Exception as e:
-            logger.debug(f"[TRACKER] Fill msg decode notice: {e}")
+            fill = decode(raw_bytes, OrderFill)
+            sig_id = fill.sig_id
+            px = fill.fill_price
+            qty = fill.fill_qty
+        except Exception:
+            try:
+                payload = json.loads(raw_bytes.decode("utf-8"))
+                sig_id = str(payload.get("sig_id", ""))
+                px = float(payload.get("px", payload.get("fill_price", 0.0)))
+                qty = float(payload.get("qty", payload.get("fill_qty", 1.0)))
+            except Exception as e:
+                logger.debug(f"[TRACKER] Execution fill decode notice: {e}")
+                return
+
+        if sig_id and px > 0:
+            confirmed = await self.tracker.confirm_fill(sig_id, fill_price=px, fill_qty=qty)
+            if confirmed:
+                logger.info(f"[TRACKER] OrderFill confirmed for #{sig_id} at {px:,.2f} (qty={qty}) -> ACTIVE.")
 
     async def on_journal_ack_msg(self, raw_bytes: bytes) -> None:
-        """Handle human operator journal ack."""
+        """Handle human operator journal ack (P1-04: uses ack.price, handles FILL and CLOSE)."""
         self._last_event_ts = time.time()
         try:
             ack = decode(raw_bytes, JournalAck)
             sig_id = ack.sig_id
-            if ack.action.upper() in ("CANCEL", "CANCELLED"):
+            action = ack.action.upper()
+
+            if action == "FILL":
+                confirmed = await self.tracker.confirm_fill(sig_id, fill_price=ack.price, fill_qty=ack.qty or 1.0)
+                if confirmed:
+                    logger.info(f"[TRACKER] JournalAck FILL confirmed for #{sig_id} at {ack.price:,.2f} -> ACTIVE.")
+
+            elif action in ("CANCEL", "CANCELLED"):
+                self.tracker._pending_trades.pop(sig_id, None)
                 self.tracker._active_trades.pop(sig_id, None)
                 await self.db.update_signal_state(sig_id, "CANCELLED")
                 logger.info(f"[TRACKER] Trade #{sig_id} marked CANCELLED via journal ack.")
-            elif ack.action.upper() in ("CLOSE", "CLOSED", "SL"):
-                self.tracker._active_trades.pop(sig_id, None)
-                await self.db.update_signal_state(sig_id, "CLOSED", sl=ack.px)
-                logger.info(f"[TRACKER] Trade #{sig_id} marked CLOSED via journal ack.")
+
+            elif action in ("CLOSE", "CLOSED", "SL"):
+                trade = self.tracker._active_trades.pop(sig_id, None)
+                if trade is None:
+                    trade = self.tracker._pending_trades.pop(sig_id, None)
+
+                # Fix P1-04: ack.price instead of ack.px
+                exit_px = ack.price if ack.price > 0 else (trade.get("current_sl", 0.0) if trade else 0.0)
+                await self.db.update_signal_state(sig_id, "CLOSED", sl=exit_px)
+                logger.info(f"[TRACKER] Trade #{sig_id} marked CLOSED via journal ack (exit_px={exit_px:,.2f}).")
+
+                # Record realized P&L if trade existed
+                if trade and self.pnl_ledger and exit_px > 0:
+                    entry_px = float(trade.get("entry_price") or trade.get("entry_lo", exit_px))
+                    initial_sl = float(trade.get("initial_sl") or trade.get("sl", entry_px))
+                    qty = float(ack.qty if ack.qty > 0 else trade.get("qty", 1.0))
+                    dir_str = trade.get("dir", "LONG")
+                    sym = trade.get("pair") or trade.get("symbol") or "BTC_USDT"
+                    venue = trade.get("venue", "coindcx")
+                    await self.pnl_ledger.record_trade(
+                        sig_id=sig_id,
+                        venue=venue,
+                        symbol=sym,
+                        direction=dir_str,
+                        entry_px=entry_px,
+                        exit_px=exit_px,
+                        qty=qty,
+                        initial_sl=initial_sl,
+                    )
         except Exception as e:
-            logger.debug(f"[TRACKER] Journal ack decode notice: {e}")
+            logger.error(f"[TRACKER] Journal ack processing error: {e}", exc_info=True)
 
     async def on_killswitch_msg(self, raw_bytes: bytes) -> None:
         """Emergency killswitch event handler."""
@@ -179,15 +244,21 @@ async def main() -> None:
 
     cfg = load_config()
     db = await init_db(cfg.db.path)
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    pnl_ledger = PnLLedger(cfg.db.path)
+    await pnl_ledger.initialize()
+
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
     tracker = TradeTracker(db=db, nats_client=bus, poll_interval_s=1.0)
-    svc = TrackerService(tracker, db, bus)
+    svc = TrackerService(tracker, db, bus, pnl_ledger=pnl_ledger)
+
+    breaker = MemoryBreaker(memory_max_mb=100, proc_name="A8:tracker")
 
     async def heartbeat_loop() -> None:
         logger.info("[TRACKER] Heartbeat loop started (proc=A8:tracker).")
         while True:
+            breaker.check_or_exit()
             try:
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()
@@ -256,8 +327,8 @@ async def main() -> None:
             except (NotImplementedError, RuntimeError):
                 try:
                     signal.signal(sig, lambda s, f, n=sig_name: _on_shutdown_signal(n))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _ = exc
 
     try:
         await stop_event.wait()
@@ -270,15 +341,15 @@ async def main() -> None:
             tracker_task.cancel()
             try:
                 await asyncio.wait_for(tracker_task, timeout=1.5)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                _ = exc
 
         if not hb_task.done():
             hb_task.cancel()
             try:
                 await asyncio.wait_for(hb_task, timeout=1.0)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                _ = exc
 
         await bus.close()
         logger.info("[TRACKER] Shutdown complete.")

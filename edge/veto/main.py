@@ -12,22 +12,24 @@ Blueprint §1.6, §3.1, §3.6 & Institutional Fail-Closed Upgrade:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 import gc
 import hashlib
-import logging
 import time
+from datetime import datetime, timedelta, timezone
+
 import numpy as np
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
     Candidate,
+    DepthEvent,
+    FeatureEvent,
     FundingEvent,
     Heartbeat,
     Kill,
@@ -48,28 +50,34 @@ from edge.bus.subjects import (
     SUBJECT_V2_VETO,
     SUBJECT_VETO_DECISION,
 )
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.common.instruments import InstrumentRegistry
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
+from edge.risk.pnl_ledger import PnLLedger
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
 
 logger = setup_logger("edge.veto")
 
 
-def _norm_sym(sym: str) -> str:
-    s = sym.upper().replace("/", "").replace("-", "")
-    if ":" in s:
-        s = s.split(":")[0]
-    return s.lower()
+def _norm_sym(sym: str, venue: str | None = None) -> str:
+    return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
 
 
 class VetoService:
     """Manages real-time market context aggregation and fail-closed gate evaluation."""
 
-    def __init__(self, engine: VetoEngine, ledger: VetoLedger, bus: AsyncNatsBus):
+    def __init__(
+        self,
+        engine: VetoEngine,
+        ledger: VetoLedger,
+        bus: AsyncNatsBus,
+        pnl_ledger: PnLLedger | None = None,
+    ):
         self.engine = engine
         self.ledger = ledger
         self.bus = bus
+        self.pnl_ledger = pnl_ledger
 
         # Live market cache
         self._last_tick_ts: dict[str, float] = {}
@@ -78,6 +86,7 @@ class VetoService:
         self._latest_basis_bps: dict[str, float] = {}
         self._latest_spread_bps: dict[str, float] = {}
         self._latest_depth_mult: dict[str, float] = {}
+        self._latest_features: dict[str, FeatureEvent] = {}
         self._latest_oi: dict[str, float] = {}
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm -> [(ts_s, oi)]
         self._latest_cascade_intensity: dict[str, float] = {}
@@ -109,9 +118,22 @@ class VetoService:
 
     async def on_depth_msg(self, raw_bytes: bytes) -> None:
         try:
+            depth_evt: DepthEvent | None = None
+            try:
+                depth_evt = decode(raw_bytes, DepthEvent)
+            except Exception:
+                depth_evt = None
+
+            if depth_evt is not None:
+                norm = _norm_sym(depth_evt.sym, venue=depth_evt.venue)
+                self._latest_spread_bps[norm] = float(depth_evt.spread_bps)
+                self._latest_depth_mult[norm] = float(depth_evt.depth_05pct_notional)
+                self._last_event_ts = time.time()
+                return
+
             import json
             data = json.loads(raw_bytes.decode("utf-8")) if raw_bytes.startswith(b"{") else {}
-            sym = data.get("symbol") or data.get("s")
+            sym = data.get("symbol") or data.get("s") or data.get("sym")
             if sym:
                 norm = _norm_sym(sym)
                 if "spread_bps" in data:
@@ -125,8 +147,8 @@ class VetoService:
 
                 if "depth_mult" in data:
                     self._latest_depth_mult[norm] = float(data["depth_mult"])
-                elif "depth_mult_05pct" in data:
-                    self._latest_depth_mult[norm] = float(data["depth_mult_05pct"])
+                elif "depth_mult_05pct" in data or "depth_05pct_notional" in data:
+                    self._latest_depth_mult[norm] = float(data.get("depth_mult_05pct", data.get("depth_05pct_notional", 0.0)))
                 self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Depth decode error: {e}")
@@ -173,6 +195,15 @@ class VetoService:
         except Exception as e:
             logger.debug(f"[VETO] Mark decode error: {e}")
 
+    async def on_feature_msg(self, raw_bytes: bytes) -> None:
+        try:
+            feat = decode(raw_bytes, FeatureEvent)
+            norm = _norm_sym(feat.symbol, venue=feat.venue)
+            self._latest_features[norm] = feat
+            self._last_event_ts = time.time()
+        except Exception as e:
+            logger.debug(f"[VETO] Feature decode error: {e}")
+
     async def on_news_msg(self, raw_bytes: bytes) -> None:
         try:
             news = decode(raw_bytes, NewsEvent)
@@ -214,7 +245,7 @@ class VetoService:
     def _build_context(self, candidate: Candidate) -> GateContext:
         """Construct real GateContext from live feeds. Strictly fail-closed if data is missing or stale."""
         now = time.time()
-        norm = _norm_sym(candidate.pair)
+        norm = _norm_sym(candidate.pair, venue=candidate.venue)
 
         # 1. IST Dead Zone check (23:00 - 04:00 IST)
         IST = timezone(timedelta(hours=5, minutes=30))
@@ -285,12 +316,13 @@ class VetoService:
         spread_bps = self._latest_spread_bps.get(norm)
         depth_mult = self._latest_depth_mult.get(norm)
 
-        # Calculate real candidate geometry metrics
+        # Calculate real candidate geometry metrics with maintenance margin mm=0.005 (P2-16, R39)
         entry_mid = (candidate.entry_lo + candidate.entry_hi) / 2.0
         if candidate.is_futures:
             lev = max(1.0, candidate.leverage)
             d_sl = abs(entry_mid - candidate.sl)
-            liq_distance_sl_mult = ((entry_mid / lev) / d_sl) if d_sl > 0 else 0.0
+            d_liq_px = entry_mid * max(0.005, (1.0 / lev) - 0.005)
+            liq_distance_sl_mult = (d_liq_px / d_sl) if d_sl > 0 else 0.0
         else:
             liq_distance_sl_mult = 99.0
 
@@ -367,11 +399,18 @@ class VetoService:
             )
 
         cascade_intensity = self._latest_cascade_intensity.get(norm, 0.0)
+        loss_limit_breached = self.pnl_ledger.is_halted if self.pnl_ledger else False
+        consecutive_losses = self.pnl_ledger.consecutive_losses if self.pnl_ledger else 0
+
+        feat = self._latest_features.get(norm)
+        vol_regime = feat.vol_state if feat else "TRENDING"
+        rvol_pctl = min(1.0, feat.rvol_20 / 2.0) if feat else 0.50
 
         return GateContext(
             is_context_initialized=True,
             missing_data=False,
             kill_switch_active=self._kill_switch_active,
+            loss_limit_breached=loss_limit_breached,
             feed_age_s=round(feed_age, 2),
             funding_rate_ann=round(funding_ann, 4) if funding_ann is not None else 0.0,
             spread_bps=round(spread_bps, 2),
@@ -391,6 +430,9 @@ class VetoService:
             adv_participation_ratio=round(adv_ratio, 4),
             gross_edge_bps=round(gross_edge, 2),
             total_friction_bps=round(friction, 2),
+            consecutive_losses=consecutive_losses,
+            vol_regime=vol_regime,
+            rvol_pctl=rvol_pctl,
         )
 
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
@@ -412,9 +454,10 @@ class VetoService:
                     veto_reasons=["G18_LOSS_LIMIT_OR_KILLSWITCH_ACTIVE"],
                     veto_hash=hashlib.sha256(f"{cand.sig_id}:KILLSWITCH".encode()).hexdigest(),
                 )
-                rec_res = self.ledger.log_veto(decision) if hasattr(self.ledger, "log_veto") else self.ledger.record(decision)
-                if asyncio.iscoroutine(rec_res):
-                    await rec_res
+                if hasattr(self.ledger, "arecord"):
+                    await self.ledger.arecord(decision)
+                else:
+                    self.ledger.record(decision)
                 await self.bus.publish(SUBJECT_VETO_DECISION, decision)
                 await self.bus.publish(SUBJECT_V2_VETO, decision)
                 return
@@ -422,10 +465,11 @@ class VetoService:
             ctx = self._build_context(cand)
             decision = self.engine.evaluate(cand, ctx)
 
-            # Record in SQLite audit ledger via log_veto / record
-            rec_res = self.ledger.log_veto(decision) if hasattr(self.ledger, "log_veto") else self.ledger.record(decision)
-            if asyncio.iscoroutine(rec_res):
-                await rec_res
+            # Record in SQLite audit ledger via arecord / record
+            if hasattr(self.ledger, "arecord"):
+                await self.ledger.arecord(decision)
+            else:
+                self.ledger.record(decision)
 
             # Publish to JetStream subjects
             await self.bus.publish(SUBJECT_VETO_DECISION, decision)
@@ -456,16 +500,20 @@ async def main() -> None:
         logger.warning("[VETO] News Guard is DISABLED (A/B Test).")
     else:
         logger.info("[VETO] News Guard is ENABLED.")
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
     engine = VetoEngine(cfg)
     ledger = VetoLedger(cfg.db.path)
-    svc = VetoService(engine, ledger, bus)
+    pnl_ledger = PnLLedger(cfg.db.path)
+    await pnl_ledger.initialize()
+    svc = VetoService(engine, ledger, bus, pnl_ledger=pnl_ledger)
+    breaker = MemoryBreaker(memory_max_mb=90, proc_name="P7:veto")
 
     async def heartbeat_loop() -> None:
         logger.info("[VETO] Heartbeat loop started (proc=P7:veto).")
         while True:
+            breaker.check_or_exit()
             try:
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()
@@ -512,10 +560,11 @@ async def main() -> None:
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.liq.>", svc.on_liq_msg)
+    await bus.subscribe("v2.feature.>", svc.on_feature_msg)
     await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
     await bus.subscribe(SUBJECT_HEALTH_BEAT, svc.on_heartbeat_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
-    logger.info("[VETO] Armed. Subscribed to candidate, market context, heartbeat, and killswitch streams.")
+    logger.info("[VETO] Armed. Subscribed to candidate, market context, features, heartbeat, and killswitch streams.")
 
     try:
         while True:

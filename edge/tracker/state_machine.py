@@ -12,16 +12,18 @@ Zero division safety guaranteed on all R-multiple computations.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
-import time
+from enum import StrEnum
 
 
-class TradeState(str, Enum):
+class TradeState(StrEnum):
+    PENDING = "PENDING"
     ACTIVE = "ACTIVE"
     TP1_HIT = "TP1_HIT"
     TP2_HIT = "TP2_HIT"
     SL_HIT = "SL_HIT"
     BE_HIT = "BE_HIT"
+    STALE = "STALE"
+    CLOSED = "CLOSED"
     EXPIRED = "EXPIRED"
     CANCELLED = "CANCELLED"
 
@@ -111,6 +113,8 @@ class TradeStateMachine:
             TradeState.BE_HIT.value,
             TradeState.EXPIRED.value,
             TradeState.CANCELLED.value,
+            TradeState.STALE.value,
+            TradeState.CLOSED.value,
         }
         if cur_st in terminal_states:
             return TransitionResult(
@@ -122,6 +126,19 @@ class TradeStateMachine:
                 r_multiple=cls.calculate_r_multiple(dir_upper, entry_price, initial_sl, current_price),
                 alert_message="Trade is in a terminal state.",
                 is_terminal=True,
+                reduce_only_action="NONE",
+            )
+
+        if cur_st == TradeState.PENDING.value:
+            return TransitionResult(
+                transitioned=False,
+                prev_state=cur_st,
+                new_state=cur_st,
+                current_price=current_price,
+                new_sl=current_sl,
+                r_multiple=0.0,
+                alert_message="Trade is PENDING execution fill acknowledgment.",
+                is_terminal=False,
                 reduce_only_action="NONE",
             )
 

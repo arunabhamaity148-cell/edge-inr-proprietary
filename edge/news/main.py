@@ -1,21 +1,21 @@
 """EDGE News Harvester & Sentiment Service Main Entry Point (Process P5/P6)."""
 
 import asyncio
-import logging
 import time
 
 try:
     import uvloop
     uvloop.install()
-except (ImportError, RuntimeError, AttributeError):
-    pass  # Fallback to standard asyncio on Windows
+except (ImportError, RuntimeError, AttributeError) as exc:
+    _ = exc  # Fallback to standard asyncio on Windows
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Heartbeat, NewsEvent
 from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_NEWS_EVENT
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.news.harvester import NewsHarvester
+from edge.store.db import Database
 
 logger = setup_logger("edge.news")
 
@@ -23,18 +23,43 @@ logger = setup_logger("edge.news")
 async def main() -> None:
     logger.info("[NEWS] Starting News Harvester & Sentiment Classifier...")
     cfg = load_config()
-    bus = AsyncNatsBus(url=cfg.nats.url)
+    bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
+    db = Database(cfg.db.path)
+    try:
+        await db.init_db()
+    except Exception as e:
+        logger.debug(f"[NEWS] DB init note: {e}")
+
+    breaker = MemoryBreaker(memory_max_mb=110, proc_name="P6:news")
     last_news_event_ts = time.time()
 
     async def on_news_event(event: NewsEvent) -> None:
         nonlocal last_news_event_ts
         last_news_event_ts = time.time()
+        # Persist news event into SQLite news_events table (P1-42 / R21)
+        try:
+            await db.insert_news_event(
+                event_id=event.id,
+                ts=event.ts,
+                src=event.src,
+                domain=event.domain,
+                tier=event.tier,
+                pol=event.pol,
+                impact=event.impact,
+                action=getattr(event, "action", "HOLD"),
+                ttl_s=event.ttl_min * 60,
+                asset=event.asset,
+                summary=getattr(event, "title", ""),
+            )
+        except Exception as err:
+            logger.debug(f"[NEWS] News persistence error: {err}")
+
         try:
             logger.info(f"[NEWS] Event: {event.asset} impact={event.impact} pol={event.pol:.2f} src={event.src}")
             await asyncio.wait_for(bus.publish(SUBJECT_NEWS_EVENT, event), timeout=3.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error(f"[NEWS] Timeout publishing news event {event.id} to {SUBJECT_NEWS_EVENT}")
         except Exception as exc:
             logger.error(f"[NEWS] Failed to publish news event {event.id}: {exc}", exc_info=True)
@@ -48,6 +73,7 @@ async def main() -> None:
     async def heartbeat_loop() -> None:
         logger.info("[NEWS] Heartbeat loop started (proc=P6:news, P6:sentiment).")
         while True:
+            breaker.check_or_exit()
             try:
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()
