@@ -33,7 +33,7 @@ ssh root@<VPS_A_PUBLIC_IP>
 apt-get update -y && apt-get install -y git curl
 
 # Clone repository to temporary staging or /root
-git clone -b fix/audit-remediation-full https://github.com/arun-proprietary/edge-inr-proprietary.git /root/edge-repo
+git clone -b main https://github.com/arunabhamaity148-cell/edge-inr-proprietary.git /root/edge-repo
 
 # Run automated installer for VPS-A role
 cd /root/edge-repo
@@ -145,7 +145,7 @@ ssh root@<VPS_B_PUBLIC_IP>
 apt-get update -y && apt-get install -y git curl
 
 # Clone repository
-git clone -b fix/audit-remediation-full https://github.com/arun-proprietary/edge-inr-proprietary.git /root/edge-repo
+git clone -b main https://github.com/arunabhamaity148-cell/edge-inr-proprietary.git /root/edge-repo
 
 # Run automated installer for VPS-B role
 cd /root/edge-repo
@@ -270,7 +270,7 @@ Copy and paste this block into SSH on **VPS-A**, then on **VPS-B**:
 set -euo pipefail
 echo ">>> Pulling latest code and verifying integrity..."
 cd /root/edge-repo
-git pull origin fix/audit-remediation-full
+git pull origin main
 
 # Sync files to /opt/edge
 rsync -av --delete \
