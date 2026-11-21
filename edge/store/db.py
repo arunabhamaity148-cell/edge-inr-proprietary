@@ -91,10 +91,13 @@ CREATE TABLE IF NOT EXISTS news_events (
     domain TEXT,
     tier TEXT,
     impact TEXT,
+    action TEXT,
     pol REAL,
     vel_10m INTEGER,
     asset TEXT,
     ttl_min INTEGER,
+    ttl_s INTEGER,
+    summary TEXT,
     raw TEXT
 );
 
@@ -419,6 +422,54 @@ class Database:
             async with db.execute(sql) as cursor:
                 rows = await cursor.fetchall()
                 return [dict(row) for row in rows]
+
+    async def insert_news_event(
+        self,
+        event_id: str,
+        ts: int,
+        src: str,
+        domain: str,
+        tier: str,
+        pol: float,
+        impact: str,
+        action: str,
+        ttl_s: int,
+        asset: str = "GLOBAL",
+        summary: str = "",
+    ) -> None:
+        """Persist a news headline event for sentiment audit and retrospective calibration."""
+        sql = """
+        INSERT OR REPLACE INTO news_events
+        (id, ts, src, domain, tier, pol, impact, action, ttl_s, asset, summary)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        async with self.connect() as db:
+            await db.execute(sql, (event_id, ts, src, domain, tier, pol, impact, action, ttl_s, asset, summary))
+            await db.commit()
+
+    async def run_maintenance(self, retention_days: int = 90) -> dict[str, Any]:
+        """Prune old metrics/veto logs, run wal_checkpoint(TRUNCATE), integrity check, and VACUUM (P1-43)."""
+        cutoff_ms = int((time.time() - retention_days * 86400) * 1000)
+        report: dict[str, Any] = {"pruned_metrics": 0, "pruned_veto": 0, "integrity": "OK"}
+        async with self.connect() as db:
+            # 1. Prune old records
+            async with db.execute("DELETE FROM metrics WHERE ts < ?;", (cutoff_ms,)) as cur:
+                report["pruned_metrics"] = cur.rowcount
+            async with db.execute("DELETE FROM veto_log WHERE ts < ?;", (cutoff_ms,)) as cur:
+                report["pruned_veto"] = cur.rowcount
+            await db.commit()
+
+            # 2. Integrity check
+            async with db.execute("PRAGMA integrity_check;") as cur:
+                rows = list(await cur.fetchall())
+                report["integrity"] = rows[0][0] if rows else "UNKNOWN"
+
+            # 3. WAL Checkpoint TRUNCATE
+            await (await db.execute("PRAGMA wal_checkpoint(TRUNCATE);")).close()
+
+            # 4. VACUUM
+            await (await db.execute("VACUUM;")).close()
+        return report
 
 
 async def init_db(db_path: str | Path = "/var/lib/edge/edge.db") -> Database:

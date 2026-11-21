@@ -29,6 +29,7 @@ from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
     Candidate,
     DepthEvent,
+    FeatureEvent,
     FundingEvent,
     Heartbeat,
     Kill,
@@ -50,7 +51,7 @@ from edge.bus.subjects import (
     SUBJECT_VETO_DECISION,
 )
 from edge.common.instruments import InstrumentRegistry
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.risk.pnl_ledger import PnLLedger
 from edge.veto.gates import GateContext, VetoEngine
@@ -85,6 +86,7 @@ class VetoService:
         self._latest_basis_bps: dict[str, float] = {}
         self._latest_spread_bps: dict[str, float] = {}
         self._latest_depth_mult: dict[str, float] = {}
+        self._latest_features: dict[str, FeatureEvent] = {}
         self._latest_oi: dict[str, float] = {}
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm -> [(ts_s, oi)]
         self._latest_cascade_intensity: dict[str, float] = {}
@@ -192,6 +194,15 @@ class VetoService:
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Mark decode error: {e}")
+
+    async def on_feature_msg(self, raw_bytes: bytes) -> None:
+        try:
+            feat = decode(raw_bytes, FeatureEvent)
+            norm = _norm_sym(feat.symbol, venue=feat.venue)
+            self._latest_features[norm] = feat
+            self._last_event_ts = time.time()
+        except Exception as e:
+            logger.debug(f"[VETO] Feature decode error: {e}")
 
     async def on_news_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -388,6 +399,11 @@ class VetoService:
 
         cascade_intensity = self._latest_cascade_intensity.get(norm, 0.0)
         loss_limit_breached = self.pnl_ledger.is_halted if self.pnl_ledger else False
+        consecutive_losses = self.pnl_ledger.consecutive_losses if self.pnl_ledger else 0
+
+        feat = self._latest_features.get(norm)
+        vol_regime = feat.vol_state if feat else "TRENDING"
+        rvol_pctl = min(1.0, feat.rvol_20 / 2.0) if feat else 0.50
 
         return GateContext(
             is_context_initialized=True,
@@ -413,6 +429,9 @@ class VetoService:
             adv_participation_ratio=round(adv_ratio, 4),
             gross_edge_bps=round(gross_edge, 2),
             total_friction_bps=round(friction, 2),
+            consecutive_losses=consecutive_losses,
+            vol_regime=vol_regime,
+            rvol_pctl=rvol_pctl,
         )
 
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
@@ -488,10 +507,12 @@ async def main() -> None:
     pnl_ledger = PnLLedger(cfg.db.path)
     await pnl_ledger.initialize()
     svc = VetoService(engine, ledger, bus, pnl_ledger=pnl_ledger)
+    breaker = MemoryBreaker(memory_max_mb=90, proc_name="P7:veto")
 
     async def heartbeat_loop() -> None:
         logger.info("[VETO] Heartbeat loop started (proc=P7:veto).")
         while True:
+            breaker.check_or_exit()
             try:
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()
@@ -538,10 +559,11 @@ async def main() -> None:
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.liq.>", svc.on_liq_msg)
+    await bus.subscribe("v2.feature.>", svc.on_feature_msg)
     await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
     await bus.subscribe(SUBJECT_HEALTH_BEAT, svc.on_heartbeat_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
-    logger.info("[VETO] Armed. Subscribed to candidate, market context, heartbeat, and killswitch streams.")
+    logger.info("[VETO] Armed. Subscribed to candidate, market context, features, heartbeat, and killswitch streams.")
 
     try:
         while True:

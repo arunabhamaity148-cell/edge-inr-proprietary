@@ -46,7 +46,7 @@ from edge.bus.subjects import (
     SUBJECT_V2_VETO,
     SUBJECT_VETO_DECISION,
 )
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import Database, init_db
@@ -253,9 +253,12 @@ async def main() -> None:
     tracker = TradeTracker(db=db, nats_client=bus, poll_interval_s=1.0)
     svc = TrackerService(tracker, db, bus, pnl_ledger=pnl_ledger)
 
+    breaker = MemoryBreaker(memory_max_mb=100, proc_name="A8:tracker")
+
     async def heartbeat_loop() -> None:
         logger.info("[TRACKER] Heartbeat loop started (proc=A8:tracker).")
         while True:
+            breaker.check_or_exit()
             try:
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()

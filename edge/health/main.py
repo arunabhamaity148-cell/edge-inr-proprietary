@@ -11,7 +11,7 @@ except (ImportError, RuntimeError, AttributeError) as exc:
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Heartbeat, Kill, decode
 from edge.bus.subjects import SUBJECT_CMD_KILLSWITCH, SUBJECT_HEALTH_BEAT
-from edge.common.logger import setup_logger
+from edge.common.logger import MemoryBreaker, setup_logger
 from edge.config import load_config
 from edge.health.watchdog import Watchdog
 from edge.store.db import Database
@@ -42,8 +42,13 @@ async def main() -> None:
         db=db,
         telemetry_interval_s=5.0,
     )
+    await watchdog.init()
+
+    # Wire P9 memory breaker (40 MB limit per P1-47)
+    breaker = MemoryBreaker(memory_max_mb=40, proc_name="P9:watchdog")
 
     async def on_heartbeat_msg(raw_bytes: bytes) -> None:
+        breaker.check_or_exit()
         try:
             beat = decode(raw_bytes, Heartbeat)
             watchdog.record_heartbeat(beat)
@@ -52,6 +57,13 @@ async def main() -> None:
 
     await bus.subscribe(SUBJECT_HEALTH_BEAT, on_heartbeat_msg)
     logger.info("[WATCHDOG] Subscribed to edge.health.beat.")
+
+    # Subscribe to killswitch messages (P1-48)
+    async def on_kill_msg(raw_bytes: bytes) -> None:
+        await watchdog.on_killswitch_msg(raw_bytes)
+
+    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, on_kill_msg)
+    logger.info("[WATCHDOG] Subscribed to edge.cmd.killswitch.")
 
     # Subscribe to live ticks for real-time throughput telemetry
     async def on_tick_msg(raw_bytes: bytes) -> None:

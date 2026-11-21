@@ -32,10 +32,11 @@ from edge.bus.subjects import (
     SUBJECT_V2_TICK_PREFIX,
 )
 from edge.common.instruments import InstrumentRegistry
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.ingest.binance import BinanceFeed
 from edge.ingest.coindcx import CoinDCXFeed
+from edge.store.parquet_writer import ParquetDailyWriter
 
 logger = setup_logger("edge.ingest")
 
@@ -53,6 +54,10 @@ async def main() -> None:
     bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
+    parquet_writer = ParquetDailyWriter()
+    breaker_p1 = MemoryBreaker(memory_max_mb=130, proc_name="P1:ingest.binance")
+    breaker_p2 = MemoryBreaker(memory_max_mb=130, proc_name="P2:ingest.coindcx")
+
     last_event_ts = time.time()
     last_binance_ts = time.time()
     last_coindcx_ts = time.time()
@@ -60,7 +65,10 @@ async def main() -> None:
     async def heartbeat_loop() -> None:
         logger.info("[INGEST] Heartbeat loop started (proc=P1:ingest.binance, P2:ingest.coindcx).")
         while True:
+            breaker_p1.check_or_exit()
+            breaker_p2.check_or_exit()
             try:
+                parquet_writer.flush_all()
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()
 
@@ -113,6 +121,24 @@ async def main() -> None:
             last_binance_ts = last_event_ts
         elif bar.venue == "coindcx":
             last_coindcx_ts = last_event_ts
+
+        # P1-42: Historical bar persistence via ParquetDailyWriter
+        if bar.is_closed:
+            try:
+                parquet_writer.write_bar(
+                    venue=bar.venue,
+                    symbol=bar.symbol,
+                    ts_utc_ms=bar.open_ts,
+                    open_=bar.open,
+                    high=bar.high,
+                    low=bar.low,
+                    close=bar.close,
+                    volume=bar.volume,
+                    stale=bar.stale,
+                )
+            except Exception as exc:
+                logger.debug(f"[INGEST] Parquet write error: {exc}")
+
         norm = _norm_sym(bar.symbol, venue=bar.venue)
         # R3 & P1-41 (P0-02): Single canonical v2 stream; remove duplicate edge.bar stream
         v2_subject = f"v2.bar.{bar.venue}.{norm}.{bar.timeframe}"

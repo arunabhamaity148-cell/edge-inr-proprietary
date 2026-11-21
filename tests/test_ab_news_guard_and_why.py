@@ -74,7 +74,7 @@ def test_news_guard_disabled_bypasses_macro_blackout_and_structural_news(caplog)
     )
 
     # Context with active macro blackout and structural adverse news
-    ctx = GateContext(
+    ctx = GateContext.create_valid(
         is_macro_blackout=True,
         has_structural_adverse_news=True,
         spread_bps=10.0,
@@ -121,7 +121,7 @@ def test_news_guard_enabled_enforces_macro_blackout():
     )
 
     # Both blackout (0.35) and adverse news (0.80) -> total penalty = 1.15 -> VETO
-    ctx = GateContext(
+    ctx = GateContext.create_valid(
         is_macro_blackout=True,
         has_structural_adverse_news=True,
         spread_bps=10.0,
@@ -184,7 +184,7 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
         hurdle=15.0,
         is_futures=True,
     )
-    ctx_btc = GateContext(spread_bps=18.0)  # Spread penalty ~0.20 -> Score = 0.62
+    ctx_btc = GateContext.create_valid(spread_bps=18.0)  # Spread penalty ~0.20 -> Score = 0.62
     dec_btc = engine.evaluate(cand_btc, ctx_btc)
     ledger.record(dec_btc)
 
@@ -244,7 +244,7 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
         hurdle=15.0,
         is_futures=True,
     )
-    ctx_xrp = GateContext(spread_bps=16.0)
+    ctx_xrp = GateContext.create_valid(spread_bps=16.0)
     dec_xrp = engine.evaluate(cand_xrp, ctx_xrp)
     ledger.record(dec_xrp)
 

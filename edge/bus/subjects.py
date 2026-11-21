@@ -33,9 +33,24 @@ SUBJECT_V2_VETO: Final[str] = "v2.veto"  # JS durable
 SUBJECT_V2_RISK_LEDGER: Final[str] = "v2.risk.ledger"  # JS durable
 SUBJECT_V2_TRADE_EVENT: Final[str] = "v2.trade.event"  # JS durable
 
-# JetStream Configuration (Blueprint §1.6 & §1.3)
+# JetStream Configuration (Blueprint §1.6 & §1.3, R16)
 JETSTREAM_STREAM_NAME: Final[str] = "EDGE"
-JETSTREAM_SUBJECTS: Final[list[str]] = ["edge.>", "v2.signal", "v2.veto", "v2.trade.event", "v2.risk.ledger", "v2.funding.>", "v2.oi.>", "v2.liq.>"]
+JETSTREAM_SUBJECTS: Final[list[str]] = [
+    "edge.signal.>",
+    "edge.veto.>",
+    "edge.cmd.>",
+    "edge.news.>",
+    "edge.tracker.>",
+    "edge.execution.>",
+    "edge.journal.>",
+    "v2.signal",
+    "v2.veto",
+    "v2.trade.event",
+    "v2.risk.ledger",
+    "v2.funding.>",
+    "v2.oi.>",
+    "v2.liq.>",
+]
 JETSTREAM_MAX_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MB cap
 JETSTREAM_MAX_AGE_DEFAULT_S: Final[int] = 86400  # 24 hours max age default
 

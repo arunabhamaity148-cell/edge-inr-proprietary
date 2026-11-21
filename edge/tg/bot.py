@@ -305,7 +305,7 @@ class TelegramBridge:
                 return
 
             # Extract real telemetry values from SQLite metrics row
-            # 1. VPS A RAM
+            # 1. VPS A RAM (P1-50: Do NOT synthesize if absent)
             rss_kb = row["rss_kb"] if "rss_kb" in row.keys() and row["rss_kb"] is not None else 0
             vps_a_ram = max(1, int(rss_kb / 1024)) if rss_kb > 0 else 0
 
@@ -325,12 +325,13 @@ class TelegramBridge:
                 try:
                     feed_data = json.loads(feed_state_raw)
                     if isinstance(feed_data, dict):
-                        if "vps_b_ram_mb" in feed_data:
+                        if "vps_b_ram_mb" in feed_data and feed_data["vps_b_ram_mb"] is not None:
                             vps_b_ram = int(feed_data["vps_b_ram_mb"])
                         if "ticks_per_s" in feed_data and ticks_rate == 0.0:
                             ticks_rate = round(float(feed_data["ticks_per_s"]), 1)
                         if "vps_a_ram_mb" in feed_data and vps_a_ram == 0:
-                            vps_a_ram = int(feed_data["vps_a_ram_mb"])
+                            ram_val = feed_data["vps_a_ram_mb"]
+                            vps_a_ram = int(ram_val) if ram_val is not None else 0
                 except Exception as exc:
                     _ = exc
 
@@ -349,9 +350,9 @@ class TelegramBridge:
                 try:
                     feed_data = json.loads(feed_state_raw)
                     if isinstance(feed_data, dict):
-                        if "active_heartbeats" in feed_data:
+                        if "active_heartbeats" in feed_data and feed_data["active_heartbeats"] is not None:
                             active_hb = int(feed_data["active_heartbeats"])
-                        if "total_heartbeats" in feed_data:
+                        if "total_heartbeats" in feed_data and feed_data["total_heartbeats"] is not None:
                             total_hb = int(feed_data["total_heartbeats"])
                 except Exception as exc:
                     _ = exc
@@ -366,18 +367,24 @@ class TelegramBridge:
                 if active_hb is None or local_active > active_hb:
                     active_hb = local_active
 
+            # P1-49: Never synthesize active_hb from RAM! Report UNKNOWN if absent.
             if active_hb is None:
-                active_hb = total_hb if (vps_a_ram > 0 and vps_b_ram > 0) else 0
+                hb_report = "UNKNOWN"
+            elif active_hb >= total_hb:
+                hb_report = f"ALL OK ({active_hb}/{total_hb})"
+            else:
+                hb_report = f"{active_hb}/{total_hb} ACTIVE"
 
-            hb_report = f"ALL OK ({active_hb}/{total_hb})" if active_hb >= total_hb else f"{active_hb}/{total_hb} ACTIVE"
+            vps_a_ram_str = f"{vps_a_ram}MB / 1000MB" if vps_a_ram > 0 else "UNKNOWN"
+            vps_b_ram_str = f"{vps_b_ram}MB / 1000MB" if vps_b_ram > 0 else "UNKNOWN"
 
             veto_status = "PAUSED (Emissions Frozen)" if self.paused else "ACTIVE (20 Hard Gates Armed)"
             overall_status = "⏸ PAUSED" if self.paused else "🟢 OPERATIONAL"
 
             status_msg = (
                 f"🖥️ *SYSTEM HEALTH REPORT*\n"
-                f"• VPS A (Core): RAM {vps_a_ram}MB / 1000MB | Ticks: {ticks_rate}/s\n"
-                f"• VPS B (Gate): RAM {vps_b_ram}MB / 1000MB | Heartbeats: {hb_report}\n"
+                f"• VPS A (Core): RAM {vps_a_ram_str} | Ticks: {ticks_rate}/s\n"
+                f"• VPS B (Gate): RAM {vps_b_ram_str} | Heartbeats: {hb_report}\n"
                 f"• NATS Tunnel: Connected (Latency: {nats_latency:.1f}ms)\n"
                 f"• Veto Engine: {veto_status}\n"
                 f"• Status: {overall_status}"

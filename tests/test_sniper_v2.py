@@ -214,7 +214,7 @@ def test_veto_g01_funding_against_you():
         is_futures=True,
     )
 
-    ctx = GateContext(funding_rate_ann=0.35)  # 35% funding against long!
+    ctx = GateContext.create_valid(funding_rate_ann=0.35)  # 35% funding against long!
     dec = engine.evaluate(c, ctx)
     assert dec.passed is False
     assert "G01_FUNDING_AGAINST_LONG" in dec.veto_reasons[0]
@@ -856,6 +856,7 @@ async def test_watchdog_telemetry_sampling_and_db_persistence(tmp_path):
     import sqlite3
     from unittest.mock import AsyncMock
 
+    from edge.bus.schemas import Heartbeat
     from edge.health.watchdog import Watchdog
     from edge.store.db import Database
 
@@ -870,6 +871,17 @@ async def test_watchdog_telemetry_sampling_and_db_persistence(tmp_path):
         bus=mock_bus,
         db=db,
         telemetry_interval_s=5.0,
+    )
+
+    watchdog.record_heartbeat(
+        Heartbeat(
+            proc="P1:ingest.binance",
+            ts=int(time.time() * 1000),
+            rss_kb=50000,
+            lag_ms=2,
+            last_bar_ts=0,
+            status="OK",
+        )
     )
 
     for _ in range(50):
@@ -1361,7 +1373,7 @@ def test_soft_veto_firing_with_minor_spread_penalty():
     )
 
     # Spread is 15.2 bps (slightly above 15.0 soft threshold -> minor penalty ~0.204)
-    ctx = GateContext(
+    ctx = GateContext.create_valid(
         spread_bps=15.2,
         depth_mult_05pct=10.0,
         liq_distance_sl_mult=10.0,
@@ -1408,7 +1420,7 @@ def test_soft_veto_firing_threshold_and_tiers():
         hurdle=15.0,
         is_futures=True,
     )
-    ctx_pass = GateContext(spread_bps=15.2)  # penalty = 0.20 + 0.30 * (0.2/7.5) = 0.208 -> Final = 0.772 >= 0.75
+    ctx_pass = GateContext.create_valid(spread_bps=15.2)  # penalty = 0.20 + 0.30 * (0.2/7.5) = 0.208 -> Final = 0.772 >= 0.75
     dec_pass = engine.evaluate(cand_pass, ctx_pass)
     assert dec_pass.passed is True
     assert dec_pass.action in ("FIRE_T3", "FIRE_T2", "FIRE_T1")
@@ -1440,7 +1452,7 @@ def test_soft_veto_firing_threshold_and_tiers():
         is_futures=True,
     )
     GateContext(funding_rate_ann=0.20)  # Funding penalty ~0.10 -> 0.85 - 0.10 = 0.75? Let's use 0.25 -> penalty 0.20 -> 0.65
-    dec_veto = engine.evaluate(cand_veto, GateContext(spread_bps=18.0))
+    dec_veto = engine.evaluate(cand_veto, GateContext.create_valid(spread_bps=18.0))
     assert dec_veto.passed is False
     assert dec_veto.action == "VETO"
     assert any("BELOW_THRESHOLD" in r for r in dec_veto.veto_reasons)
@@ -1562,8 +1574,8 @@ async def test_telegram_positions_command_empty_and_active(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_deduplication_and_10_of_10(tmp_path):
-    """Verify alias deduplication maps all processes to 10 canonical IDs and shows 10/10."""
+async def test_heartbeat_deduplication_and_9_of_9(tmp_path):
+    """Verify alias deduplication maps all processes to 9 canonical IDs and shows 9/9 (P1-03)."""
     from unittest.mock import AsyncMock, MagicMock
 
     from edge.bus.schemas import Heartbeat
@@ -1572,7 +1584,7 @@ async def test_heartbeat_deduplication_and_10_of_10(tmp_path):
     from edge.store.db import Database
     from edge.tg.bot import TelegramBridge
 
-    assert len(CANONICAL_PROCESSES) == 10
+    assert len(CANONICAL_PROCESSES) == 9
 
     db_path = tmp_path / "edge_hb_test.db"
     db = Database(str(db_path))
@@ -1585,9 +1597,8 @@ async def test_heartbeat_deduplication_and_10_of_10(tmp_path):
     bridge = TelegramBridge(cfg, db=db)
     watchdog = Watchdog(db=db)
 
-    # Emit all 10 canonical processes PLUS multiple legacy aliases (e.g. 'ingest', 'tg', 'features', etc.)
+    # Emit all 9 canonical processes PLUS multiple legacy aliases (e.g. 'ingest', 'tg', 'features', etc.)
     emitted_procs = [
-        "A0:orchestrator",
         "P1:ingest.binance",
         "P2:ingest.coindcx",
         "ingest",                # Alias for P1
@@ -1634,10 +1645,10 @@ async def test_heartbeat_deduplication_and_10_of_10(tmp_path):
     await cmd_status(msg)
     reply_status = msg.reply.call_args[0][0]
 
-    # MUST show 10/10 and NOT 12/9
-    assert "Heartbeats: ALL OK (10/10)" in reply_status
+    # MUST show 9/9 and NOT 10/10 or 12/9
+    assert "Heartbeats: ALL OK (9/9)" in reply_status
     assert "12/9" not in reply_status
-    assert "9/9" not in reply_status
+    assert "10/10" not in reply_status
 
 
 @pytest.mark.asyncio
@@ -1687,7 +1698,7 @@ async def test_soft_reject_logging_and_vetolog_display(tmp_path):
         hurdle=15.0,
         is_futures=False,
     )
-    ctx = GateContext(spread_bps=17.5)  # Spread penalty ~0.20
+    ctx = GateContext.create_valid(spread_bps=17.5)  # Spread penalty ~0.20
     dec = engine.evaluate(cand, ctx)
 
     assert dec.passed is False

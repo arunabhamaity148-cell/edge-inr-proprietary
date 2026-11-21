@@ -108,7 +108,7 @@ def test_gate_b_t3_halving_and_curator_card():
         is_futures=True,
     )
 
-    ctx = GateContext(spread_bps=12.0)
+    ctx = GateContext.create_valid(spread_bps=12.0)
     decision = engine.evaluate(cand, ctx)
 
     assert decision.passed is True

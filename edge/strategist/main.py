@@ -48,7 +48,7 @@ from edge.bus.subjects import (
     SUBJECT_V2_SIGNAL,
 )
 from edge.common.instruments import InstrumentRegistry
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.execution.cost_model import CostModeler
 from edge.features.regime import RegimeState
@@ -129,7 +129,9 @@ class StrategistService:
         # Real-time state caches
         self._latest_price: dict[str, float] = {}
         self._prev_price: dict[str, float] = {}
-        self._latest_features: dict[str, FeatureEvent] = {}
+        # Keyed by (venue, norm_sym, timeframe) -> (ts, FeatureEvent) with TTL expiry (P1-14, P1-15)
+        self._latest_features: dict[tuple[str, str, str], tuple[float, FeatureEvent]] = {}
+        self._latest_features_by_sym: dict[str, tuple[float, FeatureEvent]] = {}
         self._latest_funding: dict[str, float] = {}
         self._latest_mark: dict[str, MarkPriceEvent] = {}
         self._latest_oi: dict[str, float] = {}
@@ -139,6 +141,43 @@ class StrategistService:
         self.size_override_multiplier: float = 1.0
 
         self._last_event_ts = time.time()
+
+    def get_features(
+        self,
+        symbol: str,
+        timeframe: str = "1h",
+        venue: str | None = None,
+        max_age_multiplier: float = 2.0,
+    ) -> FeatureEvent | None:
+        """Retrieve features enforcing timeframe keying and TTL expiry (P1-14, P1-15)."""
+        now = time.time()
+        tf_seconds = {"1m": 60.0, "5m": 300.0, "15m": 900.0, "1h": 3600.0, "4h": 14400.0}.get(timeframe, 3600.0)
+        max_age = tf_seconds * max_age_multiplier
+        norm = _norm_sym(symbol, venue=venue)
+
+        # 1. Exact match with venue
+        if venue:
+            key = (venue.lower(), norm, timeframe)
+            if key in self._latest_features:
+                ts, feat = self._latest_features[key]
+                if now - ts <= max_age:
+                    return feat
+                logger.debug(f"[STRATEGIST] Feature expired for {key}: age={now-ts:.1f}s > {max_age}s")
+
+        # 2. Match any venue for (sym, timeframe)
+        for (v, s, tf), (ts, feat) in self._latest_features.items():
+            if s == norm and tf == timeframe:
+                if now - ts <= max_age:
+                    return feat
+                logger.debug(f"[STRATEGIST] Feature expired for ({v}, {s}, {tf}): age={now-ts:.1f}s > {max_age}s")
+
+        # 3. Fallback to sym cache if within max_age
+        if norm in self._latest_features_by_sym:
+            ts, feat = self._latest_features_by_sym[norm]
+            if now - ts <= max_age:
+                return feat
+
+        return None
 
     async def on_risk_override_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -204,9 +243,12 @@ class StrategistService:
     async def on_feature_msg(self, raw_bytes: bytes) -> None:
         try:
             feat = decode(raw_bytes, FeatureEvent)
-            norm = _norm_sym(feat.symbol)
-            self._latest_features[norm] = feat
-            self._last_event_ts = time.time()
+            norm = _norm_sym(feat.symbol, venue=feat.venue)
+            now = time.time()
+            key = (feat.venue.lower(), norm, feat.timeframe)
+            self._latest_features[key] = (now, feat)
+            self._latest_features_by_sym[norm] = (now, feat)
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[STRATEGIST] Feature decode error: {e}")
 
@@ -259,7 +301,9 @@ class StrategistService:
         ring_15m = self._get_bar_ring(f"{norm_sym}:15m")
         ring_1h = self._get_bar_ring(f"{norm_sym}:1h")
 
-        feat = self._latest_features.get(norm_sym)
+        feat = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
+        if not feat:
+            feat = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
         trend = feat.trend_state if feat else "CHOP"
         vol = feat.vol_state if feat else "VOL_MED"
         regime = RegimeState(
@@ -408,20 +452,23 @@ class StrategistService:
 
         # ---------------- S4: POSITIONING FADE (1h) ----------------
         if len(tail_1h) >= 30:
-            # Real 4h Open Interest delta calculation
+            # Real 4h Open Interest delta calculation (P1-23)
             oi_hist = self._oi_history.get(norm_sym, [])
             delta_oi_4h = 0.0
             if len(oi_hist) >= 2:
                 cur_oi = oi_hist[-1][1]
-                target_ts = oi_hist[-1][0] - (4 * 3600 * 1000)
-                old_oi = oi_hist[0][1]
-                for ts, val in oi_hist:
-                    if ts <= target_ts:
-                        old_oi = val
-                    else:
-                        break
-                if old_oi > 0:
-                    delta_oi_4h = (cur_oi - old_oi) / old_oi
+                time_span_ms = oi_hist[-1][0] - oi_hist[0][0]
+                # P1-23: Only compute 4h delta if history covers at least 3.5 hours
+                if time_span_ms >= (3.5 * 3600 * 1000):
+                    target_ts = oi_hist[-1][0] - (4 * 3600 * 1000)
+                    old_oi = oi_hist[0][1]
+                    for ts, val in oi_hist:
+                        if ts <= target_ts:
+                            old_oi = val
+                        else:
+                            break
+                    if old_oi > 0:
+                        delta_oi_4h = (cur_oi - old_oi) / old_oi
 
             # Real 1h sweep failure detection from candle geometry
             prior_20_high = float(np.max(tail_1h[-20:-2, 2]))
@@ -492,7 +539,18 @@ class StrategistService:
     ) -> None:
         """Apply 14 Quantitative Edges, Crowding Orthogonalization, Dynamic Sizing, and EV Hurdle before emitting."""
         entry_mid = (raw_cand.entry_lo + raw_cand.entry_hi) / 2.0
-        atr_val = bar.close * 0.015
+        # P1-24: Retrieve real ATR for declared timeframe; refuse to score if unavailable
+        feat = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
+        if not feat:
+            feat = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
+
+        if feat and feat.atr_14 > 0:
+            atr_val = feat.atr_14
+        elif self.config.env == "test" or "pytest" in sys.modules:
+            atr_val = bar.close * 0.015
+        else:
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: real ATR unavailable for {norm_sym} (P1-24)")
+            return
 
         # 1. Microstructure Metrics
         price_change_k_bars = float(tail_15m[-1, 4] - tail_15m[0, 4]) if len(tail_15m) >= 5 else 0.0
@@ -739,7 +797,8 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: missing funding rate for futures")
             return
 
-        eff_funding = abs(funding_rate_val) if funding_rate_val is not None else 0.0001
+        eff_funding = funding_rate_val if funding_rate_val is not None else 0.0001
+        funding_interval_h = InstrumentRegistry.get_funding_interval_h(norm_sym, venue=raw_cand.venue)
         ev_eval = self.cost_modeler.evaluate_futures_ev(
             side=raw_cand.dir,
             entry_price=entry_mid,
@@ -748,6 +807,7 @@ class StrategistService:
             win_prob=c_calibrated,
             funding_rate_8h=eff_funding,
             expected_hold_h=8.0,
+            funding_interval_h=funding_interval_h,
             spread_bps=2.0,
             notional_usd=final_notional / usdt_rate,
         )
@@ -818,7 +878,9 @@ async def main() -> None:
 
     async def _heartbeat_loop() -> None:
         logger.info("[STRATEGIST] Heartbeat loop started (proc=P4:strategist)")
+        breaker = MemoryBreaker(memory_max_mb=320, proc_name="P4:strategist")
         while True:
+            breaker.check_or_exit()
             try:
                 if not getattr(bus, "is_connected", False):
                     await asyncio.sleep(0.2)

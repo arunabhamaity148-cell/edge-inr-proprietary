@@ -21,23 +21,38 @@ HAVE_STRUCTLOG = importlib.util.find_spec("structlog") is not None
 
 
 def get_rss_kb() -> int:
-    """Return current process Resident Set Size in Kilobytes across platforms."""
-    # Try Linux resource first
+    """Return current process Resident Set Size in Kilobytes across platforms.
+
+    On Linux, ru_maxrss only reports peak (high-water mark) RSS. We read current VmRSS
+    from /proc/self/status first, falling back to psutil, then resource.getrusage (P1-07).
+    """
+    # 1. Linux /proc/self/status for accurate current VmRSS
     try:
-        import resource
-        rusage = resource.getrusage(resource.RUSAGE_SELF)
-        # On Linux ru_maxrss is in KB; on macOS it is in bytes
-        if sys.platform == "darwin":
-            return int(rusage.ru_maxrss / 1024)
-        return int(rusage.ru_maxrss)
-    except (ImportError, AttributeError) as exc:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1])
+    except Exception as exc:
         _ = exc
 
-    # Windows / Fallback via psutil
+    # 2. Windows / cross-platform current RSS via psutil
     try:
         import psutil
         return int(psutil.Process(os.getpid()).memory_info().rss / 1024)
-    except Exception:
+    except Exception as exc:
+        _ = exc
+
+    # 3. Fallback to resource (macOS / BSD)
+    try:
+        import resource
+        rusage = resource.getrusage(resource.RUSAGE_SELF)
+        if sys.platform == "darwin":
+            return int(rusage.ru_maxrss / 1024)
+        return int(rusage.ru_maxrss)
+    except Exception as exc:
+        _ = exc
         return 0
 
 
@@ -127,3 +142,14 @@ class MemoryBreaker:
             )
             return False
         return True
+
+    def check_or_exit(self, now_ts: float | None = None) -> None:
+        """Sample RSS; if threshold breached, flush logs and exit with 42 (P1-47)."""
+        if not self.check(now_ts):
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+                logging.shutdown()
+            except Exception as exc:
+                _ = exc
+            sys.exit(42)

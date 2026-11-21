@@ -26,6 +26,7 @@ except (ImportError, RuntimeError, AttributeError) as exc:
 
 from edge.bus.schemas import encode
 from edge.bus.subjects import (
+    JETSTREAM_MAX_AGE_DEFAULT_S,
     JETSTREAM_MAX_BYTES,
     JETSTREAM_STREAM_NAME,
     JETSTREAM_SUBJECTS,
@@ -168,6 +169,7 @@ class AsyncNatsBus:
                 name=JETSTREAM_STREAM_NAME,
                 subjects=JETSTREAM_SUBJECTS,
                 max_bytes=JETSTREAM_MAX_BYTES,
+                max_age=JETSTREAM_MAX_AGE_DEFAULT_S,
                 storage="file",
             )
         except Exception as e:

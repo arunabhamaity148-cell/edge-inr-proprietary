@@ -12,9 +12,9 @@ except (ImportError, RuntimeError, AttributeError) as exc:
 import time
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import PASSING_VETO_ACTIONS, Heartbeat, VetoDecision, decode
-from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_VETO_DECISION
-from edge.common.logger import get_rss_kb, setup_logger
+from edge.bus.schemas import PASSING_VETO_ACTIONS, Heartbeat, TrackerEvent, VetoDecision, decode
+from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_TRACKER_EVENT, SUBJECT_VETO_DECISION
+from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.store.db import init_db
 from edge.tg.bot import TelegramBridge
@@ -32,9 +32,12 @@ async def main() -> None:
     bridge = TelegramBridge(cfg, db=db, bus=bus)
     last_tg_event_ts = time.time()
 
+    breaker = MemoryBreaker(memory_max_mb=250, proc_name="P8:tg.bridge")
+
     async def heartbeat_loop() -> None:
         logger.info("[TG_BRIDGE] Heartbeat loop started (proc=P8:tg.bridge).")
         while True:
+            breaker.check_or_exit()
             try:
                 now_ms = int(time.time() * 1000)
                 rss = get_rss_kb()
@@ -80,7 +83,17 @@ async def main() -> None:
         except Exception as e:
             logger.error(f"[TG_BRIDGE] Error handling veto decision: {e}", exc_info=True)
 
+    async def on_tracker_event_msg(raw_bytes: bytes) -> None:
+        nonlocal last_tg_event_ts
+        last_tg_event_ts = time.time()
+        try:
+            event = decode(raw_bytes, TrackerEvent)
+            await bridge.broadcast_tracker_event(event)
+        except Exception as e:
+            logger.error(f"[TG_BRIDGE] Error handling tracker event: {e}", exc_info=True)
+
     await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
+    await bus.subscribe(SUBJECT_TRACKER_EVENT, on_tracker_event_msg)
     await bus.subscribe(SUBJECT_HEALTH_BEAT, bridge.on_heartbeat_msg)
 
     # Shutdown coordination event
