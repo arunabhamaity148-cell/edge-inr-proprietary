@@ -47,18 +47,18 @@ class BasisSnapScanner:
             regime = RegimeState("CHOP", "VOL_MED", mid, mid, 0.0, 0.5)
 
         # Pure USDT-M Futures Basis Comparison (CoinDCX Futures vs Binance Futures)
-        if mid > binance_mid * 5.0 and usdt_inr_mid > 1.0:
-            # Fallback for legacy INR spot testing
+        # Instrument contract quote resolution (P1-21)
+        is_inr_spot = pair.upper().endswith("INR") and not pair.upper().startswith("B-")
+        if is_inr_spot and usdt_inr_mid > 1.0:
             fair_value = binance_mid * usdt_inr_mid
         else:
-            # CoinDCX USDT-M Perps vs Binance USDT-M Perps
             fair_value = binance_mid
 
         current_premium = (mid / fair_value) - 1.0
 
-        # Calculate robust z-score over rolling history
-        if premium_history is None or len(premium_history) < 2:
-            premium_history = np.array([-0.005, 0.0, 0.005], dtype=np.float32)
+        # Calculate robust z-score over rolling history (P1-20 warm-up guard: zero synthetic fallback)
+        if premium_history is None or len(premium_history) < 5:
+            return None
         premium_z = robust_zscore(current_premium, premium_history)
 
         if highs_1h is not None and lows_1h is not None and closes_1h is not None and len(highs_1h) >= 14:
@@ -70,6 +70,7 @@ class BasisSnapScanner:
         now_ms = int(time.time() * 1000)
         norm_pair = pair.replace("/", "").replace(":", "_").replace("-", "_")
         sig_id = f"S1-{norm_pair}-{now_ms}"
+        conf_raw = round(min(0.95, 0.76 + 0.05 * min(3.0, abs(premium_z))), 3)
 
         # LONG TRIGGER: CoinDCX discount beyond -2.0 sigma + TREND_UP
         if premium_z <= -2.0 and regime.trend == "TREND_UP":
@@ -104,7 +105,7 @@ class BasisSnapScanner:
                 tp_pct=[0.70, 0.30, 0.0],
                 risk_pct=0.01,
                 notional_inr=150000.0,
-                conf_raw=0.86,
+                conf_raw=conf_raw,
                 sub_scores=sub_scores,
                 ttl_s=cls.TTL_S,
                 max_hold_h=cls.MAX_HOLD_H,
@@ -147,7 +148,7 @@ class BasisSnapScanner:
                 tp_pct=[0.70, 0.30, 0.0],
                 risk_pct=0.01,
                 notional_inr=150000.0,
-                conf_raw=0.86,
+                conf_raw=conf_raw,
                 sub_scores=sub_scores,
                 ttl_s=cls.TTL_S,
                 max_hold_h=cls.MAX_HOLD_H,

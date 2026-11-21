@@ -51,6 +51,7 @@ from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.execution.cost_model import CostModeler
+from edge.features.indicators import realized_volatility, robust_zscore
 from edge.features.regime import RegimeState
 from edge.features.sniper_edges import (
     calculate_i9_fragility,
@@ -64,7 +65,6 @@ from edge.features.sniper_edges import (
     evaluate_i4_basis_reversion,
     evaluate_i5_fiat_premium,
     evaluate_i6_sweep_pattern,
-    evaluate_i7_order_flow,
     evaluate_i10_lead_lag,
     evaluate_i11_seasonality,
     evaluate_i14_adl_tilt,
@@ -133,9 +133,12 @@ class StrategistService:
         self._latest_features: dict[tuple[str, str, str], tuple[float, FeatureEvent]] = {}
         self._latest_features_by_sym: dict[str, tuple[float, FeatureEvent]] = {}
         self._latest_funding: dict[str, float] = {}
+        self._funding_history: dict[str, list[float]] = {}
         self._latest_mark: dict[str, MarkPriceEvent] = {}
+        self._basis_history: dict[str, list[float]] = {}
         self._latest_oi: dict[str, float] = {}
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm_sym -> list of (ts, oi)
+        self._elr_history: dict[str, list[float]] = {}
         self._premium_history: dict[str, Ring] = {}
         self.paused: bool = False
         self.size_override_multiplier: float = 1.0
@@ -257,6 +260,11 @@ class StrategistService:
             fund = decode(raw_bytes, FundingEvent)
             norm = _norm_sym(fund.symbol)
             self._latest_funding[norm] = fund.funding_rate
+            if norm not in self._funding_history:
+                self._funding_history[norm] = []
+            self._funding_history[norm].append(float(fund.funding_rate))
+            if len(self._funding_history[norm]) > 200:
+                self._funding_history[norm].pop(0)
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[STRATEGIST] Funding decode error: {e}")
@@ -266,6 +274,11 @@ class StrategistService:
             mark = decode(raw_bytes, MarkPriceEvent)
             norm = _norm_sym(mark.symbol)
             self._latest_mark[norm] = mark
+            if norm not in self._basis_history:
+                self._basis_history[norm] = []
+            self._basis_history[norm].append(float(mark.basis_bps))
+            if len(self._basis_history[norm]) > 200:
+                self._basis_history[norm].pop(0)
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[STRATEGIST] Mark decode error: {e}")
@@ -562,9 +575,14 @@ class StrategistService:
         )
         mark_price = self._latest_mark[norm_sym].mark_price if norm_sym in self._latest_mark else bar.close
         index_price = self._latest_mark[norm_sym].index_price if norm_sym in self._latest_mark else bar.close
-        basis_z = self._latest_mark[norm_sym].basis_bps / 5.0 if norm_sym in self._latest_mark else 0.0
+        # R33, P1-25: Rolling robust z-score for basis and funding
+        basis_bps_curr = self._latest_mark[norm_sym].basis_bps if norm_sym in self._latest_mark else 0.0
+        basis_hist = np.array(self._basis_history.get(norm_sym, []), dtype=np.float64)
+        basis_z = robust_zscore(basis_bps_curr, basis_hist) if len(basis_hist) >= 5 else 0.0
+
         funding_rate = self._latest_funding.get(norm_sym, 0.0)
-        funding_z = funding_rate * 10000.0 / 1.5
+        funding_hist = np.array(self._funding_history.get(norm_sym, []), dtype=np.float64)
+        funding_z = robust_zscore(funding_rate, funding_hist) if len(funding_hist) >= 5 else 0.0
 
         # ====================================================
         # 14 QUANTITATIVE EDGES PROBABILISTIC SCORING ENGINE
@@ -585,15 +603,23 @@ class StrategistService:
             (raw_cand.dir.upper() == "SHORT" and "SHORT" in i2_res["action"])
         ) else 0.0
 
-        # I3: Liquidation Cascade & Refill Detection (w=0.08)
-        rv_5 = float(np.std(tail_1h[-5:, 4]) / max(1.0, np.mean(tail_1h[-5:, 4]))) if len(tail_1h) >= 5 else 0.01
-        rv_50 = float(np.std(tail_1h[:, 4]) / max(1.0, np.mean(tail_1h[:, 4]))) if len(tail_1h) >= 20 else 0.01
+        # I3: Liquidation Cascade & Refill Detection (w=0.08, P2-12, R34, R35)
+        rv_5 = realized_volatility(tail_1h[:, 4], window=5) if len(tail_1h) >= 5 else 0.01
+        rv_50 = realized_volatility(tail_1h[:, 4], window=50) if len(tail_1h) >= 20 else 0.01
         wick_len = float(tail_1h[-1, 2] - max(tail_1h[-1, 1], tail_1h[-1, 4])) if len(tail_1h) > 0 else 0.0
         body_len = float(abs(tail_1h[-1, 4] - tail_1h[-1, 1])) if len(tail_1h) > 0 else 1.0
         total_rng = float(tail_1h[-1, 2] - tail_1h[-1, 3]) if len(tail_1h) > 0 else 1.0
+
+        cur_oi = self._oi_history[norm_sym][-1][1] if (self._oi_history.get(norm_sym)) else 0.0
+        old_oi = self._oi_history[norm_sym][0][1] if (self._oi_history.get(norm_sym)) else 0.0
+        delta_oi_contracts = cur_oi - old_oi
+        delta_oi_notional = delta_oi_contracts * mark_price
+        adv_notional = float(np.mean(tail_1h[:, 5]) * 24.0 * mark_price) if len(tail_1h) > 0 else 50000000.0
+        adv_notional = max(100000.0, adv_notional)
+
         is_casc, refill_entry, ci = evaluate_i3_liquidation_cascade(
-            delta_oi_neg=-abs(delta_oi) if delta_oi < 0 else 0.0,
-            adv=50000000.0,
+            delta_oi_neg=-abs(delta_oi_notional) if delta_oi_notional < 0 else 0.0,
+            adv=adv_notional,
             wick_len=wick_len,
             body_len=body_len,
             total_range=total_rng,
@@ -658,31 +684,28 @@ class StrategistService:
         )
         e_i6 = 1.0 if i6_trig else 0.0
 
-        # I7: Order Flow Microprice & CVD Imbalance (w=0.10)
-        best_bid = float(self._latest_price.get(norm_sym, bar.close) * 0.9998)
-        best_ask = float(self._latest_price.get(norm_sym, bar.close) * 1.0002)
-        i7_res = evaluate_i7_order_flow(
-            buy_vol=float(bar.volume * 0.52),
-            sell_vol=float(bar.volume * 0.48),
-            best_bid=best_bid,
-            best_ask=best_ask,
-            bid_qty=10.0,
-            ask_qty=10.0,
-        )
-        order_flow_aligned = (raw_cand.dir.upper() == "LONG" and i7_res.get("imbalance_bullish", False)) or (
-            raw_cand.dir.upper() == "SHORT" and i7_res.get("imbalance_bearish", False)
-        )
-        e_i7 = 1.0 if order_flow_aligned else 0.0
-        liquidity_score = 0.92 if order_flow_aligned else 0.80
+        # I7: Order Flow Microprice & CVD Imbalance (w=0.10, P0-17)
+        # Quantitative Honesty: Never fabricate 0.52/0.48/10.0 constants. Fail-closed without live depth/flow.
+        e_i7 = 0.0
+        liquidity_score = 0.85
 
-        # I8: Volatility Regime Machine (w=0.06)
+        # I8: Volatility Regime Machine (w=0.06, R34)
         vol_regime, vol_scaler = classify_i8_vol_regime(rv_5=rv_5, rv_50=rv_50)
         e_i8 = 1.0 if vol_regime in ("TRENDING", "COMPRESSED") else 0.0
 
-        # I9: Fragility Index Scaler (w=0.05)
+        # I9: Fragility Index Scaler (w=0.05, P2-16)
+        elr = (cur_oi * mark_price) / max(1.0, adv_notional)
+        if norm_sym not in self._elr_history:
+            self._elr_history[norm_sym] = []
+        self._elr_history[norm_sym].append(elr)
+        if len(self._elr_history[norm_sym]) > 200:
+            self._elr_history[norm_sym].pop(0)
+        elr_hist = np.array(self._elr_history[norm_sym], dtype=np.float64)
+        elr_z = robust_zscore(elr, elr_hist) if len(elr_hist) >= 5 else 0.0
+
         fr_ann = abs(funding_rate) * 3.0 * 365.0
         frag_idx, frag_scaler = calculate_i9_fragility(
-            elr_z=1.0,
+            elr_z=max(0.0, elr_z),
             delta_oi_z=max(0.0, delta_oi * 10.0),
             fr_ann_z=fr_ann / 0.10,
         )
@@ -698,9 +721,12 @@ class StrategistService:
         if i10_res.get("divergence", False) and not i10_res.get("can_confirm_entry", True):
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} lead-lag divergence; penalizing I10 edge")
 
-        # I11: Seasonality Multiplier (w=0.04)
+        # I11: Seasonality Multiplier (w=0.04, P2-15)
         utc_now = time.gmtime()
-        seasonality_mult = evaluate_i11_seasonality(minutes_to_funding=60, hour_utc=utc_now.tm_hour)
+        cur_hour = utc_now.tm_hour
+        next_funding_hour = ((cur_hour // 8) + 1) * 8
+        mins_to_funding = (next_funding_hour - cur_hour) * 60 - utc_now.tm_min
+        seasonality_mult = evaluate_i11_seasonality(minutes_to_funding=mins_to_funding, hour_utc=cur_hour)
         e_i11 = 1.0 if seasonality_mult >= 1.0 else 0.0
 
         # I12: Bayesian Composite Confidence (w=0.05)
@@ -752,7 +778,11 @@ class StrategistService:
             e_i13=e_i13,
             e_i14=e_i14,
         )
-        conf_weighted = round(max(weighted_edge_score, raw_cand.conf_raw if weighted_edge_score == 0.0 else weighted_edge_score), 3)
+        # P2-29: Fail-closed: when no edges confirm (weighted_edge_score <= 0.0), do NOT fall back to raw_cand.conf_raw!
+        if weighted_edge_score <= 0.0:
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: no confirming quantitative edges (score=0.0) (P2-29)")
+            return
+        conf_weighted = weighted_edge_score
 
         # Log candidate evaluation and edge score
         logger.info(f"[DEBUG] Candidate score: {raw_cand.pair} - Edge Score: {conf_weighted}")

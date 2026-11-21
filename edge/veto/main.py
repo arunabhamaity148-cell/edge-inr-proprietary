@@ -316,12 +316,13 @@ class VetoService:
         spread_bps = self._latest_spread_bps.get(norm)
         depth_mult = self._latest_depth_mult.get(norm)
 
-        # Calculate real candidate geometry metrics
+        # Calculate real candidate geometry metrics with maintenance margin mm=0.005 (P2-16, R39)
         entry_mid = (candidate.entry_lo + candidate.entry_hi) / 2.0
         if candidate.is_futures:
             lev = max(1.0, candidate.leverage)
             d_sl = abs(entry_mid - candidate.sl)
-            liq_distance_sl_mult = ((entry_mid / lev) / d_sl) if d_sl > 0 else 0.0
+            d_liq_px = entry_mid * max(0.005, (1.0 / lev) - 0.005)
+            liq_distance_sl_mult = (d_liq_px / d_sl) if d_sl > 0 else 0.0
         else:
             liq_distance_sl_mult = 99.0
 

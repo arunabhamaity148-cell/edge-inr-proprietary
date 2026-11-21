@@ -119,7 +119,7 @@ def macd(
 
 
 def bollinger_bandwidth(prices: np.ndarray, period: int = 20, num_std: float = 2.0) -> float:
-    """Calculate Bollinger Bandwidth percentile = (Upper - Lower) / Middle."""
+    """Calculate Bollinger Bandwidth = (Upper - Lower) / Middle."""
     if len(prices) < period:
         return 0.0
     window = prices[-period:]
@@ -129,6 +129,52 @@ def bollinger_bandwidth(prices: np.ndarray, period: int = 20, num_std: float = 2
         return 0.0
     bandwidth = (2.0 * num_std * std) / mean
     return bandwidth
+
+
+def bollinger_bandwidth_percentile(
+    prices: np.ndarray,
+    lookback: int = 200,
+    period: int = 20,
+    num_std: float = 2.0,
+) -> float:
+    """Calculate percentile rank of current Bollinger Bandwidth over historical lookback (Blueprint §2, P2-05).
+
+    Returns a percentile in [0.0, 1.0]. Low values (<0.25) indicate extreme compression.
+    """
+    n = len(prices)
+    if n < period + 1:
+        return 0.5
+    start_idx = max(0, n - lookback)
+    history_bws = []
+    for i in range(start_idx + period, n + 1):
+        window = prices[i - period : i]
+        mean = float(np.mean(window))
+        std = float(np.std(window))
+        bw = (2.0 * num_std * std) / mean if mean > 1e-8 else 0.0
+        history_bws.append(bw)
+    if not history_bws:
+        return 0.5
+    current_bw = history_bws[-1]
+    percentile = float(np.mean(np.array(history_bws) <= current_bw))
+    return float(np.clip(percentile, 0.0, 1.0))
+
+
+def realized_volatility(closes: np.ndarray, window: int = 5) -> float:
+    """Calculate return-based realized volatility using standard deviation of log returns.
+
+    Blueprint §2, R34, P2-13:
+    Replaces price-level dispersion with true log-return volatility:
+    r_t = ln(p_t / p_{t-1}).
+    """
+    if len(closes) < 2:
+        return 0.001
+    subset = closes[-window - 1 :] if len(closes) >= window + 1 else closes
+    if len(subset) < 2:
+        return 0.001
+    safe_closes = np.maximum(1e-8, subset)
+    log_rets = np.diff(np.log(safe_closes))
+    vol = float(np.std(log_rets))
+    return max(1e-6, vol)
 
 
 def vwap(prices: np.ndarray, volumes: np.ndarray) -> float:

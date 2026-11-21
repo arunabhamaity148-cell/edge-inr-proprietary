@@ -67,6 +67,15 @@ def classify_i2_oi_quadrant(
       Q3: (ΔP < 0, ΔOI > 0) -> Fresh Shorts (Bearish continuation)
       Q4: (ΔP < 0, ΔOI < 0) -> Long Liquidation (Exhaustion cascade, mean-revert long)
     """
+    if persistence_bars < 2:
+        return {
+            "quadrant": "UNKNOWN",
+            "action": "WAIT",
+            "is_exhaustion": False,
+            "is_stable": False,
+            "confidence_mult": 0.50,
+        }
+
     if delta_price >= 0 and delta_oi >= 0:
         quadrant = "Q1_NEW_LONGS"
         action = "CONTINUATION_LONG"
@@ -386,7 +395,9 @@ def evaluate_i3_liquidation_cascade(
 ) -> tuple[bool, bool, float]:
     """I3: Liquidation Cascade Detection -> Air-Pocket Refill.
 
-    Cascade Intensity CI = (|ΔOI_neg| / ADV) * (wick / body) * (RV_5 / RV_50)
+    Blueprint §2, R35, P2-12:
+    Dimensionless Cascade Intensity:
+      CI = (|ΔOI_notional| / ADV) * (wick / max(1e-4, body)) * (RV_5 / max(1e-6, RV_50)) * 10.0
     Cascade Active: CI > 3.0 and wick > 2*ATR with body < 0.3*range (Hard VETO).
     Refill Entry: When cascade ends and price reclaims VWAP anchor, fade the overshoot!
     Returns (cascade_active, refill_entry_triggered, ci).
@@ -395,11 +406,14 @@ def evaluate_i3_liquidation_cascade(
     body_safe = max(1e-4, body_len)
     rv50_safe = max(1e-6, rv_50)
 
-    oi_ratio = abs(delta_oi_neg) / adv_safe
+    # Dimensionless CI with real ΔOI notional (P2-12, R35)
+    # If caller passed a fractional ratio (< 1.0), convert to notional using adv_safe
+    notional_delta_oi = abs(delta_oi_neg) * adv_safe if abs(delta_oi_neg) < 1.0 else abs(delta_oi_neg)
+    oi_ratio = notional_delta_oi / adv_safe
     wick_body_ratio = wick_len / body_safe
     rv_ratio = rv_5 / rv50_safe
 
-    ci = (oi_ratio * 1000.0) * wick_body_ratio * rv_ratio
+    ci = oi_ratio * wick_body_ratio * rv_ratio * 10.0
 
     # Check cascade conditions
     is_cascade = (

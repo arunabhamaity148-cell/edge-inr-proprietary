@@ -42,6 +42,7 @@ from typing import Any
 
 from edge.bus.schemas import Candidate, VetoDecision
 from edge.config import EdgeConfig
+from edge.scoring.calibration import CompositeScorer
 
 logger = logging.getLogger("edge.veto.gates")
 
@@ -148,6 +149,7 @@ class VetoEngine:
 
     def __init__(self, config: EdgeConfig) -> None:
         self.config = config
+        self.scorer = CompositeScorer()
         self.news_guard_enabled: bool = getattr(config.veto, "news_guard_enabled", True)
         if not self.news_guard_enabled:
             logger.warning("[VETO] News Guard is DISABLED (A/B Test).")
@@ -503,12 +505,13 @@ class VetoEngine:
 
         # ====================================================
         # PROBABILISTIC COMPOSITE SCORING & FIRING LOGIC
-        # Final Score = (Weighted Edge Score) - (Total Penalty Score)
+        # Isotonic probability calibration: C_cal = isotonic(C_raw) (P0-12, R43)
+        # Final Score = (Calibrated Probability C_cal) - (Total Penalty Score)
         # Threshold: Final Score >= 0.75 triggers trade firing.
         # ====================================================
-        weighted_edge_score = candidate.conf_raw
+        conf_cal = round(self.scorer.calibrate(candidate.conf_raw), 3)
         total_penalty = round(sum(penalties.values()), 3)
-        final_score = round(weighted_edge_score - total_penalty, 3)
+        final_score = round(conf_cal - total_penalty, 3)
 
         has_hard_veto = any(p >= 1.0 for p in penalties.values())
 
@@ -538,6 +541,7 @@ class VetoEngine:
             action=action,
             reasons=reasons,
             penalties=penalties,
+            conf_cal=conf_cal,
             conf_final=conf_final,
             size_multiplier=round(size_multiplier, 3),
             ctx=ctx,
@@ -550,6 +554,7 @@ class VetoEngine:
         action: str,
         reasons: list[str],
         penalties: dict[str, float],
+        conf_cal: float,
         conf_final: float,
         size_multiplier: float,
         ctx: GateContext,
@@ -575,7 +580,7 @@ class VetoEngine:
             passed=passed,
             action=action,
             conf_raw=candidate.conf_raw,
-            conf_cal=candidate.conf_raw,
+            conf_cal=conf_cal,
             conf_final=round(conf_final, 3),
             sub_scores=candidate.sub_scores,
             penalties=penalties,
