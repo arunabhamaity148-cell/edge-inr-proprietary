@@ -82,6 +82,8 @@ fi
 echo "[4/6] Creating service users and runtime directories..."
 id -u edge &>/dev/null || useradd -r -s /bin/bash -d /opt/edge edge
 id -u trader &>/dev/null || useradd -r -s /bin/bash -d /opt/edge trader
+usermod -aG edge trader 2>/dev/null || true
+usermod -aG trader edge 2>/dev/null || true
 mkdir -p /opt/edge /var/lib/edge /var/log/edge /opt/edge/data/parquet /opt/edge/.ssh /etc/edge
 chown -R trader:trader /opt/edge /var/lib/edge /var/log/edge
 chmod 750 /var/lib/edge /var/log/edge
@@ -91,6 +93,7 @@ chmod 700 /opt/edge/.ssh
 if [ "$ROLE" = "vps-a" ]; then
   mkdir -p /var/lib/edge/jetstream
   chown -R edge:edge /var/lib/edge/jetstream
+  chmod 750 /var/lib/edge/jetstream
   install -m 0644 "$REPO_ROOT/deploy/nats.conf" /etc/edge/nats.conf
 fi
 
@@ -106,7 +109,7 @@ rsync -av --delete \
   --exclude='*.pyc' \
   --exclude='edge.db*' \
   "$REPO_ROOT/" /opt/edge/
-chown -R edge:edge /opt/edge
+chown -R trader:trader /opt/edge
 
 # .env template setup
 if [ ! -f /opt/edge/.env ]; then

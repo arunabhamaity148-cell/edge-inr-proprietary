@@ -1,128 +1,141 @@
-# 🦅 স্নাইপার ভি২ (SNIPER v2) — প্রাতিষ্ঠানিক ক্রিপ্টো ট্রেডিং ইঞ্জিন
-> **EDGE-INR Proprietary Quantitative Trading System**
-> *একটি স্বয়ংসম্পূর্ণ, আল্ট্রা-লো লেটেন্সি এবং গাণিতিকভাবে সুরক্ষিত অ্যালগরিদমিক ট্রেডিং প্ল্যাটফর্ম।*
+# EDGE/INR Proprietary Quantitative Trading System
+> **Deterministic, Institutional-Grade Cross-Venue Crypto Derivatives Trading Engine**
+> *Designed for Binance Futures (USDT-M) & CoinDCX (INR) with sub-second execution vigilance and dual 1 GB RAM VPS footprint.*
 
 ---
 
-## 📖 পরিচিতি ও উদ্দেশ্য (Overview)
+## 1. System Overview
 
-**স্নাইপার ভি২ (SNIPER v2)** হলো একটি প্রাতিষ্ঠানিক মানের ডেরিভেটিভস ও স্পট কোয়ান্ট ট্রেডিং সিস্টেম। এটি বিশেষভাবে ডিজাইন করা হয়েছে **Binance Futures (USDT-M)** এবং ভারতের **CoinDCX (INR)** মার্কেটের মধ্যে তথ্য বিশ্লেষণ ও অ্যালগরিদমিক সুযোগগুলোকে কাজে লাগানোর জন্য।
+**EDGE/INR** is an institutional quantitative trading platform purpose-built to capture cross-venue inefficiencies between global perpetual swaps (**Binance USDT-M**) and Indian domestic crypto liquidity (**CoinDCX INR**).
 
-সিস্টেমটির মূল শক্তি হলো এর **গাণিতিক সতর্কতা (Mathematical Vigilance)**, **প্রবাবিলিস্টিক কম্পোজিট স্কোরিং ইঞ্জিন (Probabilistic Composite Scoring Engine)** এবং **কঠোর প্রতিরক্ষা নীতি (Fail-Closed Veto Engine)**। পূর্বের অনমনীয় বুলিয়ান ফিল্টারিংয়ের পরিবর্তে সিস্টেমটি এখন ১৪টি এজের ওজনযুক্ত কমপোজিট স্কোর ($S_{\text{edge}} = \sum w_i \cdot E_i$) এবং মার্কেট ঘর্ষণের সফট পেনাল্টি ($\,\sum P_j\,$) মূল্যায়ন করে। ফলে উচ্চ উইন-রেট ও কঠোর মূলধন সুরক্ষা বজায় রেখেই সিগন্যাল ফ্রিকোয়েন্সি বহুগুণ বৃদ্ধি পেয়েছে।
+The engine operates under an unwavering **Capital-First Philosophy**: every market opportunity is subjected to rigorous mathematical edge quantification, rolling robust z-score standardization, dimensionless cascade evaluation, a 20-gate fail-closed Veto Engine, and dynamic PAVA isotonic probability calibration.
 
----
-
-## 🏛️ মূল বৈশিষ্ঠ্যসমূহ (Key Features)
-
-1. **১০টি স্বয়ংসম্পূর্ণ এজেন্ট নেটওয়ার্ক (10-Agent Swarm Cognitive Architecture):**
-   - সিস্টেমটি দুটি পৃথক সার্ভার (VPS-A এবং VPS-B)-এ বিভক্ত ১০টি সমন্বিত এজেন্টের সোয়ার্ম (A0 Orchestrator, P1 Binance Feed, P2 CoinDCX Feed, P3 Features, P4 Strategist, P6 News, P7 Veto, P8 Telegram Bridge, P9 Watchdog, A8 Trade Tracker)।
-   - ডায়নামিকালি ডিডুপ্লিকেট করা সেন্টিনেল ট্র্যাকিংয়ের মাধ্যমে `/status` কমান্ডে সর্বদা নির্ভুল **১০/১০ (10/10)** হার্টবিট নিশ্চিত করা হয়।
-
-2. **প্রবাবিলিস্টিক স্কোরিং, সফট রিজেক্ট ও ২০ গেটের ভেটো প্রতিরক্ষা:**
-   - যে কোনো সিগন্যাল টেলিগ্রামে পাঠানোর আগে ১৪টি এজের ওজনযুক্ত শক্তি ($S_{	ext{edge}}$) এবং ২০টি গেটের সফট পেনাল্টি বিশ্লেষণ করে চূড়ান্ত স্কোর ($	ext{Final Score} = S_{	ext{edge}} - \sum P_j \ge 0.75$) নিশ্চিত করা হয়।
-   - **সফট রিজেক্ট অডিট লগিং (Soft Reject Logging):** কোনো ক্যান্ডিডেটের স্কোর ০.৭৫-এর কম হলে তা `veto_log` টেবিলে `LOW_SCORE_REJECT` হিসেবে লিপিবদ্ধ হয় এবং টেলিগ্রামের `/vetolog` কমান্ডে রিজেকশনের সুনির্দিষ্ট কারণ (যেমন: "Score 0.65 due to G11 Wide Spread Penalty") প্রদর্শিত হয়।
-   - ফান্ডিং ফেইড (Funding Fade), ওপেন ইন্টারেস্ট কুয়াড্রেন্ট (OI Quadrants), লিকুইডেশন ক্যাসকেড (Liquidation Cascade), সুইপ প্যাটার্ন (Sweep Pattern), এবং ফিয়াট প্রিমিয়াম অ্যানালাইসিসসহ ১৪টি স্বাধীন গাণিতিক এজ একসাথে কাজ করে।
-
-4. **আন্তর্জাতিক মানের রিস্ক ম্যানেজমেন্ট (Institutional Risk & Kelly Sizing):**
-   - প্রতিটি ট্রেডে সর্বোচ্চ ঝুঁকি পোর্টফোলিওর **২%** এ সীমাবদ্ধ।
-   - কেলির সূত্র (Half-Kelly) এবং ভারতীয় ক্রিপ্টো ট্যাক্স (৩০% VDA + ১% TDS) বিবেচনা করে প্রত্যাশিত লাভ (EV) গণনা করা হয়। নেট লাভ অন্তত ১৫ বেসিস পয়েন্ট না হলে কোনো ফিউচার ট্রেড অনুমোদিত হয় না।
-
-5. **১০০% নন-কাস্টোডিয়াল নিরাপত্তা (A1 Axiom — Human-in-the-Loop):**
-   - বট কখনোই কোনো এক্সচেঞ্জের ব্যক্তিগত প্রাইভেট কি (Private Keys) বা তহবিল নিয়ন্ত্রণ করে না।
-   - সমস্ত অনুমোদিত সিগন্যাল টেলিগ্রাম চ্যানেলে পাঠানো হয়, যেখানে ট্রেডার বোতাম চেপে বা ম্যানুয়ালি অর্ডার এক্সিকিউট করেন।
+### Non-Negotiable Invariants
+1. **`SIGNAL_ONLY` Non-Custodial Architecture**:
+   `LiveExecutionEngine.execute_order` strictly raises `NotImplementedError`. Private keys are never loaded into automated execution pathways. Signals are dispatched to an authorized Telegram command console for human-in-the-loop confirmation (`/confirm <signal_id>`).
+2. **Zero `pandas` Footprint**:
+   The entire system runs on pure standard library Python, `msgspec`, `numpy`, and `aiosqlite`. `pandas` is strictly prohibited to guarantee deterministic $<200$ MB RSS per process across 1 GB RAM nodes.
+3. **Fail-Closed Dual-VPS Distribution**:
+   Network partitions, stale feeds, uncalibrated models, or killswitch activation immediately halt signal generation and transition existing orders to safe states.
 
 ---
 
-## 🗺️ সিস্টেমের মানচিত্র (System Topology)
+## 2. Distributed Architecture (Dual-VPS Topology)
+
+The system is distributed across two low-cost Ubuntu 22.04 LTS (1 GB RAM AMD/ARM) VPS instances connected over an encrypted, host-pinned AutoSSH tunnel.
 
 ```
-                 [ বহিরাগত এক্সচেঞ্জ ও ডেটা উৎস ]
-                Binance Futures  ·  CoinDCX Spot
-                               │
-            ┌──────────────────┴──────────────────┐
-            ▼                                     ▼
-   +--------------------+               +--------------------+
-   |   VPS A (Core)     |               |   VPS B (Gate)     |
-   | • P1: Binance Feed |               | • P7: Veto Engine  |
-   | • P2: CoinDCX Feed | === NATS ===> | • P8: Telegram Bot |
-   | • P3: Features Eng |  (Secure TLS) | • P9: SRE Watchdog |
-   | • P4: Strategist   |               | • A8: Trade Tracker|
-   | • P5: News Ingest  |               | • A0: Orchestrator |
-   +--------------------+               +--------------------+
-            │                                     │
-            └─────────────► [ TELEGRAM ] ◄────────┘
-                            (ট্রেডারের কাছে নিরাপদ বার্তা)
+                           [ EXTERNAL MARKET DATA ]
+                         Binance USDT-M  ·  CoinDCX INR
+                                       │
+        ┌──────────────────────────────┴──────────────────────────────┐
+        ▼                                                             ▼
+┌───────────────────────────────────────┐   AutoSSH Tunnel    ┌───────────────────────────────────────┐
+│          VPS-A: Alpha & Data          │  (Encrypted Loopback│           VPS-B: Risk & Gate          │
+│          Budget: 1024 MB RAM          │   127.0.0.1:4222)   │          Budget: 1024 MB RAM          │
+├───────────────────────────────────────┤                     ├───────────────────────────────────────┤
+│ • edge-nats (NATS 2.10 JetStream)     │◄═══════════════════►│ • nats-tunnel (AutoSSH port forward)  │
+│ • edge-ingest (WebSocket / REST L2)   │                     │ • edge-news (Macro & Regulatory RSS)  │
+│ • edge-features (1m/5m/1h/4h O(1) Bar)│                     │ • edge-veto (20 Hard/Soft Gates)      │
+│ • edge-strategist (S1-S4 Alpha Edges) │                     │ • edge-tracker (P&L Ledger & State)   │
+│                                       │                     │ • edge-tg (Telegram Command Bot)      │
+│                                       │                     │ • edge-watchdog (SRE Heartbeat)       │
+└───────────────────────────────────────┘                     └───────────────────────────────────────┘
+                                                                              │
+                                                                              ▼
+                                                                  [ AUTHORIZED TELEGRAM ]
+                                                               (Human-in-the-Loop Confirmation)
 ```
+
+### The 9 Canonical Systemd Services
+There is **no phantom orchestrator (zero fake A0)**. Exactly 9 canonical processes run the system:
+
+| Service | Node | Description |
+| :--- | :--- | :--- |
+| **`edge-nats`** | VPS-A | High-throughput, low-latency event broker with 64 MB JetStream buffer. |
+| **`edge-ingest`** | VPS-A | Multi-venue market data feed (agg trades, L2 depth, funding, mark price, open interest). |
+| **`edge-features`** | VPS-A | Memory-bounded `Ring` bar engine producing rolling ATR, VWAP, Bollinger, and volume metrics. |
+| **`edge-strategist`**| VPS-A | Quantitative alpha generation (S1 Basis, S2 Sweep, S3 Coil, S4 Positioning). |
+| **`nats-tunnel`** | VPS-B | Systemd AutoSSH service forwarding VPS-A's `127.0.0.1:4222` to VPS-B's loopback. |
+| **`edge-news`** | VPS-B | Adverse news and high-impact macroeconomic event scraper with regex filtering. |
+| **`edge-veto`** | VPS-B | 20 hard/soft risk filters, isotonic calibrator, and capital-safe sizing clamp ($\le 2\%$). |
+| **`edge-tracker`** | VPS-B | SQLite P&L ledger, trade lifecycle manager (`PENDING` $\to$ `ACTIVE` $\to$ `CLOSED`), and trailing SL. |
+| **`edge-tg`** | VPS-B | Secure Telegram interface providing trade notifications and interactive controls. |
+| **`edge-watchdog`**| VPS-B | SRE sentry enforcing 85% RSS memory breakers, heartbeats, and killswitch latching. |
 
 ---
 
-## 🚀 দ্রুত শুরু করার নির্দেশিকা (Quickstart Guide)
+## 3. Quantitative Strategies & Alpha Edges
 
-### ১. পূর্বশর্ত (Prerequisites)
-- **অপারেটিং সিস্টেম:** Ubuntu 22.04 LTS (Oracle Cloud ARM64 / x86_64) অথবা Windows 10/11
-- **পাইথন সংস্করণ:** Python 3.11+
-- **বার্তা আদান-প্রদান:** NATS Server (Core NATS + JetStream)
-- **ডাটাবেস:** SQLite 3 (WAL মোডে কনফিগার করা)
+The Strategist evaluates candidate setups across 4 primary structural market strategies:
 
-### ২. ডিপেন্ডেন্সি ইন্সটলেশন (Installation)
+1. **S1 Basis Dislocation (`s1_basis`)**:
+   Monitors divergence between CoinDCX INR synthetic USDT price and Binance USDT-M perpetual mark price. Requires 5-bar minimum warmup and dynamic confidence scaling based on funding rate symmetry.
+2. **S2 Liquidity Sweep (`s2_sweep`)**:
+   Identifies stop-run sweeps of key support/resistance levels followed by high-displacement reclaims ($body \ge 1.5 \times ATR$) and fair value gap (FVG) retests. Features fully symmetric Long and Short branches.
+3. **S3 Volatility Coil Release (`s3_coil`)**:
+   Detects prolonged volatility compression ($bandwidth \le 0.08$ or 200-bar percentile rank $\le 0.35$) followed by directional expansion breakouts across Donchian boundaries.
+4. **S4 Structural Positioning (`s4_positioning`)**:
+   Quantifies institutional inventory imbalances through open interest quadrant shifts, dimensionless liquidation cascade intensity, and funding rate exhaustion.
+
+---
+
+## 4. Institutional Risk & Sizing Controls
+
+- **Hard Capital Ceiling**: Risk is strictly capped at $\le 2.0\%$ of equity ($notional \times d\_sl \le 0.02 \times equity \times (1 + 10^{-9})$).
+- **Maintenance Margin Liquidation Buffer**: Liquidation distance is calculated accurately for leverage $L$: $d\_liq = entry \times \max(0.005, (1/L) - 0.005)$.
+- **Indian VDA Tax & TDS Accounting**: 1% TDS deducted at source is tracked as a balance sheet receivable rather than an unrecoverable expense. Net trading gains are modeled with flat 30% tax (plus 4% cess = 31.2%) without cross-trade loss offset.
+- **Isotonic Calibration**: Pure NumPy Pool Adjacent Violators Algorithm (PAVA) calibrates raw composite scores into true empirical win probabilities, evaluated with Brier score and log-loss metrics.
+
+---
+
+## 5. Configuration Reference (`.env`)
+
+Every node is configured via `/opt/edge/.env` with strict `chmod 600` permissions:
+
+| Environment Variable | Default | Purpose / Allowed Values |
+| :--- | :--- | :--- |
+| `EDGE_ENV` | `paper` | Environment stage: `production`, `paper`, or `test`. |
+| `EDGE_NODE_ID` | `VPS-A` | Host identity: `VPS-A` or `VPS-B`. |
+| `EDGE_CONFIG_PATH` | `/opt/edge/config/edge.yaml` | Absolute path to core YAML configuration. |
+| `NATS_URL` | `nats://127.0.0.1:4222` | Core NATS connection URL (always loopback). |
+| `VPS_A_IP` | `192.0.2.1` | Public IP of VPS-A (used by VPS-B AutoSSH tunnel). |
+| `EDGE_EQUITY_INR` | `500000.0` | Portfolio base capital in INR. |
+| `EDGE_MAX_RISK_PCT`| `0.02` | Hard maximum risk per trade (strictly $\le 0.02$). |
+| `EDGE_DB_PATH` | `/var/lib/edge/edge.db` | Central SQLite database path (WAL mode enforced). |
+| `TELEGRAM_ENABLED` | `false` | Enable/disable Telegram bridge on VPS-B. |
+| `TELEGRAM_BOT_TOKEN`| *Empty* | Telegram Bot API token from `@BotFather`. |
+| `TELEGRAM_CHAT_ID` | *Empty* | Destination channel/group ID for trade cards. |
+| `TELEGRAM_ADMIN_CHAT_IDS` | *Empty* | Comma-separated user IDs authorized for admin commands. |
+
+---
+
+## 6. Verification & Quality Gates
+
+The codebase is protected by the **Iron Cage Verification Gate** (`verify.py`), enforcing:
+- **AST Security**: Zero forbidden imports (`pandas`), zero hardcoded credentials, zero blocking sync loops.
+- **Code Hygiene**: Strict `ruff check` and formatting compliance.
+- **Static Type Safety**: Full `basedpyright` type inspection.
+- **Deterministic Pytest Suite**: All tests run under strict `pytest -W error` (treating warnings as fatal defects).
+
 ```bash
-# রিপোজিটরি ক্লোন করুন
-git clone https://github.com/your-repo/edge-inr-proprietary.git
-cd edge-inr-proprietary
-
-# ভার্চুয়াল এনভায়রনমেন্ট তৈরি ও সক্রিয় করুন
-python -m venv .venv
-# উইন্ডোজের জন্য:
-.venv\Scripts\activate
-# লিনাক্সের জন্য:
-source .venv/bin/activate
-
-# প্রয়োজনীয় প্যাকেজসমূহ ইন্সটল করুন
-pip install -r requirements.txt
+# Run the complete Iron Cage verification suite
+python verify.py
 ```
 
-### ৩. কনফিগারেশন সেটআপ (Environment Setup)
-`.env.example` ফাইলটি কপি করে `.env` তৈরি করুন এবং প্রয়োজনীয় তথ্য দিন:
-```bash
-cp .env.example .env
-```
-`.env` ফাইলের মূল কনফিগারেশন:
-```ini
-EDGE_ENV=production
-NATS_URL=nats://127.0.0.1:4222
-TG_BOT_TOKEN=আপনার_টেলিগ্রাম_বট_টোকেন
-TG_CHAT_ID=আপনার_টেলিগ্রাম_চ্যানেল_আইডি
-TG_ADMIN_CHAT_IDS=আপনার_ইউজার_আইডি
-MAX_RISK_PCT=0.02
-DEFAULT_EQUITY_INR=500000.0
-```
-
-### ৪. টেস্ট সুইট যাচাইকরণ (Running Tests)
-যেকোনো ফাইল পরিবর্তনের পর সমগ্র টেস্ট সুইট রান করে নিশ্চিত করুন:
-```bash
-python -m pytest tests/ -v
-```
-*(সবগুলো টেস্ট—৭৬টির মধ্যে ৭৬টি—সবুজ টিক এবং PASSED হওয়া বাধ্যতামূলক।)*
+### Measured Test Coverage
+As of Phase 5 remediation, **126 out of 126 tests** pass deterministically with zero warnings:
+- `tests/test_audit_remediation.py`: Core architecture, process invariants, and mock-free state.
+- `tests/test_gate_a_pipeline.py`: Ring buffer deduplication, L2 depth, CoinDCX REST candles, instrument registry.
+- `tests/test_gate_b_pipeline.py`: PnL ledger, risk multipliers, hypothesis capital invariance, Telegram HTML cards.
+- `tests/test_gate_c_pipeline.py`: Memory breakers, RSS tracking, fail-closed GateContext, JetStream consumers.
+- `tests/test_gate_d_pipeline.py`: PAVA calibration, Brier score, S2/S3 symmetry, backtester tax & DSR math.
 
 ---
 
-## 📚 বিস্তারিত বাংলা নথিপত্র (Table of Contents)
+## 7. Documentation Index
 
-সিস্টেমের প্রতিটি অংশ পুঙ্খানুপুঙ্খভাবে বোঝার জন্য নিম্নের বাংলা গাইডগুলো পড়ুন:
-
-1. [**০১. সিস্টেম আর্কিটেকচার (System Architecture)**](docs/01_Architecture.md) — দুটি সার্ভারের দুর্গের উপমা, NATS বাস এবং মেমরি সুরক্ষা।
-2. [**০২. কগনিটিভ এজেন্টস গাইড (Agents Guide)**](docs/02_Agents_Guide.md) — A0 থেকে A9 পর্যন্ত ১০টি এজেন্টের সুনির্দিষ্ট দায়িত্ব ও সমন্বয়।
-3. [**০৩. ট্রেডিং স্ট্র্যাটেজি (Trading Strategies)**](docs/03_Trading_Strategies.md) — S1 (Basis-Snap), S2 (Sweep-Fail), S3 (Coil-Release) এবং S4 (Posn-Fade)-এর বিস্তারিত গণিত।
-4. [**০৪. কোয়ান্ট এজেস (Quant Edges)**](docs/04_Quant_Edges.md) — I1 থেকে I14 পর্যন্ত ১৪টি মাইক্রোস্ট্রাকচার এজের বিশ্লেষণ।
-5. [**০৫. ভিটো ইঞ্জিন ও গেটসমূহ (Veto Engine & Gates)**](docs/05_Veto_Engine.md) — ২০টি হার্ড গেট (G01-G20) এবং ৬টি সফট ডিগ্রেডারের কার্যপ্রণালী।
-6. [**০৬. ট্রেড ট্র্যাকার ও স্টেট মেশিন (Trade Tracker)**](docs/06_Trade_Tracker.md) — ACTIVE, TP1, TP2, Breakeven এবং Stop Loss স্টেট মেশিনের নির্ভুল ট্র্যাকিং।
-7. [**০৭. গণিত, রিস্ক ও ট্যাক্স ড্র্যাগ (Math & Risk)**](docs/07_Math_And_Risk.md) — কেলি ফর্মুলা, ৩০% ভারতীয় ট্যাক্স ও ১% টিডিএস (TDS) ড্র্যাগ ক্যালকুলেশন।
-8. [**০৮. টেলিগ্রাম ইন্টারফেস ও বট (Telegram Guide)**](docs/08_Telegram_Guide.md) — টেলিগ্রাম কমান্ড রেফারেন্স, সিগন্যাল গ্রহণ ও ম্যানুয়াল এক্সিকিউশন।
-9. [**০৯. সমস্যা সমাধান ও জরুরী প্রোটোকল (Troubleshooting)**](docs/09_Troubleshooting.md) — হার্টবিট ফেইলিওর, কিলসুইচ এবং ইমার্জেন্সি লিকুইডেশন সমাধান।
-
----
-
-## 🛡️ সুরক্ষা এবং আইনি ঘোষণা (Disclaimer & License)
-
-- **মালিকানাধীন সফটওয়্যার (Proprietary Software):** এই কোডবেস এবং অ্যালগরিদম ব্যক্তিগত ও বাণিজ্যিক ব্যবহারের জন্য সংরক্ষিত।
-- **ঝুঁকি সংক্রান্ত সতর্কতা:** ক্রিপ্টোকারেন্সি এবং ডেরিভেটিভস ট্রেডিং উচ্চ আর্থিক ঝুঁকিপূর্ণ। সিস্টেমটি প্রাতিষ্ঠানিক ঝুঁকি ব্যবস্থাপনার অংশ হিসেবে কাজ করে, তবে অতীতের পারফরম্যান্স ভবিষ্যতের মুনাফার নিশ্চয়তা দেয় না।
+- [Architecture Specification](docs/ARCHITECTURE.md): Detailed 9-service design, data flow diagrams, and JetStream subjects.
+- [Dual-VPS Deployment Guide](docs/VPS_DEPLOY_GUIDE.md): Copy-paste provisioning, AutoSSH tunnel setup, and 1-block update scripts.
+- [Operations Runbook](docs/RUNBOOK.md): Telegram command reference, emergency killswitch, and SQLite maintenance.
+- [Data Dictionary](docs/DATA_DICTIONARY.md): `msgspec` schema definitions, SQLite table schemas, and event contracts.
