@@ -29,7 +29,6 @@ from edge.bus.schemas import (
     OrderFill,
     TrackerEvent,
     VetoDecision,
-    encode,
 )
 from edge.bus.subjects import (
     SUBJECT_CMD_KILLSWITCH,
@@ -503,7 +502,7 @@ class TelegramBridge:
             if self.bus is not None:
                 try:
                     kill = Kill(state=True, reason="manual_telegram_pause", actor=str(user_id), ts=now_ms)
-                    await self.bus.publish(SUBJECT_CMD_KILLSWITCH, encode(kill))
+                    await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
                 except Exception as e:
                     logger.warning(f"[TG_BRIDGE] Failed to publish killswitch: {e}")
 
@@ -525,7 +524,7 @@ class TelegramBridge:
             if self.bus is not None:
                 try:
                     kill = Kill(state=False, reason="manual_telegram_resume", actor=str(user_id), ts=now_ms)
-                    await self.bus.publish(SUBJECT_CMD_KILLSWITCH, encode(kill))
+                    await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
                 except Exception as e:
                     logger.warning(f"[TG_BRIDGE] Failed to publish resume killswitch: {e}")
 
@@ -547,7 +546,7 @@ class TelegramBridge:
             if self.bus is not None:
                 try:
                     kill = Kill(state=True, reason="emergency_telegram_liquidate", actor=str(user_id), ts=now_ms)
-                    await self.bus.publish(SUBJECT_CMD_KILLSWITCH, encode(kill))
+                    await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
                 except Exception as e:
                     logger.warning(f"[TG_BRIDGE] Failed to publish emergency killswitch: {e}")
 
@@ -632,7 +631,7 @@ class TelegramBridge:
             if self.bus is not None:
                 try:
                     ack = JournalAck(sig_id=sig_id, action="CONFIRM", price=0.0, ts=now_ms)
-                    await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                    await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                 except Exception as e:
                     logger.warning(f"[TG_BRIDGE] Failed to publish confirm ack: {e}")
 
@@ -690,9 +689,9 @@ class TelegramBridge:
                             reason="telegram_manual_fill",
                             ts=now_ms,
                         )
-                        await self.bus.publish(SUBJECT_EXECUTION_FILL, encode(fill_event))
+                        await self.bus.publish(SUBJECT_EXECUTION_FILL, fill_event)
                         ack = JournalAck(sig_id=sig_id, action="FILL", price=px, qty=1.0, ts=now_ms)
-                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Failed to publish fill/ack event: {bus_err}")
 
@@ -739,7 +738,7 @@ class TelegramBridge:
                 if self.bus is not None:
                     try:
                         ack = JournalAck(sig_id=sig_id, action="SL", price=px, qty=1.0, ts=now_ms)
-                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Failed to publish sl ack: {bus_err}")
 
@@ -793,7 +792,7 @@ class TelegramBridge:
                     try:
                         stage = int(target_num) if str(target_num).isdigit() else 1
                         ack = JournalAck(sig_id=sig_id, action=f"TP{target_num}", price=px, qty=qty_fraction, tp_stage=stage, ts=now_ms)
-                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Failed to publish tp ack: {bus_err}")
 
@@ -818,7 +817,7 @@ class TelegramBridge:
             if self.bus is not None:
                 try:
                     ack = JournalAck(sig_id=sig_id, action="CANCEL", price=0.0, ts=now_ms)
-                    await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                    await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                 except Exception as bus_err:
                     logger.warning(f"[TG_BRIDGE] Failed to publish cancel ack: {bus_err}")
 
@@ -1135,9 +1134,9 @@ class TelegramBridge:
                             reason="telegram_button_fill",
                             ts=now_ms,
                         )
-                        await self.bus.publish(SUBJECT_EXECUTION_FILL, encode(fill_event))
+                        await self.bus.publish(SUBJECT_EXECUTION_FILL, fill_event)
                         ack = JournalAck(sig_id=sig_id, action="FILL", price=px_f, qty=1.0, ts=now_ms)
-                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Button fill NATS publish failed: {bus_err}")
 
@@ -1157,7 +1156,7 @@ class TelegramBridge:
                 if self.bus is not None:
                     try:
                         ack = JournalAck(sig_id=sig_id, action="CANCEL", price=0.0, ts=now_ms)
-                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Button cancel NATS publish failed: {bus_err}")
 
@@ -1174,7 +1173,7 @@ class TelegramBridge:
                 if self.bus is not None:
                     try:
                         ack = JournalAck(sig_id=sig_id, action="CLOSE", price=0.0, ts=now_ms)
-                        await self.bus.publish(SUBJECT_JOURNAL_ACK, encode(ack))
+                        await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Button close NATS publish failed: {bus_err}")
 

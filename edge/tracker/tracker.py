@@ -21,7 +21,7 @@ from typing import Any
 import structlog
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import TrackerEvent, encode
+from edge.bus.schemas import TrackerEvent
 from edge.bus.subjects import SUBJECT_TRACKER_EVENT
 from edge.mcp.ccxt_client import MCPCCXTClient
 from edge.store.db import Database
@@ -295,7 +295,7 @@ class TradeTracker:
 
                     if self.nats is not None:
                         try:
-                            await self.nats.publish(SUBJECT_TRACKER_EVENT, encode(evt))
+                            await self.nats.publish(SUBJECT_TRACKER_EVENT, evt)
                         except Exception as nats_err:
                             logger.warning("failed_to_publish_tracker_event", error=str(nats_err))
 

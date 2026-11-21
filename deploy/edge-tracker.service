@@ -4,6 +4,8 @@ After=network-online.target edge-veto.service
 Wants=network-online.target
 Requires=nats-tunnel.service
 After=nats-tunnel.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 User=trader
@@ -17,8 +19,6 @@ ExecStartPre=/opt/edge/.venv/bin/python -c "import edge.tracker.main"
 ExecStart=/opt/edge/.venv/bin/python -u -m edge.tracker.main
 Restart=always
 RestartSec=5
-StartLimitIntervalSec=300
-StartLimitBurst=5
 Nice=5
 MemoryHigh=135M
 MemoryMax=160M

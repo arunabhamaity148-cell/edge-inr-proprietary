@@ -4,6 +4,8 @@ After=network-online.target
 After=edge-nats.service
 Requires=edge-nats.service
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 User=trader
@@ -14,8 +16,6 @@ Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
 ExecStart=/opt/edge/.venv/bin/python -u -m edge.ingest.main
 Restart=always
 RestartSec=5
-StartLimitIntervalSec=300
-StartLimitBurst=5
 Nice=5
 MemoryHigh=220M
 MemoryMax=250M

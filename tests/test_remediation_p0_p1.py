@@ -103,7 +103,7 @@ async def test_task1_tracker_main_registration_and_systemd(tmp_path):
     svc_file = Path("deploy/edge-tracker.service")
     assert svc_file.exists()
     content = svc_file.read_text(encoding="utf-8")
-    assert "MemoryMax=100M" in content
+    assert "MemoryMax=160M" in content
     assert "edge.tracker.main" in content
 
 

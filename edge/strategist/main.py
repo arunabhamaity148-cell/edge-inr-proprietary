@@ -69,6 +69,7 @@ from edge.features.sniper_edges import (
     evaluate_i11_seasonality,
     evaluate_i14_adl_tilt,
 )
+from edge.ingest.backfill import bootstrap_klines
 from edge.risk.sizing import RiskManager
 from edge.store.ring import Ring
 from edge.strategies import (
@@ -143,6 +144,12 @@ class StrategistService:
         self.paused: bool = False
         self.size_override_multiplier: float = 1.0
 
+        # Startup bootstrap & live WS seam buffer
+        self._bootstrapping: bool = False
+        self._pending_live_bars: list[Bar] = []
+        self._last_backfilled_close_ts: dict[tuple[str, str, str], int] = {}
+        self._last_s1_warn_ts: dict[str, float] = {}
+
         self._last_event_ts = time.time()
 
     def get_features(
@@ -207,7 +214,7 @@ class StrategistService:
 
     def _get_bar_ring(self, key: str) -> Ring:
         if key not in self._bar_rings:
-            self._bar_rings[key] = Ring(cols=6, cap=200)
+            self._bar_rings[key] = Ring(cols=6, cap=500)
         return self._bar_rings[key]
 
     def _get_premium_ring(self, norm: str) -> Ring:
@@ -283,6 +290,23 @@ class StrategistService:
         except Exception as e:
             logger.debug(f"[STRATEGIST] Mark decode error: {e}")
 
+    async def _process_bar(self, bar: Bar, silent_mode: bool = False) -> None:
+        """Push closed bar into ring and evaluate S1-S4 scanners if not in silent mode."""
+        norm = _norm_sym(bar.symbol, venue=bar.venue)
+        key = f"{norm}:{bar.timeframe}"
+        ring = self._get_bar_ring(key)
+
+        if not ring.push_bar(bar):
+            return
+
+        # Strict silent warm-up mode: zero scanner evaluation, zero candidate emissions
+        if silent_mode:
+            return
+
+        # Evaluate strategies on 15m or 1h bar closures
+        if bar.timeframe in ("15m", "1h"):
+            await self._evaluate_scanners(bar, norm)
+
     async def on_bar_msg(self, raw_bytes: bytes) -> None:
         """On closed bar, update history and evaluate S1-S4 scanners."""
         try:
@@ -296,34 +320,100 @@ class StrategistService:
             if not bar.is_closed:
                 return
 
-            norm = _norm_sym(bar.symbol, venue=bar.venue)
-            key = f"{norm}:{bar.timeframe}"
-            ring = self._get_bar_ring(key)
-
-            if not ring.push_bar(bar):
+            if self._bootstrapping:
+                self._pending_live_bars.append(bar)
                 return
 
-            # Evaluate strategies on 15m or 1h bar closures
-            if bar.timeframe in ("15m", "1h"):
-                await self._evaluate_scanners(bar, norm)
+            await self._process_bar(bar, silent_mode=False)
 
         except Exception as exc:
             logger.error(f"[STRATEGIST] Error in bar processing: {exc}", exc_info=True)
+
+    async def bootstrap_and_replay(
+        self,
+        symbols: list[str],
+        timeframes: list[str] | None = None,
+        base_url: str = "https://fapi.binance.com",
+        env: str = "paper",
+        force_fetch: bool = False,
+    ) -> None:
+        """Fetch 5-TF REST klines, silently warm up rings, and drain seam buffer."""
+        self._bootstrapping = True
+        try:
+            backfilled = await bootstrap_klines(
+                symbols=symbols,
+                timeframes=timeframes,
+                base_url=base_url,
+                env=env,
+                force_fetch=force_fetch,
+            )
+
+            # Replay backfilled bars chronologically into rings in strict silent mode
+            # Zero scanner evaluation, zero candidate emissions
+            for (_sym, _tf), bars in backfilled.items():
+                for bar in bars:
+                    norm = _norm_sym(bar.symbol, venue=bar.venue)
+                    seam_key = (bar.venue, norm, bar.timeframe)
+                    self._last_backfilled_close_ts[seam_key] = max(
+                        self._last_backfilled_close_ts.get(seam_key, 0),
+                        bar.close_ts,
+                    )
+                    await self._process_bar(bar, silent_mode=True)
+
+            # Drain seam buffer strictly for bars newer than last backfilled close_ts
+            drained_count = 0
+            for bar in self._pending_live_bars:
+                norm = _norm_sym(bar.symbol, venue=bar.venue)
+                seam_key = (bar.venue, norm, bar.timeframe)
+                last_ts = self._last_backfilled_close_ts.get(seam_key, 0)
+                if bar.close_ts > last_ts:
+                    await self._process_bar(bar, silent_mode=False)
+                    drained_count += 1
+
+            logger.info(
+                f"[STRATEGIST] Seam buffer drained: {drained_count} bars processed, "
+                f"{len(self._pending_live_bars) - drained_count} stale/duplicate bars dropped."
+            )
+            self._pending_live_bars.clear()
+        finally:
+            self._bootstrapping = False
 
     async def _evaluate_scanners(self, bar: Bar, norm_sym: str) -> None:
         ring_15m = self._get_bar_ring(f"{norm_sym}:15m")
         ring_1h = self._get_bar_ring(f"{norm_sym}:1h")
 
-        feat = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
-        if not feat:
-            feat = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
-        trend = feat.trend_state if feat else "CHOP"
-        vol = feat.vol_state if feat else "VOL_MED"
+        feat_4h = self.get_features(norm_sym, timeframe="4h", venue=bar.venue)
+        feat_bar = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
+        feat_1h = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
+        feat = feat_bar or feat_1h or feat_4h
+
+        # 4H is master macro regime: resolve trend and vol from 4h first, then bar/1h, then fallback
+        trend = (
+            feat_4h.trend_state if feat_4h
+            else (feat_bar.trend_state if feat_bar
+            else (feat_1h.trend_state if feat_1h else "CHOP"))
+        )
+        vol = (
+            feat_4h.vol_state if feat_4h
+            else (feat_bar.vol_state if feat_bar
+            else (feat_1h.vol_state if feat_1h else "VOL_MED"))
+        )
+        ema50 = (
+            feat_4h.ema_50 if feat_4h
+            else (feat_bar.ema_50 if feat_bar
+            else (feat_1h.ema_50 if feat_1h else bar.close))
+        )
+        ema200 = (
+            feat_4h.ema_200 if feat_4h
+            else (feat_bar.ema_200 if feat_bar
+            else (feat_1h.ema_200 if feat_1h else bar.close))
+        )
+
         regime = RegimeState(
             trend=trend,
             vol=vol,
-            ema50=feat.ema_50 if feat else bar.close,
-            ema200=feat.ema_200 if feat else bar.close,
+            ema50=ema50,
+            ema200=ema200,
             slope=0.0,
             rvol_percentile=0.5,
         )
@@ -344,40 +434,54 @@ class StrategistService:
         # ---------------- S1: BASIS SNAP (1h) ----------------
         if len(tail_1h) >= 20:
             coindcx_mid = self._latest_price.get(f"coindcx:{norm_sym}", self._latest_price.get(norm_sym, bar.close))
-            usdt_inr_mid = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr"))
-            if not usdt_inr_mid:
-                if self.config.env != "test" and "pytest" not in sys.modules:
-                    raise ValueError("Missing USDT/INR live FX rate in price cache")
-                usdt_inr_mid = 90.0
             binance_mid = self._latest_price.get(f"binance:{norm_sym}", self._latest_price.get("btcusdt", bar.close))
+            usdt_inr_mid = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr"))
 
-            prem_ring = self._get_premium_ring(norm_sym)
-            if coindcx_mid > 0 and binance_mid > 0:
-                # Direct USDT-M basis comparison between CoinDCX and Binance Futures
-                if coindcx_mid > binance_mid * 5.0 and usdt_inr_mid > 1.0:
-                    fair_val = binance_mid * usdt_inr_mid
-                else:
-                    fair_val = binance_mid
-                curr_prem = (coindcx_mid / fair_val) - 1.0
-                prem_ring.push(np.array([curr_prem], dtype=np.float32))
+            skip_s1 = False
+            is_inr_quote = coindcx_mid > binance_mid * 5.0
+            if is_inr_quote:
+                if not usdt_inr_mid:
+                    if self.config.env != "test" and "pytest" not in sys.modules:
+                        now = time.time()
+                        last_warn = self._last_s1_warn_ts.get(norm_sym, 0.0)
+                        if now - last_warn > 60.0:
+                            self._last_s1_warn_ts[norm_sym] = now
+                            logger.warning(
+                                f"[STRATEGIST] Skipping S1 for {norm_sym}: Missing USDT/INR live FX rate in price cache"
+                            )
+                        skip_s1 = True
+                    else:
+                        usdt_inr_mid = 90.0
 
-            prem_hist = prem_ring.tail(prem_ring.n).flatten() if prem_ring.n >= 5 else np.array([-0.01, 0.0, 0.01], dtype=np.float32)
+            if not skip_s1:
+                effective_fx = usdt_inr_mid if (usdt_inr_mid and usdt_inr_mid > 0) else 90.0
+                prem_ring = self._get_premium_ring(norm_sym)
+                if coindcx_mid > 0 and binance_mid > 0:
+                    # Direct USDT-M basis comparison between CoinDCX and Binance Futures
+                    if is_inr_quote and effective_fx > 1.0:
+                        fair_val = binance_mid * effective_fx
+                    else:
+                        fair_val = binance_mid
+                    curr_prem = (coindcx_mid / fair_val) - 1.0
+                    prem_ring.push(np.array([curr_prem], dtype=np.float32))
 
-            c1 = BasisSnapScanner.evaluate(
-                pair=bar.symbol,
-                coindcx_mid=coindcx_mid,
-                binance_mid=binance_mid,
-                usdt_inr_mid=usdt_inr_mid,
-                premium_history=prem_hist,
-                highs_1h=tail_1h[:, 2],
-                lows_1h=tail_1h[:, 3],
-                closes_1h=tail_1h[:, 4],
-                regime=regime,
-                is_dead_zone=False,
-            )
-            if c1:
-                logger.info(f"[DEBUG] Candidate generated: {c1.pair} - {c1.strat}")
-                candidates.append(c1)
+                prem_hist = prem_ring.tail(prem_ring.n).flatten() if prem_ring.n >= 5 else np.array([-0.01, 0.0, 0.01], dtype=np.float32)
+
+                c1 = BasisSnapScanner.evaluate(
+                    pair=bar.symbol,
+                    coindcx_mid=coindcx_mid,
+                    binance_mid=binance_mid,
+                    usdt_inr_mid=effective_fx,
+                    premium_history=prem_hist,
+                    highs_1h=tail_1h[:, 2],
+                    lows_1h=tail_1h[:, 3],
+                    closes_1h=tail_1h[:, 4],
+                    regime=regime,
+                    is_dead_zone=False,
+                )
+                if c1:
+                    logger.info(f"[DEBUG] Candidate generated: {c1.pair} - {c1.strat}")
+                    candidates.append(c1)
 
         # ---------------- S2: SWEEP FAIL (15m) ----------------
         if len(tail_15m) >= 30:
@@ -968,7 +1072,8 @@ async def main() -> None:
 
     svc = StrategistService(bus, cfg)
 
-    # Subscribe to canonical closed bars, features, funding, mark, OI, and ticks (R3, P0-02)
+    # 1. Subscribe to canonical closed bars FIRST with seam buffer active
+    svc._bootstrapping = True
     await bus.subscribe("v2.bar.>", svc.on_bar_msg)
     await bus.subscribe("v2.feature.>", svc.on_feature_msg)
     await bus.subscribe("v2.funding.>", svc.on_funding_msg)
@@ -977,6 +1082,20 @@ async def main() -> None:
     await bus.subscribe("v2.tick.>", svc.on_tick_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
     await bus.subscribe(SUBJECT_CMD_RISK_OVERRIDE, svc.on_risk_override_msg)
+
+    # 2. Run 5-TF REST bootstrap & silent replay (zero scanner execution)
+    binance_symbols = (
+        cfg.binance.symbols
+        if (hasattr(cfg.binance, "symbols") and cfg.binance.symbols)
+        else ["BTCUSDT", "ETHUSDT"]
+    )
+    await svc.bootstrap_and_replay(
+        symbols=binance_symbols,
+        timeframes=cfg.binance.timeframes,
+        base_url=cfg.binance.fapi_url,
+        env=cfg.env,
+    )
+    logger.info("[STRATEGIST] Bootstrap and seam sync complete. Live mode active.")
 
     try:
         from edge.store.db import Database
