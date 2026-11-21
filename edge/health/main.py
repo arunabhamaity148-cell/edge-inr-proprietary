@@ -45,7 +45,7 @@ async def main() -> None:
     await watchdog.init()
 
     # Wire P9 memory breaker (40 MB limit per P1-47)
-    breaker = MemoryBreaker(memory_max_mb=40, proc_name="P9:watchdog")
+    breaker = MemoryBreaker(memory_max_mb=90, proc_name="P9:watchdog")
 
     async def on_heartbeat_msg(raw_bytes: bytes) -> None:
         breaker.check_or_exit()

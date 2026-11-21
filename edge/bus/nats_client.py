@@ -179,7 +179,7 @@ class AsyncNatsBus:
     async def publish(self, subject: str, message: msgspec.Struct) -> None:
         """Serialize and publish an EDGE msgspec Struct to NATS or in-memory bus."""
         meta: SubjectMeta | None = get_subject_meta(subject)
-        payload = encode(message)
+        payload = bytes(message) if isinstance(message, (bytes, bytearray)) else encode(message)
 
         # Live NATS connection path
         if self.nc and self.nc.is_connected:

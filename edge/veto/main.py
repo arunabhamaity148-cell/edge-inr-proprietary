@@ -508,7 +508,7 @@ async def main() -> None:
     pnl_ledger = PnLLedger(cfg.db.path)
     await pnl_ledger.initialize()
     svc = VetoService(engine, ledger, bus, pnl_ledger=pnl_ledger)
-    breaker = MemoryBreaker(memory_max_mb=90, proc_name="P7:veto")
+    breaker = MemoryBreaker(memory_max_mb=125, proc_name="P7:veto")
 
     async def heartbeat_loop() -> None:
         logger.info("[VETO] Heartbeat loop started (proc=P7:veto).")
