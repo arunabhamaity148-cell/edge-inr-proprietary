@@ -289,25 +289,26 @@ class VetoService:
                     dead_agents.append(p)
         agent_heartbeat_dead = len(dead_agents) > 0
 
-        # 4. Open Interest 15m delta Z-score calculation
+        # 4. Open Interest 15m delta Z-score calculation (real 15m pct delta with 1.5% vol floor)
         oi_delta_15m_z = 0.0
         hist = self._oi_history.get(norm, [])
-        if len(hist) >= 2:
+        if len(hist) >= 2 and (hist[-1][0] - hist[0][0]) >= 300.0:
             cur_oi = hist[-1][1]
             cutoff_15m = now - 900.0
             past_samples = [oi for ts, oi in hist if ts <= cutoff_15m]
             ref_oi = past_samples[-1] if past_samples else hist[0][1]
-            delta_oi = cur_oi - ref_oi
-
-            all_ois = [oi for _, oi in hist]
-            if len(all_ois) >= 4:
-                std_oi = float(np.std(all_ois))
-                mean_oi = float(np.mean(all_ois))
-                if std_oi > 1e-4:
-                    oi_delta_15m_z = round((cur_oi - mean_oi) / std_oi, 2)
-            elif ref_oi > 0:
-                pct = (delta_oi / ref_oi) * 100.0
-                oi_delta_15m_z = round(pct / 2.0, 2)
+            if ref_oi > 0:
+                pct_15m = ((cur_oi - ref_oi) / ref_oi) * 100.0
+                pct_15m_hist: list[float] = []
+                j = 0
+                for i in range(len(hist) - 1):
+                    ts_i, oi_i = hist[i]
+                    while j + 1 < i and hist[j + 1][0] <= ts_i - 900.0:
+                        j += 1
+                    if ts_i - hist[j][0] >= 300.0 and hist[j][1] > 0:
+                        pct_15m_hist.append(((oi_i - hist[j][1]) / hist[j][1]) * 100.0)
+                rolling_std = float(np.std(pct_15m_hist)) if len(pct_15m_hist) >= 4 else 0.0
+                oi_delta_15m_z = round(pct_15m / max(1.5, rolling_std), 2)
 
         last_tick = self._last_tick_ts.get(norm)
         if last_tick is None:

@@ -123,7 +123,11 @@ class VetoLedger:
                     for rule in decision.veto_reasons:
                         if "FINAL_SCORE_BELOW_THRESHOLD" in rule:
                             continue
-                        severity = "HARD" if any(rule.startswith(g) for g in ["G0", "G1", "G2", "VETO_"]) else "PENALTY"
+                        _pen = decision.penalties or {}
+                        _direct = [v for k, v in _pen.items() if rule == k or rule.startswith(k)]
+                        _gp = rule.split("_", 1)[0] + "_" if "_" in rule else rule
+                        _hard = rule.startswith(("VETO_", "SANITY_")) or (any(v >= 1.0 for v in _direct) if _direct else any(v >= 1.0 for k, v in _pen.items() if k.startswith(_gp)))
+                        severity = "HARD" if _hard else "PENALTY"
                         cand_pair = decision.candidate.pair if (decision.candidate and getattr(decision.candidate, "pair", None)) else ""
                         pair_prefix = f"[{cand_pair}] " if cand_pair else ""
                         await conn.execute(
@@ -214,7 +218,11 @@ class VetoLedger:
                     for rule in decision.veto_reasons:
                         if "FINAL_SCORE_BELOW_THRESHOLD" in rule:
                             continue
-                        severity = "HARD" if any(rule.startswith(g) for g in ["G0", "G1", "G2", "VETO_"]) else "PENALTY"
+                        _pen = decision.penalties or {}
+                        _direct = [v for k, v in _pen.items() if rule == k or rule.startswith(k)]
+                        _gp = rule.split("_", 1)[0] + "_" if "_" in rule else rule
+                        _hard = rule.startswith(("VETO_", "SANITY_")) or (any(v >= 1.0 for v in _direct) if _direct else any(v >= 1.0 for k, v in _pen.items() if k.startswith(_gp)))
+                        severity = "HARD" if _hard else "PENALTY"
                         cand_pair = decision.candidate.pair if (decision.candidate and getattr(decision.candidate, "pair", None)) else ""
                         pair_prefix = f"[{cand_pair}] " if cand_pair else ""
                         conn.execute(
