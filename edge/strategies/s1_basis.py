@@ -72,8 +72,14 @@ class BasisSnapScanner:
         sig_id = f"S1-{norm_pair}-{now_ms}"
         conf_raw = round(min(0.95, 0.76 + 0.05 * min(3.0, abs(premium_z))), 3)
 
-        # LONG TRIGGER: CoinDCX discount beyond -2.0 sigma + TREND_UP
-        if premium_z <= -2.0 and regime.trend == "TREND_UP":
+        # 1H momentum guard (avoid fading sharp >=1.2% breakout/dump candles) + min 10bps real basis
+        ret_1h = 0.0
+        if closes_1h is not None and len(closes_1h) >= 2 and float(closes_1h[-2]) > 0:
+            ret_1h = (float(closes_1h[-1]) - float(closes_1h[-2])) / float(closes_1h[-2])
+        min_real_basis = 0.0010
+
+        # LONG TRIGGER: CoinDCX discount in [-3.2, -2.0] sigma + TREND_UP (no self-invalidation or dump-catching)
+        if -3.2 <= premium_z <= -2.0 and abs(current_premium) >= min_real_basis and ret_1h > -0.012 and regime.trend == "TREND_UP":
             entry_lo = mid * 0.9985
             entry_hi = mid
             sl = mid - (1.5 * atr_1h)
@@ -109,14 +115,14 @@ class BasisSnapScanner:
                 sub_scores=sub_scores,
                 ttl_s=cls.TTL_S,
                 max_hold_h=cls.MAX_HOLD_H,
-                reason=f"Futures basis snap discount: premium_z={premium_z:.2f} <= -2.0 with 4H TREND_UP",
+                reason=f"Futures basis snap discount: premium_z={premium_z:.2f} (basis={current_premium*100:+.2f}%) with 4H TREND_UP",
                 inval=["premium_z < -3.2", "price adverse > 1.5x ATR"],
                 feature_vector=[premium_z, current_premium, atr_1h],
                 is_futures=True,
             )
 
-        # SHORT TRIGGER: CoinDCX premium beyond +2.0 sigma + TREND_DOWN
-        if premium_z >= 2.0 and regime.trend == "TREND_DOWN":
+        # SHORT TRIGGER: CoinDCX premium in [+2.0, +3.2] sigma + TREND_DOWN (no self-invalidation or pump-fading)
+        if 2.0 <= premium_z <= 3.2 and abs(current_premium) >= min_real_basis and ret_1h < 0.012 and regime.trend == "TREND_DOWN":
             entry_lo = mid
             entry_hi = mid * 1.0015
             sl = mid + (1.5 * atr_1h)
@@ -152,7 +158,7 @@ class BasisSnapScanner:
                 sub_scores=sub_scores,
                 ttl_s=cls.TTL_S,
                 max_hold_h=cls.MAX_HOLD_H,
-                reason=f"Futures basis snap premium: premium_z={premium_z:.2f} >= +2.0 with 4H TREND_DOWN",
+                reason=f"Futures basis snap premium: premium_z={premium_z:.2f} (basis={current_premium*100:+.2f}%) with 4H TREND_DOWN",
                 inval=["premium_z > 3.2", "price adverse > 1.5x ATR"],
                 feature_vector=[premium_z, current_premium, atr_1h],
                 is_futures=True,

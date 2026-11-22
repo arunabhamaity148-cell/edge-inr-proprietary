@@ -261,13 +261,14 @@ def construct_i13_targets(
         be_sl = entry - epsilon
 
     rr = tp2_r  # Max target R:R
+    _px_prec = 2 if entry >= 100 else (4 if entry >= 1 else 5)
     return {
         "valid": rr >= 1.8,
         "entry": entry,
         "sl": sl,
-        "tp1": round(tp1, 2),
-        "tp2": round(tp2, 2),
-        "be_sl": round(be_sl, 2),
+        "tp1": round(tp1, _px_prec),
+        "tp2": round(tp2, _px_prec),
+        "be_sl": round(be_sl, _px_prec),
         "risk_distance": round(risk_dist, 2),
         "rr": rr,
         "chandelier_distance": round(3.0 * atr_val, 2),
