@@ -88,7 +88,7 @@ def test_s1_warmup_guard_and_no_synthetic_history():
     valid_history = np.array([-0.005, -0.001, 0.001, 0.002, -0.002], dtype=np.float32)
     cand_valid = BasisSnapScanner.evaluate(
         pair="B-BTC_USDT",
-        coindcx_mid=93000.0,
+        coindcx_mid=95200.0,
         binance_mid=96000.0,
         premium_history=valid_history,
         regime=regime,

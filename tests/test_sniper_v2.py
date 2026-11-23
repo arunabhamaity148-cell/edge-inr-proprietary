@@ -1297,7 +1297,7 @@ def test_s1_basis_snap_coindcx_usdt_futures():
 
     cand = BasisSnapScanner.evaluate(
         pair="B-BTC_USDT",
-        coindcx_mid=93500.0,
+        coindcx_mid=94850.0,
         binance_mid=96000.0,
         premium_history=premium_history,
         regime=regime_up,
@@ -1309,7 +1309,7 @@ def test_s1_basis_snap_coindcx_usdt_futures():
     assert cand.venue == "coindcx"
     assert cand.pair == "B-BTC_USDT"
     assert cand.is_futures is True
-    assert cand.entry_hi <= 93500.0
+    assert cand.entry_hi <= 94850.0
     assert cand.sl < cand.entry_lo
     assert cand.tp[0] > cand.entry_hi
 

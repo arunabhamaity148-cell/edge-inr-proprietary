@@ -1,4 +1,3 @@
-import math
 """EDGE/INR Telegram Interface & Notification Bot.
 
 Blueprint §4.2, §4.3:
@@ -12,6 +11,7 @@ import asyncio
 import html
 import json
 import logging
+import math
 import sqlite3
 import time
 from pathlib import Path

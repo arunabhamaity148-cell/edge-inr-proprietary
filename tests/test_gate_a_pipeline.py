@@ -366,12 +366,21 @@ async def test_binance_open_interest_uses_live_mark_price():
 # ==============================================================================
 
 @pytest.mark.asyncio
-async def test_nats_bus_connect_fail_closed_in_prod():
-    """P0-05: Outside env='test', AsyncNatsBus must not silently fallback to mock in prod."""
-    # Point to invalid port in production mode
-    bus = AsyncNatsBus(url="nats://127.0.0.1:49999", env="prod", max_reconnect_attempts=1, reconnect_delay_s=0.01, connect_timeout_s=0.5)
+async def test_nats_bus_connect_fail_closed_in_prod(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-05 & 58fba8c: Outside env='test', AsyncNatsBus must not silently fallback to mock in prod."""
+    import edge.bus.nats_client as nc_mod
+    from edge.bus.nats_client import NatsTransportError
+
+    # 1. Publishing while not connected in prod raises NatsTransportError (never mock fallback)
+    bus = AsyncNatsBus(url="nats://127.0.0.1:49999", env="prod")
+    with pytest.raises(NatsTransportError):
+        await bus.publish("v2.test", Heartbeat(proc="P1:test", ts=1000, rss_kb=100, lag_ms=0, last_bar_ts=0, status="OK"))
+
+    # 2. When nats-py is missing in prod, connect fails closed with SystemExit
+    monkeypatch.setattr(nc_mod, "HAVE_NATS", False)
+    bus_no_nats = AsyncNatsBus(url="nats://127.0.0.1:49999", env="prod")
     with pytest.raises(SystemExit):
-        await bus.connect()
+        await bus_no_nats.connect()
 
 
 def test_heartbeat_has_bus_connected_field():

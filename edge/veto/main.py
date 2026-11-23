@@ -177,11 +177,12 @@ class VetoService:
             oi = decode(raw_bytes, OpenInterestEvent)
             norm = _norm_sym(oi.symbol)
             now = time.time()
+            evt_ts = (oi.ts / 1000.0) if getattr(oi, "ts", 0) > 0 else now
             self._latest_oi[norm] = oi.open_interest
             if norm not in self._oi_history:
                 self._oi_history[norm] = []
-            self._oi_history[norm].append((now, oi.open_interest))
-            cutoff = now - 7200.0
+            self._oi_history[norm].append((evt_ts, oi.open_interest))
+            cutoff = evt_ts - 7200.0
             self._oi_history[norm] = [item for item in self._oi_history[norm] if item[0] >= cutoff]
             self._last_event_ts = now
         except Exception as e:

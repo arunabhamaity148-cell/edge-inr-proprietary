@@ -65,7 +65,7 @@ class PnLLedger:
         self.current_month = now_dt.strftime("%Y-%m")
 
     @classmethod
-    def from_config(cls, cfg: Any) -> "PnLLedger":
+    def from_config(cls, cfg: Any) -> PnLLedger:
         """Build PnLLedger using live RiskConfig limits and INR->USD equity."""
         risk = getattr(cfg, "risk", None)
         daily = float(getattr(risk, "daily_loss_limit_pct", getattr(risk, "daily_loss_cap_pct", getattr(risk, "max_daily_loss_pct", 0.03))) or 0.03)

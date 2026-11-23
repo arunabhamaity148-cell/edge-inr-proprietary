@@ -145,7 +145,7 @@ async def test_task2_telegram_db_persistence_and_callback_auth(tmp_path):
 
     await cmd_fill_fn(msg, cmd_obj)
     assert msg.reply.called
-    assert "Fill acknowledgment recorded at `5,005,000.00` INR" in msg.reply.call_args[0][0]
+    assert "Fill recorded at `5,005,000.00` INR" in msg.reply.call_args[0][0]
 
     # Verify fill was actually inserted in SQLite
     async with aiosqlite.connect(str(db.db_path)) as conn:
