@@ -566,7 +566,7 @@ class StrategistService:
                     candidates.append(c2)
 
         # ---------------- S3: COIL RELEASE (1h) ----------------
-        if len(tail_1h) >= 50:
+        if bar.timeframe == "1h" and len(tail_1h) >= 50:
             c3 = CoilReleaseScanner.evaluate(
                 pair=bar.symbol,
                 highs_1h=tail_1h[:, 2],
@@ -582,7 +582,7 @@ class StrategistService:
                 candidates.append(c3)
 
         # ---------------- S4: POSITIONING FADE (1h) ----------------
-        if len(tail_1h) >= 30:
+        if bar.timeframe == "1h" and len(tail_1h) >= 30:
             # Real 4h Open Interest delta calculation (P1-23)
             oi_hist = self._oi_history.get(norm_sym, [])
             delta_oi_4h = 0.0
@@ -1062,8 +1062,9 @@ async def main() -> None:
         while True:
             breaker.check_or_exit()
             try:
-                if not getattr(bus, "is_connected", False):
-                    await asyncio.sleep(0.2)
+                _nc = getattr(bus, "nc", None)
+                if not (getattr(bus, "is_connected", False) or (_nc is not None and getattr(_nc, "is_connected", False))):
+                    await asyncio.sleep(1.0)
                     continue
 
                 now_ms = int(time.time() * 1000)

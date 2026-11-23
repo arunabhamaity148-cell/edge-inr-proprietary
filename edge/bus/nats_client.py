@@ -121,11 +121,12 @@ class AsyncNatsBus:
         connect_kwargs: dict[str, Any] = {
             "servers": [self.url],
             "connect_timeout": self.connect_timeout_s,
-            "max_reconnect_attempts": self.max_reconnect_attempts,
+            "max_reconnect_attempts": -1 if self.env not in ("test", "backtest") else self.max_reconnect_attempts,
             "reconnect_time_wait": self.reconnect_delay_s,
             "error_cb": self._on_error,
             "disconnected_cb": self._on_disconnected,
             "reconnected_cb": self._on_reconnected,
+            "closed_cb": self._on_closed,
         }
         if self.nkey_seed:
             connect_kwargs["nkeys_seed"] = self.nkey_seed
@@ -194,8 +195,9 @@ class AsyncNatsBus:
                 raise NatsTransportError(f"Failed to publish to {subject}: {e}") from e
 
         if self.env not in ("test", "backtest"):
-            self.is_connected = False
-            logger.critical(f"[NATS] Publish attempted while not connected in {self.env} on {subject}. Failing closed.")
+            if self.nc is None or getattr(self.nc, "is_closed", False):
+                self.is_connected = False
+            logger.warning(f"[NATS] Publish attempted while reconnecting/disconnected in {self.env} on {subject}.")
             raise NatsTransportError(f"NATS not connected in {self.env} while publishing to {subject}")
 
         # In-memory delivery path (for tests, local simulation, or offline fallback)
@@ -264,6 +266,7 @@ class AsyncNatsBus:
         return 0.0
 
     async def close(self) -> None:
+        self._closing = True
         """Gracefully close NATS connection."""
         if self.nc and not self.nc.is_closed:
             await self.nc.drain()
@@ -281,7 +284,15 @@ class AsyncNatsBus:
         logger.warning("[NATS] Disconnected from server.")
 
     async def _on_reconnected(self) -> None:
+        self.is_connected = True
         logger.info("[NATS] Reconnected successfully.")
+
+    async def _on_closed(self) -> None:
+        self.is_connected = False
+        logger.critical("[NATS] Connection permanently closed.")
+        if self.env not in ("test", "backtest") and not getattr(self, "_closing", False):
+            import os
+            os._exit(1)
 
 
 # Backward-compatibility alias
