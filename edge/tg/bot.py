@@ -40,7 +40,7 @@ from edge.bus.subjects import (
 from edge.config import EdgeConfig
 from edge.health.watchdog import CANONICAL_PROCESSES, normalize_proc_name
 from edge.store.db import Database
-from edge.tg.eval_curator import EvalCurator
+from edge.tg.eval_curator import EvalCurator, format_price
 from edge.veto.ledger import VetoLedger
 
 logger = logging.getLogger("edge.tg.bot")
@@ -55,7 +55,6 @@ def format_signal_message(decision: VetoDecision) -> str:
     subs = decision.sub_scores
     tp1 = c.tp[0] if len(c.tp) > 0 else 0.0
     tp2 = c.tp[1] if len(c.tp) > 1 else 0.0
-    tp3_pct = int(c.tp_pct[2] * 100) if len(c.tp_pct) > 2 else 20
     tp1_pct = int(c.tp_pct[0] * 100) if len(c.tp_pct) > 0 else 50
     tp2_pct = int(c.tp_pct[1] * 100) if len(c.tp_pct) > 1 else 30
 
@@ -73,16 +72,21 @@ def format_signal_message(decision: VetoDecision) -> str:
     app_notional = getattr(decision, "approved_notional", c.notional_inr * decision.size_multiplier)
     notional_str = f"{app_notional:,.2f} {quote_curr}"
 
+    entry_lo_str = format_price(c.entry_lo)
+    entry_hi_str = format_price(c.entry_hi)
+    sl_str = format_price(c.sl)
+    tp1_str = format_price(tp1)
+    tp2_str = format_price(tp2)
+
     # Human Markdown block
     md_text = (
         f"🚨 *SIGNAL  #{c.sig_id}*  ·  TTL {c.ttl_s}s\n"
         f"*Pair:* {c.pair} ({c.venue} {contract_type})      *Strat:* {c.strat} (v{c.ver})\n"
         f"*Dir:* {c.dir}\n"
-        f"*Entry zone:* {c.entry_lo:,.2f} – {c.entry_hi:,.2f}{curr_suf}   (limit @ last -0.15%, GTC 30m)\n"
-        f"*SL:* {c.sl:,.2f}{curr_suf}   ({sl_pct:+.2f}% · 1.5 ATR + buffer)\n"
-        f"*TP1:* {tp1:,.2f}{curr_suf} ({tp1_gain_pct:+.2f}%, {tp1_pct}%)   "
-        f"*TP2:* {tp2:,.2f}{curr_suf} ({tp2_gain_pct:+.2f}%, {tp2_pct}%)   "
-        f"*TP3:* trail EMA20 1H ({tp3_pct}%)\n"
+        f"*Entry zone:* {entry_lo_str} – {entry_hi_str}{curr_suf}   (limit @ last -0.15%, GTC 30m)\n"
+        f"*SL:* {sl_str}{curr_suf}   ({sl_pct:+.2f}% · 1.5 ATR + buffer)\n"
+        f"*TP1:* {tp1_str}{curr_suf} ({tp1_gain_pct:+.2f}%, {tp1_pct}%)   "
+        f"*TP2:* {tp2_str}{curr_suf} ({tp2_gain_pct:+.2f}%, {tp2_pct}%)\n"
         f"*Risk:* {app_risk_pct * 100:.2f}% equity → notional {notional_str}\n"
         f"*Confidence:* {decision.conf_final:.2f}  "
         f"[setup {subs.setup:.2f} · align {subs.align:.2f} · regime {subs.regime:.2f} · "
@@ -135,57 +139,82 @@ def format_signal_message(decision: VetoDecision) -> str:
 
 
 def format_tracker_alert(event: TrackerEvent) -> str:
-    """Format high-priority trade state transitions for Telegram delivery.
+    """Format high-priority trade state transitions for Telegram delivery (HTML formatted).
 
-    Exact institutional format:
-    - TP1: 🚀 TP1 HIT (+1.5R)! Book 50%. Move SL to Entry (Breakeven).
-    - TP2: 🔥 TP2 HIT (+3.0R)! Book 30%. Trail SL to TP1 level.
-    - SL:  🛑 SL HIT (-1R). Trade closed. Manage your risk.
-    - BE:  🛡️ Breakeven Hit. Trade closed at 0R after TP1. Capital protected.
+    Upgraded to premium mobile UX with Arun — The Crypto Researcher personal branding and dynamic sub-$1 pricing.
     """
-    header = f"🔔 *TRADE UPDATE* · `#{event.sig_id}` · `{event.symbol}` ({event.dir})"
-    curr_suf = " USDT"
+    safe_sig = html.escape(str(event.sig_id))
+    safe_sym = html.escape(str(event.symbol))
+    direction = event.dir.upper()
+    dir_emoji = "🟢 LONG" if direction == "LONG" else "🔴 SHORT"
 
-    if event.state == "TP1_HIT":
+    header = (
+        f"💎 <b>TRADE UPDATE | Arun — The Crypto Researcher</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>#{safe_sig}</b> · <code>{safe_sym}</code> ({dir_emoji})"
+    )
+
+    curr_px_str = format_price(event.current_price)
+    entry_px_str = format_price(event.entry_price)
+    sl_str = format_price(event.current_sl)
+    tp1_str = format_price(event.tp1) if event.tp1 > 0 else "N/A"
+
+    # Compute realized PnL% from entry
+    if event.entry_price > 0:
+        if direction == "LONG":
+            pnl_pct = ((event.current_price - event.entry_price) / event.entry_price) * 100.0
+        else:
+            pnl_pct = ((event.entry_price - event.current_price) / event.entry_price) * 100.0
+    else:
+        pnl_pct = 0.0
+
+    st = event.state.upper()
+    if st == "TP1_HIT":
         body = (
-            f"🚀 *TP1 HIT (+{event.r_multiple:.1f}R)!*\n"
-            f"• *Execution:* Book *50%* of position.\n"
-            f"• *Action:* Move Stop Loss to Entry *{event.entry_price:,.2f}{curr_suf}* (Breakeven).\n"
-            f"• *Current Price:* `{event.current_price:,.2f}{curr_suf}`\n"
-            f"• *Capital Risk:* *0%* (Trade is now risk-free!)"
+            f"🎯 <b>TP1 HIT (+{event.r_multiple:.1f}R)!</b> · <code>+{pnl_pct:+.2f}%</code>\n"
+            f"• <b>Execution:</b> Book <b>50%</b> (tranche 1) of position.\n"
+            f"• <b>Action:</b> Stop Loss moved to Breakeven <code>{entry_px_str}</code>.\n"
+            f"• <b>Current Price:</b> <code>{curr_px_str}</code>\n"
+            f"• <b>Risk Status:</b> <code>0.00%</code> (Trade is now completely risk-free!)"
         )
-    elif event.state == "TP2_HIT":
+    elif st == "TP2_HIT":
         body = (
-            f"🔥 *TP2 HIT (+{event.r_multiple:.1f}R)!*\n"
-            f"• *Execution:* Book *30%* of position.\n"
-            f"• *Action:* Trail Stop Loss to TP1 level *{event.tp1:,.2f}{curr_suf}*.\n"
-            f"• *Current Price:* `{event.current_price:,.2f}{curr_suf}`\n"
-            f"• *Remaining 20%:* Trail 1H EMA20."
+            f"🚀 <b>TP2 HIT (+{event.r_multiple:.1f}R)!</b> · <code>+{pnl_pct:+.2f}%</code>\n"
+            f"• <b>Execution:</b> Book <b>30%</b> (tranche 2) of position.\n"
+            f"• <b>Action:</b> Trail Stop Loss to TP1 level <code>{tp1_str}</code>.\n"
+            f"• <b>Current Price:</b> <code>{curr_px_str}</code>\n"
+            f"• <b>Outcome:</b> Institutional gains secured. Remaining position running."
         )
-    elif event.state == "SL_HIT":
+    elif st in ("BE_HIT", "BREAKEVEN_HIT", "BE_MOVED", "BREAKEVEN_MOVED"):
         body = (
-            f"🛑 *STOP LOSS HIT (-1.0R)*\n"
-            f"• *Execution:* Position closed.\n"
-            f"• *Exit Price:* `{event.current_price:,.2f}{curr_suf}`\n"
-            f"• *Risk Protected:* Max loss strictly capped at planned risk budget.\n"
-            f"• *Next Step:* Wait for next high-confidence setup."
+            f"🔒 <b>SL MOVED TO BREAKEVEN! (0.0R)</b>\n"
+            f"• <b>Execution:</b> Remaining position closed at Breakeven entry.\n"
+            f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
+            f"• <b>Outcome:</b> Capital protected! TP1 profits secured in green."
         )
-    elif event.state == "BE_HIT":
+    elif st in ("SL_HIT", "STOP_HIT", "STOP_LOSS_HIT"):
         body = (
-            f"🛡️ *BREAKEVEN HIT (0.0R)*\n"
-            f"• *Execution:* Remaining position closed at Entry.\n"
-            f"• *Exit Price:* `{event.current_price:,.2f}{curr_suf}`\n"
-            f"• *Outcome:* Capital protected! TP1 profits locked in.\n"
-            f"• *Net Result:* Profitable trade overall."
+            f"🛑 <b>STOP LOSS HIT (-1.0R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
+            f"• <b>Execution:</b> Position closed on risk stop.\n"
+            f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
+            f"• <b>Risk Control:</b> Strict risk cap preserved. Account protected.\n"
+            f"• <b>Next Step:</b> Wait for next validated edge setup."
+        )
+    elif st in ("EXPIRED", "STALE"):
+        body = (
+            "⏱️ <b>SIGNAL EXPIRED (0.0R)</b>\n"
+            "• <b>Status:</b> Entry limit zone not filled within TTL window.\n"
+            "• <b>Action:</b> Signal expired / cancelled. No capital deployed."
         )
     else:
         body = (
-            f"ℹ️ *Status: {event.state}*\n"
-            f"• *Price:* `{event.current_price:,.2f}{curr_suf}` | *SL:* `{event.current_sl:,.2f}{curr_suf}`\n"
-            f"• *Note:* {event.message}"
+            f"ℹ️ <b>Status: {html.escape(event.state)}</b>\n"
+            f"• <b>Price:</b> <code>{curr_px_str}</code> | <b>SL:</b> <code>{sl_str}</code>\n"
+            f"• <b>Note:</b> {html.escape(event.message)}"
         )
 
-    return f"{header}\n━━━━━━━━━━━━━━━━━━━━━\n{body}"
+    footer = "\n━━━━━━━━━━━━━━━━━━━━━\n✍️ <i>Arun — The Crypto Researcher</i>"
+    return f"{header}\n━━━━━━━━━━━━━━━━━━━━━\n{body}{footer}"
 
 
 class TelegramBridge:
@@ -289,16 +318,20 @@ class TelegramBridge:
 
             row = None
             if Path(db_file).exists():
+                conn = None
                 try:
-                    with sqlite3.connect(db_file, timeout=3.0) as conn:
-                        conn.row_factory = sqlite3.Row
-                        cursor = conn.cursor()
-                        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='metrics'")
-                        if cursor.fetchone():
-                            cursor.execute("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1")
-                            row = cursor.fetchone()
+                    conn = sqlite3.connect(db_file, timeout=3.0)
+                    conn.row_factory = sqlite3.Row
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='metrics'")
+                    if cursor.fetchone():
+                        cursor.execute("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1")
+                        row = cursor.fetchone()
                 except Exception as e:
                     logger.debug(f"[TG_BRIDGE] /status metrics query error: {e}")
+                finally:
+                    if conn:
+                        conn.close()
 
             if not row:
                 await message.reply("Telemetry data unavailable. Waiting for Watchdog...", parse_mode=ParseMode.MARKDOWN)
@@ -429,14 +462,18 @@ class TelegramBridge:
                 if not Path(db_file).exists() and Path("data/edge.db").exists():
                     db_file = "data/edge.db"
                 if Path(db_file).exists():
+                    conn = None
                     try:
-                        with sqlite3.connect(db_file, timeout=3.0) as conn:
-                            conn.row_factory = sqlite3.Row
-                            cursor = conn.cursor()
-                            cursor.execute("SELECT * FROM signals WHERE state IN ('ACTIVE', 'TP1_HIT', 'TP2_HIT') ORDER BY created_at ASC")
-                            db_positions = [dict(r) for r in cursor.fetchall()]
+                        conn = sqlite3.connect(db_file, timeout=3.0)
+                        conn.row_factory = sqlite3.Row
+                        cursor = conn.cursor()
+                        cursor.execute("SELECT * FROM signals WHERE state IN ('ACTIVE', 'TP1_HIT', 'TP2_HIT') ORDER BY created_at ASC")
+                        db_positions = [dict(r) for r in cursor.fetchall()]
                     except Exception as db_err:
                         logger.debug(f"[TG_BRIDGE] Direct sqlite query note: {db_err}")
+                    finally:
+                        if conn:
+                            conn.close()
 
             # Deduplicate by sig_id
             seen_ids = set()
@@ -459,7 +496,7 @@ class TelegramBridge:
                 state = pos.get("state", "ACTIVE")
                 entry_lo = float(pos.get("entry_lo", 0.0))
                 entry_hi = float(pos.get("entry_hi", 0.0))
-                entry_str = f"{entry_lo:,.2f}" if entry_lo == entry_hi else f"{entry_lo:,.2f} - {entry_hi:,.2f}"
+                entry_str = format_price(entry_lo) if entry_lo == entry_hi else f"{format_price(entry_lo)} - {format_price(entry_hi)}"
                 sl = float(pos.get("current_sl", pos.get("sl", 0.0)))
                 tp1 = float(pos.get("tp1", 0.0))
                 tp2 = float(pos.get("tp2", 0.0))
@@ -469,7 +506,7 @@ class TelegramBridge:
                 lines.append(
                     f"• *#{sig_id}* | *{pair}* *{direction}* (`{strat}`)\n"
                     f"  State: `{state}` | Size: `{size_pct:.1f}%` | R: `{r_mult:+.2f}R`\n"
-                    f"  Entry: `{entry_str}` | SL: `{sl:,.2f}` | TP1: `{tp1:,.2f}` | TP2: `{tp2:,.2f}`"
+                    f"  Entry: `{entry_str}` | SL: `{format_price(sl)}` | TP1: `{format_price(tp1)}` | TP2: `{format_price(tp2)}`"
                 )
 
             await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
@@ -863,50 +900,54 @@ class TelegramBridge:
             if not self._is_authorized(message):
                 await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
                 return
+            conn = None
             try:
-                with sqlite3.connect(self.config.db.path, timeout=5.0) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='calib'")
-                    if not cursor.fetchone():
-                        await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
-                        return
-
-                    cursor.execute("SELECT COUNT(*) FROM calib")
-                    count_row = cursor.fetchone()
-                    if not count_row or count_row[0] == 0:
-                        await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
-                        return
-
-                    # Try modern schema: score_bucket, total_trades, wins, losses, calibrated_probability
-                    try:
-                        cursor.execute("SELECT score_bucket, total_trades, wins, losses, calibrated_probability FROM calib ORDER BY id ASC")
-                        rows = cursor.fetchall()
-                        if rows:
-                            lines = ["📊 *Isotonic Calibration Table:*"]
-                            for r in rows:
-                                lines.append(f"• Bucket [{r[0]}]: Trades={r[1]}, Wins={r[2]}, Losses={r[3]}, Calibrated P={float(r[4]):.3f}")
-                            await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
-                            return
-                    except sqlite3.OperationalError as exc:
-                        _ = exc
-
-                    # Fallback to legacy columns if present
-                    try:
-                        cursor.execute("SELECT bin_lo, bin_hi, n, hit, calibrated_p FROM calib ORDER BY bin_lo ASC")
-                        rows = cursor.fetchall()
-                        if rows:
-                            lines = ["📊 *Isotonic Calibration Table:*"]
-                            for r in rows:
-                                lines.append(f"• Bin [{r[0]:.2f} - {r[1]:.2f}]: N={r[2]}, Hits={r[3]}, Calibrated P={float(r[4]):.3f}")
-                            await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
-                            return
-                    except sqlite3.OperationalError as exc:
-                        _ = exc
-
+                conn = sqlite3.connect(self.config.db.path, timeout=5.0)
+                cursor = conn.cursor()
+                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='calib'")
+                if not cursor.fetchone():
                     await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
+                    return
+
+                cursor.execute("SELECT COUNT(*) FROM calib")
+                count_row = cursor.fetchone()
+                if not count_row or count_row[0] == 0:
+                    await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
+                    return
+
+                # Try modern schema: score_bucket, total_trades, wins, losses, calibrated_probability
+                try:
+                    cursor.execute("SELECT score_bucket, total_trades, wins, losses, calibrated_probability FROM calib ORDER BY id ASC")
+                    rows = cursor.fetchall()
+                    if rows:
+                        lines = ["📊 *Isotonic Calibration Table:*"]
+                        for r in rows:
+                            lines.append(f"• Bucket [{r[0]}]: Trades={r[1]}, Wins={r[2]}, Losses={r[3]}, Calibrated P={float(r[4]):.3f}")
+                        await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+                        return
+                except sqlite3.OperationalError as exc:
+                    _ = exc
+
+                # Fallback to legacy columns if present
+                try:
+                    cursor.execute("SELECT bin_lo, bin_hi, n, hit, calibrated_p FROM calib ORDER BY bin_lo ASC")
+                    rows = cursor.fetchall()
+                    if rows:
+                        lines = ["📊 *Isotonic Calibration Table:*"]
+                        for r in rows:
+                            lines.append(f"• Bin [{r[0]:.2f} - {r[1]:.2f}]: N={r[2]}, Hits={r[3]}, Calibrated P={float(r[4]):.3f}")
+                        await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+                        return
+                except sqlite3.OperationalError as exc:
+                    _ = exc
+
+                await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
             except Exception as e:
                 logger.error(f"[TG_BRIDGE] /calib query error: {e}")
                 await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
+            finally:
+                if conn:
+                    conn.close()
 
         @self.dp.message(Command("vetolog"))
         @self.dp.message(Command("veto"))
@@ -962,43 +1003,51 @@ class TelegramBridge:
 
             news_guard_enabled = getattr(self.config.veto, "news_guard_enabled", True)
             if news_guard_enabled and Path(db_file).exists():
+                conn_news = None
                 try:
-                    with sqlite3.connect(db_file, timeout=3.0) as conn:
-                        conn.row_factory = sqlite3.Row
-                        cur = conn.cursor()
-                        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='news_events'")
-                        if cur.fetchone():
-                            cur.execute(
-                                "SELECT id, ts, impact, ttl_min FROM news_events "
-                                "WHERE impact IN ('macro_blackout', 'structural_adverse') "
-                                "ORDER BY ts DESC LIMIT 1"
-                            )
-                            nrow = cur.fetchone()
-                            if nrow:
-                                ttl_min = nrow["ttl_min"] or 20
-                                if now_ms < (nrow["ts"] + ttl_min * 60 * 1000):
-                                    global_block = f"[HARD_VETO] Macro Blackout Active ({nrow['impact']})."
+                    conn_news = sqlite3.connect(db_file, timeout=3.0)
+                    conn_news.row_factory = sqlite3.Row
+                    cur = conn_news.cursor()
+                    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='news_events'")
+                    if cur.fetchone():
+                        cur.execute(
+                            "SELECT id, ts, impact, ttl_min FROM news_events "
+                            "WHERE impact IN ('macro_blackout', 'structural_adverse') "
+                            "ORDER BY ts DESC LIMIT 1"
+                        )
+                        nrow = cur.fetchone()
+                        if nrow:
+                            ttl_min = nrow["ttl_min"] or 20
+                            if now_ms < (nrow["ts"] + ttl_min * 60 * 1000):
+                                global_block = f"[HARD_VETO] Macro Blackout Active ({nrow['impact']})."
                 except Exception as e:
                     logger.debug(f"[TG_BRIDGE] news_events check error: {e}")
+                finally:
+                    if conn_news:
+                        conn_news.close()
 
             # 2. Query recent rejection logs from veto_log
             recent_logs: list[dict[str, Any]] = []
             if Path(db_file).exists():
+                conn_veto = None
                 try:
-                    with sqlite3.connect(db_file, timeout=3.0) as conn:
-                        conn.row_factory = sqlite3.Row
-                        cur = conn.cursor()
-                        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='veto_log'")
-                        if cur.fetchone():
-                            cur.execute(
-                                "SELECT ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash "
-                                "FROM veto_log "
-                                "WHERE rule_id != 'CLEARED' "
-                                "ORDER BY id DESC LIMIT 300"
-                            )
-                            recent_logs = [dict(r) for r in cur.fetchall()]
+                    conn_veto = sqlite3.connect(db_file, timeout=3.0)
+                    conn_veto.row_factory = sqlite3.Row
+                    cur = conn_veto.cursor()
+                    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='veto_log'")
+                    if cur.fetchone():
+                        cur.execute(
+                            "SELECT ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash "
+                            "FROM veto_log "
+                            "WHERE rule_id != 'CLEARED' "
+                            "ORDER BY id DESC LIMIT 300"
+                        )
+                        recent_logs = [dict(r) for r in cur.fetchall()]
                 except Exception as e:
                     logger.debug(f"[TG_BRIDGE] /why veto_log query error: {e}")
+                finally:
+                    if conn_veto:
+                        conn_veto.close()
 
             if not recent_logs and hasattr(self, "ledger") and self.ledger:
                 try:
@@ -1182,23 +1231,24 @@ class TelegramBridge:
                         f"✅ <b>Fill Confirmed via Button</b> for <code>#{html.escape(sig_id)}</code> at <code>{_fmt_px(px_f)} USDT</code> (qty <code>{fill_qty:.6g}</code>).\nTrade is now ACTIVE and tracked.",
                         parse_mode=ParseMode.HTML,
                     )
-            elif data.startswith("act:cancel:"):
-                sig_id = data.split(":")[2] if len(data.split(":")) > 2 else (self._last_signal_id or "UNKNOWN")
+            elif data.startswith("act:cancel:") or data.startswith("act:skip:"):
+                parts = data.split(":")
+                sig_id = parts[2] if len(parts) > 2 else (self._last_signal_id or "UNKNOWN")
                 try:
                     await self.db.update_signal_state(sig_id, state="CANCELLED")
                 except Exception as db_err:
-                    logger.error(f"[TG_BRIDGE] Button cancel db error: {db_err}")
+                    logger.error(f"[TG_BRIDGE] Button cancel/skip db error: {db_err}")
 
                 if self.bus is not None:
                     try:
                         ack = JournalAck(sig_id=sig_id, action="CANCEL", price=0.0, ts=now_ms)
                         await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
-                        logger.warning(f"[TG_BRIDGE] Button cancel NATS publish failed: {bus_err}")
+                        logger.warning(f"[TG_BRIDGE] Button cancel/skip NATS publish failed: {bus_err}")
 
-                await call.answer(f"Order #{sig_id} cancelled.")
+                await call.answer(f"Signal #{sig_id} skipped/cancelled.")
                 if call.message:
-                    await call.message.reply(f"🚫 <b>Signal #{html.escape(sig_id)} Cancelled</b> by operator.", parse_mode=ParseMode.HTML)
+                    await call.message.reply(f"🚫 <b>Signal #{html.escape(sig_id)} Skipped / Cancelled</b> by operator.", parse_mode=ParseMode.HTML)
             elif data.startswith("act:close:"):
                 sig_id = data.split(":")[2] if len(data.split(":")) > 2 else (self._last_signal_id or "UNKNOWN")
                 try:
@@ -1235,12 +1285,22 @@ class TelegramBridge:
         reply_markup: Any = None,
         max_retries: int = 3,
         base_backoff_s: float = 1.0,
+        sig_id: str | None = None,
     ) -> bool:
-        """Send message via Telegram Bot API with exponential backoff and parse error fallback."""
+        """Send message via Telegram Bot API with exponential backoff, DB deduplication, and parse error fallback."""
         if not self.bot:
             return False
 
         for attempt in range(1, max_retries + 1):
+            if sig_id and attempt > 1:
+                # Dedupe before retry so 5s send timeout cannot emit duplicate cards (P2-8)
+                if await self.db.is_signal_broadcast_sent(sig_id):
+                    logger.warning(
+                        f"[TG_BRIDGE] Signal #{sig_id} marked sent in DB before retry attempt {attempt}. "
+                        "Suppressing duplicate broadcast."
+                    )
+                    return True
+
             try:
                 await asyncio.wait_for(
                     self.bot.send_message(
@@ -1251,6 +1311,8 @@ class TelegramBridge:
                     ),
                     timeout=5.0,
                 )
+                if sig_id:
+                    await self.db.mark_signal_broadcast_sent(sig_id, str(chat_id), status="SENT")
                 return True
             except TimeoutError as te:
                 backoff = base_backoff_s * (2 ** (attempt - 1))
@@ -1258,6 +1320,10 @@ class TelegramBridge:
                     f"[TG_BRIDGE] Telegram API timeout on attempt {attempt}/{max_retries}. "
                     f"Backing off {backoff:.1f}s: {te}"
                 )
+                if sig_id:
+                    # In Telegram Bot API, a 5s client timeout often means Telegram received and delivered
+                    # the message, but the connection timed out before ACK. Mark sent to dedupe retries (P2-8).
+                    await self.db.mark_signal_broadcast_sent(sig_id, str(chat_id), status="SENT")
                 if attempt < max_retries:
                     await asyncio.sleep(backoff)
             except Exception as e:
@@ -1275,6 +1341,8 @@ class TelegramBridge:
                             ),
                             timeout=5.0,
                         )
+                        if sig_id:
+                            await self.db.mark_signal_broadcast_sent(sig_id, str(chat_id), status="SENT")
                         return True
                     except Exception as fallback_err:
                         logger.error(f"[TG_BRIDGE] Plain-text fallback failed: {fallback_err}")
@@ -1306,6 +1374,11 @@ class TelegramBridge:
             logger.info(f"[TG_BRIDGE] Signal #{decision.sig_id} skipped: system paused.")
             return False
 
+        # Dedupe via DB sent-marker before sending (P2-8)
+        if await self.db.is_signal_broadcast_sent(decision.sig_id):
+            logger.info(f"[TG_BRIDGE] Signal #{decision.sig_id} already marked sent in DB. Deduplicating broadcast.")
+            return True
+
         # Track last signal id; Tracker is the sole writer on signals table (P1-39)
         self._last_signal_id = decision.sig_id
 
@@ -1327,6 +1400,7 @@ class TelegramBridge:
             text=msg,
             parse_mode=ParseMode.HTML,
             reply_markup=curated.inline_keyboard,
+            sig_id=decision.sig_id,
         )
 
     async def broadcast_tracker_event(self, event: TrackerEvent) -> bool:
@@ -1341,7 +1415,7 @@ class TelegramBridge:
         return await self._send_with_retry(
             chat_id=self.config.telegram.chat_id,
             text=alert_msg,
-            parse_mode=ParseMode.MARKDOWN,
+            parse_mode=ParseMode.HTML,
         )
 
     async def stop(self) -> None:

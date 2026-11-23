@@ -461,8 +461,9 @@ def test_gate_b_p0_18_usdt_card_formatting_no_inr_or_spot():
     assert "USDT" in card
     assert "perpetual" in card
 
-    # Invariant: NEVER ₹ or spot
-    assert "₹" not in card
+    # Invariant: USDT perpetual execution metadata with approx INR sizing; NEVER spot
+    assert "USDT notional" in card
+    assert "approx. ₹" in card
     assert "spot" not in card
 
     # Clean action label

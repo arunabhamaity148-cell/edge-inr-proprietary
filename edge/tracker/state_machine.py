@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from edge.tg.eval_curator import format_price
+
 
 class TradeState(StrEnum):
     PENDING = "PENDING"
@@ -156,7 +158,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=-1.0,
-                        alert_message="🛑 SL HIT (-1.0R)! Trade closed on risk stop.",
+                        alert_message="🛑 STOP LOSS HIT (-1.0R)! Trade closed on risk stop.",
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
@@ -173,8 +175,8 @@ class TradeStateMachine:
                         new_sl=new_sl,
                         r_multiple=max(1.0, r_mult),
                         alert_message=(
-                            f"🚀 TP1 HIT (+{max(1.0, r_mult):.1f}R)! Book 50%. "
-                            f"Move SL to Breakeven+ε {new_sl:,.2f}."
+                            f"🎯 TP1 HIT (+{max(1.0, r_mult):.1f}R)! Book 50%. "
+                            f"Move SL to Breakeven {format_price(new_sl)}."
                         ),
                         is_terminal=False,
                         reduce_only_action="REDUCE_ONLY_STOP",
@@ -191,7 +193,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=0.0,
-                        alert_message="🛡️ Breakeven+ε Hit. Remainder closed at profit. Capital protected.",
+                        alert_message="🔒 SL MOVED TO BREAKEVEN. Remainder closed at profit. Capital protected.",
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
@@ -205,8 +207,8 @@ class TradeStateMachine:
                         new_sl=tp1,  # Trail SL to TP1 level
                         r_multiple=max(2.2, r_mult),
                         alert_message=(
-                            f"🔥 TP2 HIT (+{max(2.2, r_mult):.1f}R)! Book 30%. "
-                            f"Trail SL to TP1 level {tp1:,.2f}."
+                            f"🚀 TP2 HIT (+{max(2.2, r_mult):.1f}R)! Book 30%. "
+                            f"Trail SL to TP1 level {format_price(tp1)}."
                         ),
                         is_terminal=False,
                         reduce_only_action="REDUCE_ONLY_STOP",
@@ -222,7 +224,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=r_mult,
-                        alert_message=f"🏁 Trailing Stop Triggered at {current_price:,.2f}. Trade fully closed.",
+                        alert_message=f"🔒 Trailing Stop Triggered at {format_price(current_price)}. Trade fully closed.",
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
@@ -239,7 +241,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=-1.0,
-                        alert_message="🛑 SL HIT (-1.0R)! Short closed on risk stop.",
+                        alert_message="🛑 STOP LOSS HIT (-1.0R)! Short closed on risk stop.",
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
@@ -256,8 +258,8 @@ class TradeStateMachine:
                         new_sl=new_sl,
                         r_multiple=max(1.0, r_mult),
                         alert_message=(
-                            f"🚀 TP1 HIT (+{max(1.0, r_mult):.1f}R)! Book 50%. "
-                            f"Move SL to Breakeven-ε {new_sl:,.2f}."
+                            f"🎯 TP1 HIT (+{max(1.0, r_mult):.1f}R)! Book 50%. "
+                            f"Move SL to Breakeven {format_price(new_sl)}."
                         ),
                         is_terminal=False,
                         reduce_only_action="REDUCE_ONLY_STOP",
@@ -274,7 +276,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=0.0,
-                        alert_message="🛡️ Breakeven-ε Hit. Short remainder closed at profit. Capital protected.",
+                        alert_message="🔒 SL MOVED TO BREAKEVEN. Short remainder closed at profit. Capital protected.",
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
@@ -288,8 +290,8 @@ class TradeStateMachine:
                         new_sl=tp1,  # Trail SL to TP1 level
                         r_multiple=max(2.2, r_mult),
                         alert_message=(
-                            f"🔥 TP2 HIT (+{max(2.2, r_mult):.1f}R)! Book 30%. "
-                            f"Trail SL to TP1 level {tp1:,.2f}."
+                            f"🚀 TP2 HIT (+{max(2.2, r_mult):.1f}R)! Book 30%. "
+                            f"Trail SL to TP1 level {format_price(tp1)}."
                         ),
                         is_terminal=False,
                         reduce_only_action="REDUCE_ONLY_STOP",
@@ -305,7 +307,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=r_mult,
-                        alert_message=f"🏁 Trailing Stop Triggered at {current_price:,.2f}. Trade fully closed.",
+                        alert_message=f"🔒 Trailing Stop Triggered at {format_price(current_price)}. Trade fully closed.",
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )

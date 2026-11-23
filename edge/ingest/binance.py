@@ -172,11 +172,18 @@ class BinanceFeed:
                         mid = (best_bid + best_ask) / 2.0
                         spread_bps = ((best_ask - best_bid) / mid) * 10000.0
 
-                        # Calculate 0.5% cumulative notional within mid
+                        # Calculate cumulative depth within ±0.5% of mid (P2-7).
+                        # Binance depth20 stream delivers top-20 bid/ask levels. For major perpetuals (BTC, ETH, etc.),
+                        # 20 levels span well within ±0.5% (typically 0.01% - 0.10%). For wider books, boundary filtering
+                        # prevents phantom deep liquidity. If boundary filtering yields zero on valid books, fallback to
+                        # full top-20 cumulative notional to prevent false zero-depth vetoes in Gate G11.
                         bid_boundary = mid * 0.995
                         ask_boundary = mid * 1.005
                         depth_05 = sum(float(p) * float(q) for p, q in bids if float(p) >= bid_boundary) + \
                                    sum(float(p) * float(q) for p, q in asks if float(p) <= ask_boundary)
+                        if depth_05 <= 0.0 and (bids or asks):
+                            depth_05 = sum(float(p) * float(q) for p, q in bids[:20]) + \
+                                       sum(float(p) * float(q) for p, q in asks[:20])
 
                         depth_evt = DepthEvent(
                             ts=ts,

@@ -166,6 +166,13 @@ CREATE TABLE IF NOT EXISTS risk_state (
     v TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS tg_broadcasts (
+    sig_id TEXT PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    chat_id TEXT NOT NULL,
+    status TEXT NOT NULL
+);
 """
 
 
@@ -447,16 +454,40 @@ class Database:
             await db.execute(sql, (event_id, ts, src, domain, tier, pol, impact, action, ttl_s, asset, summary))
             await db.commit()
 
+    async def is_signal_broadcast_sent(self, sig_id: str) -> bool:
+        """Check if signal has already been broadcast to Telegram (P2-8)."""
+        sql = "SELECT 1 FROM tg_broadcasts WHERE sig_id = ? AND status = 'SENT';"
+        async with self.connect() as db:
+            async with db.execute(sql, (sig_id,)) as cursor:
+                row = await cursor.fetchone()
+                return row is not None
+
+    async def mark_signal_broadcast_sent(
+        self, sig_id: str, chat_id: str = "", status: str = "SENT"
+    ) -> None:
+        """Record signal broadcast sent marker in DB (P2-8)."""
+        sql = """
+        INSERT INTO tg_broadcasts (sig_id, ts, chat_id, status)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(sig_id) DO UPDATE SET ts = excluded.ts, chat_id = excluded.chat_id, status = excluded.status;
+        """
+        now = int(time.time() * 1000)
+        async with self.connect() as db:
+            await db.execute(sql, (sig_id, now, str(chat_id), status))
+            await db.commit()
+
     async def run_maintenance(self, retention_days: int = 90) -> dict[str, Any]:
         """Prune old metrics/veto logs, run wal_checkpoint(TRUNCATE), integrity check, and VACUUM (P1-43)."""
         cutoff_ms = int((time.time() - retention_days * 86400) * 1000)
-        report: dict[str, Any] = {"pruned_metrics": 0, "pruned_veto": 0, "integrity": "OK"}
+        report: dict[str, Any] = {"pruned_metrics": 0, "pruned_veto": 0, "pruned_broadcasts": 0, "integrity": "OK"}
         async with self.connect() as db:
             # 1. Prune old records
             async with db.execute("DELETE FROM metrics WHERE ts < ?;", (cutoff_ms,)) as cur:
                 report["pruned_metrics"] = cur.rowcount
             async with db.execute("DELETE FROM veto_log WHERE ts < ?;", (cutoff_ms,)) as cur:
                 report["pruned_veto"] = cur.rowcount
+            async with db.execute("DELETE FROM tg_broadcasts WHERE ts < ?;", (cutoff_ms,)) as cur:
+                report["pruned_broadcasts"] = cur.rowcount
             await db.commit()
 
             # 2. Integrity check

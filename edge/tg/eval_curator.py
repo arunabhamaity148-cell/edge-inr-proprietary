@@ -1,8 +1,8 @@
-"""A9 (Eval Curator) - Signal Quality Validator & Telegram Card Dispatcher.
+"""A9 (Eval Curator) - Signal Quality Validator & Premium Telegram Card Dispatcher.
 
 Validates signal candidate geometry, mathematical invariants, and risk parameters
 before formatting premium Telegram execution cards with interactive action buttons.
-Blueprint §1.6, §4.3, R11, R14, P0-11, P0-18, P1-51, P1-53.
+Blueprint §1.6, §4.3, R11, R14, P0-11, P0-18, P1-51, P1-53, P2-4.
 """
 
 from __future__ import annotations
@@ -32,6 +32,17 @@ def format_price(px: float, include_commas: bool = True) -> str:
     if px >= 1:
         return f"{px:,.4f}" if include_commas else f"{px:.4f}"
     return f"{px:,.5f}" if include_commas else f"{px:.5f}"
+
+
+def format_qty(qty: float) -> str:
+    """Format position quantity dynamically based on magnitude."""
+    if qty >= 1000:
+        return f"{qty:,.1f}"
+    if qty >= 100:
+        return f"{qty:,.2f}"
+    if qty >= 1:
+        return f"{qty:.3f}"
+    return f"{qty:.4f}"
 
 
 class EvalCurator:
@@ -77,25 +88,35 @@ class EvalCurator:
         return True, "Valid"
 
     def build_inline_keyboard(self, sig_id: str, entry_price: float) -> InlineKeyboardMarkup:
-        """Create interactive Telegram action buttons for human operator."""
+        """Create interactive Telegram action buttons for human operator (callback_data < 64 bytes)."""
         formatted_px = format_price(entry_price, include_commas=False)
-        cb_data = f"act:fill:{sig_id}:{formatted_px}"
-        if len(cb_data.encode("utf-8")) > 64:
-            cb_data = f"act:fill:{sig_id}:{entry_price:.4f}"
+        cb_fill = f"act:fill:{sig_id}:{formatted_px}"
+        if len(cb_fill.encode("utf-8")) > 64:
+            cb_fill = f"act:fill:{sig_id}:{entry_price:.4f}"
+        cb_skip = f"act:skip:{sig_id}"
+        if len(cb_skip.encode("utf-8")) > 64:
+            cb_skip = f"act:skip:{sig_id[:16]}"
+        cb_close = f"act:close:{sig_id}"
+        if len(cb_close.encode("utf-8")) > 64:
+            cb_close = f"act:close:{sig_id[:16]}"
+
         buttons = [
             [
-                InlineKeyboardButton(text="⚡ Confirm Fill", callback_data=cb_data),
-                InlineKeyboardButton(text="🚫 Cancel", callback_data=f"act:cancel:{sig_id}"),
+                InlineKeyboardButton(text="✅ Fill @ Mid", callback_data=cb_fill),
+                InlineKeyboardButton(text="❌ Skip", callback_data=cb_skip),
             ],
             [
-                InlineKeyboardButton(text="❌ Emergency Close", callback_data=f"act:close:{sig_id}"),
+                InlineKeyboardButton(text="🚨 Emergency Close", callback_data=cb_close),
                 InlineKeyboardButton(text="📊 Status", callback_data="act:status"),
             ],
         ]
         return InlineKeyboardMarkup(inline_keyboard=buttons)
 
     def curate(self, decision: VetoDecision) -> CuratedSignal:
-        """Validate and construct rich notification card for Telegram dispatch (HTML formatted)."""
+        """Validate and construct rich premium notification card for Telegram dispatch (HTML formatted).
+
+        Upgraded to institutional-grade, mobile-first UX with Arun — The Crypto Researcher branding.
+        """
         c = decision.candidate
         if not c:
             return CuratedSignal(
@@ -114,38 +135,83 @@ class EvalCurator:
                 formatted_text=f"❌ Signal #{html.escape(c.sig_id)} REJECTED BY A9 (Eval Curator): {html.escape(err)}",
             )
 
-        subs = decision.sub_scores
+        is_long = c.dir.upper() == "LONG"
+        dir_emoji = "🟢 LONG" if is_long else "🔴 SHORT"
+
+        # Tier detection
+        is_t1 = getattr(c, "tier", "T2").upper() == "T1" or decision.action in ("FIRE_T1", "FIRE_FULL")
+        if decision.action in ("FIRE_T1", "FIRE_FULL") or is_t1:
+            tier_badge = "🏆 TIER-1 | FIRE T1 (100% Size)"
+        elif decision.action == "FIRE_T3":
+            tier_badge = "🛡️ TIER-3 | FIRE T3 (50% Defensive Size)"
+        elif decision.action == "FIRE_T2":
+            tier_badge = "⚡ TIER-2 | FIRE T2 (75% Size)"
+        else:
+            tier_badge = "⚡ TIER-2"
+
+        # Strategy badge
+        strat_upper = c.strat.upper()
+        if "S1" in strat_upper:
+            strat_badge = "🎯 S1-BASIS"
+        elif "S2" in strat_upper:
+            strat_badge = "🎯 S2-SWEEP"
+        elif "S3" in strat_upper:
+            strat_badge = "🎯 S3-COIL"
+        elif "S4" in strat_upper:
+            strat_badge = "🎯 S4-POSN"
+        else:
+            strat_badge = f"🎯 {html.escape(c.strat)}"
+
+        is_futures = getattr(c, "is_futures", True)
+        contract_type = getattr(c, "contract_type", "perpetual") if is_futures else "spot"
+        if "coindcx" in c.venue.lower():
+            venue_str = f"CoinDCX {contract_type}"
+        elif "binance" in c.venue.lower():
+            venue_str = f"Binance {contract_type}"
+        else:
+            venue_str = f"{html.escape(c.venue.capitalize())} {contract_type}"
+
+        # Mid and level calculations
+        entry_mid = (c.entry_lo + c.entry_hi) / 2.0
+        risk_dist = abs(entry_mid - c.sl)
+
         tp1 = c.tp[0]
         tp2 = c.tp[1]
+        tp3 = c.tp[2] if len(c.tp) > 2 else 0.0
 
-        entry_mid = (c.entry_lo + c.entry_hi) / 2.0
-        sl_pct = ((c.sl - entry_mid) / entry_mid) * 100.0 if entry_mid > 0 else 0.0
-        tp1_pct_gain = ((tp1 - entry_mid) / entry_mid) * 100.0 if entry_mid > 0 else 0.0
-        tp2_pct_gain = ((tp2 - entry_mid) / entry_mid) * 100.0 if entry_mid > 0 else 0.0
-        inval_str = " OR ".join(c.inval) if c.inval else "price breach"
-
-        dir_emoji = "🟢 LONG" if c.dir.upper() == "LONG" else "🔴 SHORT"
-
-        # Explicit tier mapping (P1-53)
-        act = decision.action
-        if act in ("FIRE_T1", "FIRE_FULL"):
-            action_tag = f"🔥 FIRE T1 (100% Size · Multiplier: {decision.size_multiplier:.2f}x)"
-        elif act == "FIRE_T2":
-            action_tag = f"⚡ FIRE T2 (75% Size · Multiplier: {decision.size_multiplier:.2f}x)"
-        elif act in ("FIRE_T3", "FIRE_HALF"):
-            action_tag = f"🛡️ FIRE T3 (50% Defensive Size · Multiplier: {decision.size_multiplier:.2f}x)"
-        elif act == "WATCHLIST":
-            action_tag = "👁️ WATCHLIST (Observation Only)"
+        if is_long:
+            sl_pct = ((c.sl - entry_mid) / entry_mid) * 100.0 if entry_mid > 0 else 0.0
+            tp1_gain = tp1 - entry_mid
+            tp2_gain = tp2 - entry_mid
+            tp3_gain = tp3 - entry_mid if tp3 > 0 else 0.0
         else:
-            action_tag = f"⚡ {act}"
+            sl_pct = ((entry_mid - c.sl) / entry_mid) * 100.0 if entry_mid > 0 else 0.0
+            # Ensure negative display for SL
+            sl_pct = -abs(sl_pct)
+            tp1_gain = entry_mid - tp1
+            tp2_gain = entry_mid - tp2
+            tp3_gain = entry_mid - tp3 if tp3 > 0 else 0.0
 
-        # Contract metadata: for futures always render perpetual/futures and USDT (P0-18)
-        is_futures = getattr(c, "is_futures", True)
-        quote_curr = "USDT" if is_futures else getattr(c, "quote_currency", "USDT")
-        contract_type = "perpetual" if is_futures else "spot"
-        curr_suf = f" {quote_curr}"
+        tp1_r = (tp1_gain / risk_dist) if risk_dist > 0 else 1.0
+        tp2_r = (tp2_gain / risk_dist) if risk_dist > 0 else 2.0
+        tp3_r = (tp3_gain / risk_dist) if (risk_dist > 0 and tp3 > 0) else 3.0
 
-        # Sizing binding from VetoDecision (P0-11, R11)
+        tp1_pct_gain = (tp1_gain / entry_mid) * 100.0 if entry_mid > 0 else 0.0
+        tp2_pct_gain = (tp2_gain / entry_mid) * 100.0 if entry_mid > 0 else 0.0
+        tp3_pct_gain = (tp3_gain / entry_mid) * 100.0 if entry_mid > 0 else 0.0
+
+        # Tranches allocation (P2-4)
+        if c.tp_pct and len(c.tp_pct) >= 2:
+            tp1_pct = round(c.tp_pct[0] * 100)
+            tp2_pct = round(c.tp_pct[1] * 100)
+            tp3_pct = round(c.tp_pct[2] * 100) if len(c.tp_pct) >= 3 else 0
+        else:
+            tp1_pct = 70 if "S1" in strat_upper else 50
+            tp2_pct = 30
+            tp3_pct = 0 if "S1" in strat_upper else 20
+
+        # Sizing and Live FX (P1-13)
+        fx_rate = float(getattr(self.config.risk, "default_usdt_inr", 90.0) or 90.0)
         app_risk_pct = (
             decision.approved_risk_pct
             if getattr(decision, "approved_risk_pct", 0.0) > 0.0
@@ -156,44 +222,86 @@ class EvalCurator:
             if getattr(decision, "approved_notional", 0.0) > 0.0
             else (c.notional_inr * decision.size_multiplier)
         )
-        if quote_curr == "USDT":
-            notional_str = f"{app_notional:,.2f} USDT"
-        else:
-            notional_str = f"₹{app_notional:,.2f} INR"
+        notional_usd = app_notional if app_notional > 0 else (c.notional_inr if c.notional_inr > 0 else 1000.0)
+        notional_inr = notional_usd * fx_rate
 
-        # HTML-safe card formatting (P1-51)
+        equity_usd = float(getattr(self.config.risk, "equity_usd", 5555.56) or 5555.56)
+        risk_usd = equity_usd * app_risk_pct
+        risk_inr = risk_usd * fx_rate
+
+        base_qty = (notional_usd / entry_mid) if entry_mid > 0 else 0.0
+        qty_str = format_qty(base_qty)
+
+        eff_lev = round(notional_usd / equity_usd, 1) if equity_usd > 0 else (c.leverage if c.leverage > 0 else 1.0)
+
+        # Telemetry & Regime
+        reason_combined = (c.reason + " " + getattr(c, "strat", "")).upper()
+        if "TREND" in reason_combined:
+            regime_badge = "📈 TREND"
+        elif "CHOP" in reason_combined:
+            regime_badge = "🌊 CHOP"
+        else:
+            regime_badge = "↔️ RANGE"
+
+        ttl_min = max(1, round(c.ttl_s / 60.0))
+
+        # HTML formatting with dynamic sub-$1 precision
         safe_sig_id = html.escape(str(c.sig_id))
         safe_pair = html.escape(str(c.pair))
-        safe_venue = html.escape(str(c.venue).upper())
-        safe_strat = html.escape(str(c.strat))
-        safe_ver = html.escape(str(c.ver))
         safe_reason = html.escape(str(c.reason))
-        safe_inval = html.escape(str(inval_str))
+
+        subs = decision.sub_scores
+        score_val = round((decision.conf_raw or 0.84) * 100)
+        inval_raw = getattr(c, "inval", None) or getattr(c, "invalidation", None) or "Adverse break of SL / regime shift"
+        if isinstance(inval_raw, (list, tuple)):
+            inval_str = ", ".join(str(x) for x in inval_raw)
+        else:
+            inval_str = str(inval_raw)
+        safe_inval = html.escape(inval_str)
 
         entry_lo_str = format_price(c.entry_lo)
         entry_hi_str = format_price(c.entry_hi)
+        entry_mid_str = format_price(entry_mid)
         sl_str = format_price(c.sl)
         tp1_str = format_price(tp1)
         tp2_str = format_price(tp2)
         entry_mid_plain = format_price(entry_mid, include_commas=False)
 
+        # TP levels block (omit TP3 completely if <= 0 or 0% tranche)
+        tp_lines = [
+            f"🎯 <b>TP1 ({tp1_pct}%):</b> <code>${tp1_str}</code> (<code>+{tp1_pct_gain:.2f}% / +{tp1_r:.1f}R</code>)",
+            f"🚀 <b>TP2 ({tp2_pct}%):</b> <code>${tp2_str}</code> (<code>+{tp2_pct_gain:.2f}% / +{tp2_r:.1f}R</code>)",
+        ]
+        if tp3 > 0.0 and tp3_pct > 0 and len(c.tp) >= 3:
+            tp3_str = format_price(tp3)
+            tp_lines.append(
+                f"🏁 <b>TP3 ({tp3_pct}%):</b> <code>${tp3_str}</code> (<code>+{tp3_pct_gain:.2f}% / +{tp3_r:.1f}R</code>)"
+            )
+        tp_block = "\n".join(tp_lines)
+
+        pos_inr_str = f"approx. ₹{notional_inr:,.0f}"
+        risk_inr_str = f"approx. ₹{risk_inr:,.0f}"
+
         card = (
-            f"<b>{action_tag}</b> · <b>#{safe_sig_id}</b> · TTL: {c.ttl_s}s\n"
+            f"💎 <b>EDGE QUANT | Arun — The Crypto Researcher</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Instrument:</b> <code>{safe_pair}</code> ({safe_venue} {contract_type})\n"
-            f"• <b>Setup:</b> <code>{safe_strat}</code> (v{safe_ver}) · {dir_emoji}\n"
-            f"• <b>Entry Zone:</b> <code>{entry_lo_str}{curr_suf} - {entry_hi_str}{curr_suf}</code> (Limit IOC)\n"
-            f"• <b>Stop Loss:</b> <code>{sl_str}{curr_suf}</code> ({sl_pct:+.2f}% · Risk Protected)\n"
-            f"• <b>TP1 (50%):</b> <code>{tp1_str}{curr_suf}</code> ({tp1_pct_gain:+.2f}% · Move SL to BE)\n"
-            f"• <b>TP2 (30%):</b> <code>{tp2_str}{curr_suf}</code> ({tp2_pct_gain:+.2f}% · Trail to TP1)\n"
-            f"• <b>TP3 (20%):</b> Trail 1H EMA20\n"
-            f"• <b>Risk Sizing:</b> <code>{app_risk_pct*100:.2f}%</code> equity ({notional_str} notional)\n"
-            f"• <b>Confidence:</b> <code>{decision.conf_final:.2f}</code>\n"
-            f"  <code>[Setup {subs.setup:.2f} | Align {subs.align:.2f} | Regime {subs.regime:.2f} | Rail {subs.rail:.2f}]</code>\n"
-            f"• <b>Invalidation:</b> <code>{safe_inval}</code>\n"
-            f"• <b>Rationale:</b> <i>{safe_reason}</i>\n"
+            f"{dir_emoji} · {tier_badge} | <b>{safe_pair}</b> | <code>{strat_badge}</code> | <b>{venue_str}</b> | <code>#{safe_sig_id}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💡 <b>Action:</b> Tap button below or type <code>/fill {safe_sig_id} {entry_mid_plain}</code>"
+            f"📍 <b>Entry:</b> <code>${entry_lo_str}</code> – <code>${entry_hi_str}</code> (Mid: <code>${entry_mid_str}</code>)\n"
+            f"🛑 <b>SL:</b> <code>${sl_str}</code> (<code>{sl_pct:+.2f}% / -1.0R</code>)\n"
+            f"{tp_block}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>Position Size:</b> ${notional_usd:,.2f} USDT notional ({pos_inr_str})\n"
+            f"• <b>Risk:</b> <code>{app_risk_pct*100:.2f}%</code> equity (${risk_usd:,.2f} USDT | {risk_inr_str})\n"
+            f"• <b>Capital at Risk (max loss to SL):</b> ${risk_usd:,.2f} USDT | 📐 <b>Qty:</b> <code>{qty_str}</code> | ⚡ <b>Eff. Lev:</b> <code>{eff_lev:.1f}x</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"⚡ <b>Quality Score:</b> <code>{score_val}/100 (Uncalibrated EV)</code>\n"
+            f"📊 <b>Sub-scores:</b> <code>Setup: {int(subs.setup*100)}% | Align: {int(subs.align*100)}% | Regime: {int(subs.regime*100)}% | Rail: {int(subs.rail*100)}%</code>\n"
+            f"⚠️ <b>Invalidation:</b> <i>{safe_inval}</i>\n"
+            f"⏳ <b>Signal Expiry:</b> <code>{ttl_min}m (Auto-stale)</code> | 🧠 <b>Edge:</b> <i>{safe_reason}</i> | {regime_badge}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"💡 <b>Action:</b> Tap button below or type <code>/fill {safe_sig_id} {entry_mid_plain}</code>\n"
+            f"✍️ <i>Arun — The Crypto Researcher</i>"
         )
 
         keyboard = self.build_inline_keyboard(c.sig_id, entry_mid)

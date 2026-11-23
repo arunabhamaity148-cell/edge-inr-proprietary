@@ -132,45 +132,49 @@ class VetoService:
         signals_this_week = 0
         opposite_position_exists = False
         cluster_aggregate_risk = 0.0
+        conn = None
         try:
             db_path = getattr(self.ledger, "db_path", "/var/lib/edge/edge.db")
             if Path(db_path).exists():
-                with sqlite3.connect(str(db_path), timeout=1.0) as conn:
-                    # 1. Open positions (ACTIVE / PENDING)
-                    cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING');")
-                    row = cur.fetchone()
-                    if row:
-                        open_positions = int(row[0])
+                conn = sqlite3.connect(str(db_path), timeout=1.0)
+                # 1. Open positions (ACTIVE / PENDING)
+                cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING');")
+                row = cur.fetchone()
+                if row:
+                    open_positions = int(row[0])
 
-                    # 2. Signals this week (last 7 days)
-                    now_ms = int(time.time() * 1000)
-                    week_ago_ms = now_ms - (7 * 86400 * 1000)
-                    cur = conn.execute("SELECT count(*) FROM signals WHERE created_at >= ?;", (week_ago_ms,))
-                    row = cur.fetchone()
-                    if row:
-                        signals_this_week = int(row[0])
+                # 2. Signals this week (last 7 days)
+                now_ms = int(time.time() * 1000)
+                week_ago_ms = now_ms - (7 * 86400 * 1000)
+                cur = conn.execute("SELECT count(*) FROM signals WHERE created_at >= ?;", (week_ago_ms,))
+                row = cur.fetchone()
+                if row:
+                    signals_this_week = int(row[0])
 
-                    # 3. Opposite position exists
-                    opp_dir = "SHORT" if cand_dir.upper() == "LONG" else "LONG"
-                    norm = _norm_sym(pair)
-                    cur = conn.execute(
-                        "SELECT count(*) FROM signals WHERE (pair = ? OR replace(replace(replace(pair, '/', ''), ':', '_'), '-', '_') = ?) "
-                        "AND dir = ? AND state IN ('ACTIVE', 'PENDING');",
-                        (pair, norm, opp_dir),
-                    )
-                    row = cur.fetchone()
-                    if row and int(row[0]) > 0:
-                        opposite_position_exists = True
+                # 3. Opposite position exists
+                opp_dir = "SHORT" if cand_dir.upper() == "LONG" else "LONG"
+                norm = _norm_sym(pair)
+                cur = conn.execute(
+                    "SELECT count(*) FROM signals WHERE (pair = ? OR replace(replace(replace(pair, '/', ''), ':', '_'), '-', '_') = ?) "
+                    "AND dir = ? AND state IN ('ACTIVE', 'PENDING');",
+                    (pair, norm, opp_dir),
+                )
+                row = cur.fetchone()
+                if row and int(row[0]) > 0:
+                    opposite_position_exists = True
 
-                    # 4. Cluster aggregate risk pct
-                    cur = conn.execute(
-                        "SELECT coalesce(sum(approved_risk_pct), 0.0) FROM signals WHERE state IN ('ACTIVE', 'PENDING');"
-                    )
-                    row = cur.fetchone()
-                    if row:
-                        cluster_aggregate_risk = float(row[0])
+                # 4. Cluster aggregate risk pct
+                cur = conn.execute(
+                    "SELECT coalesce(sum(approved_risk_pct), 0.0) FROM signals WHERE state IN ('ACTIVE', 'PENDING');"
+                )
+                row = cur.fetchone()
+                if row:
+                    cluster_aggregate_risk = float(row[0])
         except Exception as e:
             logger.debug(f"[VETO] DB risk metrics query error: {e}")
+        finally:
+            if conn:
+                conn.close()
         return open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk
 
     async def load_killswitch_state(self) -> None:
