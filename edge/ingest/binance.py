@@ -68,7 +68,8 @@ class BinanceFeed:
         # Real-time state cache for mark prices and sequence gap detection
         self._latest_mark_price: dict[str, float] = {}
         self._last_u: dict[str, int] = {}
-        self._stale_until: float = 0.0
+        self._depth_stale_until: dict[str, float] = {}
+        self._feed_stale_until: dict[str, float] = {}
         self._running: bool = False
         self._tasks: list[asyncio.Task[Any]] = []
 
@@ -80,13 +81,19 @@ class BinanceFeed:
             s = s.split(":")[0]
         return s.lower()
 
+    def is_depth_stale(self, sym: str) -> bool:
+        """Check if depth for a specific symbol is within cooldown."""
+        return time.time() < self._depth_stale_until.get(sym.upper(), 0.0)
+
     @property
     def is_stale(self) -> bool:
-        return time.time() < self._stale_until
+        """Backward compatibility: depth20 is decoupled from klines; klines are not globally stale."""
+        return False
 
     def reset_sequence_state(self) -> None:
         """Reset sequence tracking dictionary on reconnect to prevent false gap alarms."""
         self._last_u.clear()
+        self._depth_stale_until.clear()
 
     def build_public_stream_url(self) -> str:
         """Streams for /public: depth20@100ms for each symbol."""
@@ -132,7 +139,7 @@ class BinanceFeed:
                 quote_volume=float(k.get("q", 0.0)),
                 trades=int(k.get("n", 0)),
                 is_closed=bool(k.get("x", False)),
-                stale=self.is_stale,
+                stale=False,  # P1-8: Decoupled from depth sequence gaps
             )
             if self.on_bar_cb:
                 await self.on_bar_cb(bar)
@@ -147,11 +154,11 @@ class BinanceFeed:
 
             last_u = self._last_u.get(stream_key)
             if last_u is not None and pu != last_u:
-                logger.warning(
-                    f"[BINANCE_GAP] Sequence break detected on {stream_key}: "
-                    f"expected pu={last_u}, got {pu}. Enforcing 60s stale cooldown."
+                logger.info(
+                    f"[BINANCE_DEPTH] Top-20 snapshot sequence skip on {stream_key}: "
+                    f"expected pu={last_u}, got {pu}. Scoping depth cooldown strictly to {sym}."
                 )
-                self._stale_until = time.time() + 60.0
+                self._depth_stale_until[sym] = time.time() + 60.0
 
             self._last_u[stream_key] = u
 
@@ -300,7 +307,7 @@ class BinanceFeed:
                     f"[BINANCE_FEED:{name}] Connection error: {e}. "
                     f"Reconnecting in {sleep_duration:.2f}s (backoff={current_backoff:.1f}s, max={backoff_max}s)..."
                 )
-                self._stale_until = time.time() + 60.0
+                self._feed_stale_until[name] = time.time() + 60.0
                 await asyncio.sleep(sleep_duration)
                 current_backoff = min(backoff_max, current_backoff * backoff_factor)
 

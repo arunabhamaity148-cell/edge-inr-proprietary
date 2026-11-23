@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
-from typing import Final
+from typing import Any, Final
 
 import aiohttp
 
@@ -232,30 +232,34 @@ async def bootstrap_klines(
             f"{len(timeframes)} TFs ({len(tasks)} requests, concurrency={max_concurrency})..."
         )
 
-        completed = await asyncio.wait_for(
-            asyncio.gather(*tasks, return_exceptions=True),
-            timeout=overall_timeout_s,
-        )
+        async def _run_fetch(k: tuple[str, str], coro: Any) -> None:
+            try:
+                res = await coro
+                if isinstance(res, list):
+                    results[k] = res
+                else:
+                    results[k] = []
+            except Exception as e:
+                logger.warning(f"[BOOTSTRAP] Task failed for {k}: {e}")
+                results[k] = []
 
-        for key, res in zip(task_keys, completed):
-            if isinstance(res, list):
-                results[key] = res
-            elif isinstance(res, Exception):
-                logger.warning(f"[BOOTSTRAP] Task failed for {key}: {res}")
-                results[key] = []
-            else:
-                results[key] = []
+        task_objs = [asyncio.create_task(_run_fetch(k, t)) for k, t in zip(task_keys, tasks)]
+        _done, pending = await asyncio.wait(task_objs, timeout=overall_timeout_s)
+
+        if pending:
+            logger.warning(
+                f"[BOOTSTRAP] Overall bootstrap timed out after {overall_timeout_s:.1f}s "
+                f"({len(pending)} pending tasks cancelled); continuing boot with {len(results)} completed series."
+            )
+            for p in pending:
+                p.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
         total_bars = sum(len(b) for b in results.values())
         logger.info(
             f"[BOOTSTRAP] Bootstrap complete: loaded {total_bars} closed bars across {len(results)} series."
         )
 
-    except TimeoutError:
-        logger.warning(
-            f"[BOOTSTRAP] Overall bootstrap timed out after {overall_timeout_s:.1f}s; "
-            f"continuing boot with available bars."
-        )
     except Exception as exc:
         logger.warning(f"[BOOTSTRAP] Bootstrap encountered unexpected error: {exc}", exc_info=True)
     finally:

@@ -141,13 +141,11 @@ class FeaturesService:
         )
 
     async def _publish_feature_event(self, feat: FeatureEvent, norm_sym: str) -> None:
-        """Publish FeatureEvent to venue.symbol and venue.symbol.timeframe subjects."""
-        subject = f"{SUBJECT_V2_FEATURE_PREFIX}{feat.venue}.{norm_sym}"
+        """Publish FeatureEvent strictly to the per-timeframe subject (P1-14 deduplication)."""
         subject_tf = f"{SUBJECT_V2_FEATURE_PREFIX}{feat.venue}.{norm_sym}.{feat.timeframe}"
-        await self.bus.publish(subject, feat)
         await self.bus.publish(subject_tf, feat)
         logger.debug(
-            f"[FEATURES] Published {subject} and {subject_tf}: "
+            f"[FEATURES] Published {subject_tf}: "
             f"close={feat.close} atr={feat.atr_14:.2f} rvol={feat.rvol_20:.2f} trend={feat.trend_state}"
         )
 
@@ -277,7 +275,7 @@ async def main() -> None:
 
     svc = FeaturesService(bus)
 
-    breaker = MemoryBreaker(memory_max_mb=220, proc_name="P3:features")
+    breaker = MemoryBreaker(memory_max_mb=150, proc_name="P3:features")
 
     async def heartbeat_loop() -> None:
         logger.info("[FEATURES] Heartbeat loop started (proc=P3:features).")

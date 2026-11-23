@@ -644,7 +644,7 @@ async def main() -> None:
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.liq.>", svc.on_liq_msg)
-    await bus.subscribe("v2.feature.>", svc.on_feature_msg)
+    await bus.subscribe("v2.feature.*.*.*", svc.on_feature_msg)
     await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
     await bus.subscribe(SUBJECT_HEALTH_BEAT, svc.on_heartbeat_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)

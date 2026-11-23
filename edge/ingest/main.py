@@ -114,6 +114,17 @@ async def main() -> None:
 
     hb_task = asyncio.create_task(heartbeat_loop())
 
+    _last_pub_err_log: dict[str, float] = {}
+
+    def _log_pub_error(channel: str, subject: str, exc: Exception, interval_s: float = 10.0) -> None:
+        """P2-9: Rate-limited warning for NATS transport drops instead of swallowed debug logs."""
+        now = time.time()
+        if now - _last_pub_err_log.get(channel, 0.0) >= interval_s:
+            _last_pub_err_log[channel] = now
+            logger.warning(f"[INGEST] Failed to publish {channel} on {subject}: {exc}")
+
+    _last_funding_pub: dict[str, tuple[float, float]] = {}
+
     async def on_bar(bar: Bar) -> None:
         nonlocal last_event_ts, last_binance_ts, last_coindcx_ts
         last_event_ts = time.time()
@@ -145,7 +156,7 @@ async def main() -> None:
         try:
             await bus.publish(v2_subject, bar)
         except Exception as exc:
-            logger.debug(f"[INGEST] Failed to publish bar {v2_subject}: {exc}")
+            _log_pub_error("bar", v2_subject, exc)
 
     async def on_tick(tick: Tick) -> None:
         nonlocal last_event_ts, last_binance_ts, last_coindcx_ts
@@ -159,7 +170,7 @@ async def main() -> None:
         try:
             await bus.publish(v2_subject, tick)
         except Exception as exc:
-            logger.debug(f"[INGEST] Failed to publish tick {v2_subject}: {exc}")
+            _log_pub_error("tick", v2_subject, exc)
 
     async def on_mark(mark: MarkPriceEvent) -> None:
         nonlocal last_event_ts, last_binance_ts
@@ -170,7 +181,7 @@ async def main() -> None:
         try:
             await bus.publish(subject, mark)
         except Exception as exc:
-            logger.debug(f"[INGEST] Failed to publish mark {subject}: {exc}")
+            _log_pub_error("mark", subject, exc)
 
     async def on_depth(depth: DepthEvent) -> None:
         nonlocal last_event_ts, last_binance_ts, last_coindcx_ts
@@ -184,18 +195,26 @@ async def main() -> None:
         try:
             await bus.publish(subject, depth)
         except Exception as exc:
-            logger.debug(f"[INGEST] Failed to publish depth {subject}: {exc}")
+            _log_pub_error("depth", subject, exc)
 
     async def on_funding(fund: FundingEvent) -> None:
         nonlocal last_event_ts, last_binance_ts
         last_event_ts = time.time()
         last_binance_ts = last_event_ts
         norm = _norm_sym(fund.symbol, venue=fund.venue)
+        key = f"{fund.venue}:{norm}"
+        now = time.time()
+        last_ts, last_rate = _last_funding_pub.get(key, (0.0, -999.0))
+        # P2-10: Throttle funding JetStream publishes to once per 60s or on material rate change (> 1e-6)
+        if (now - last_ts < 60.0) and abs(fund.funding_rate - last_rate) <= 1e-6:
+            return
+        _last_funding_pub[key] = (now, fund.funding_rate)
+
         subject = f"{SUBJECT_V2_FUNDING_PREFIX}{fund.venue}.{norm}"
         try:
             await bus.publish(subject, fund)
         except Exception as exc:
-            logger.debug(f"[INGEST] Failed to publish funding {subject}: {exc}")
+            _log_pub_error("funding", subject, exc)
 
     async def on_liq(liq: LiquidationEvent) -> None:
         nonlocal last_event_ts, last_binance_ts
@@ -206,7 +225,7 @@ async def main() -> None:
         try:
             await bus.publish(subject, liq)
         except Exception as exc:
-            logger.debug(f"[INGEST] Failed to publish liquidation {subject}: {exc}")
+            _log_pub_error("liq", subject, exc)
 
     async def on_oi(oi: OpenInterestEvent) -> None:
         nonlocal last_event_ts, last_binance_ts
@@ -217,7 +236,7 @@ async def main() -> None:
         try:
             await bus.publish(subject, oi)
         except Exception as exc:
-            logger.debug(f"[INGEST] Failed to publish open interest {subject}: {exc}")
+            _log_pub_error("oi", subject, exc)
 
     binance_symbols = cfg.binance.symbols if hasattr(cfg.binance, "symbols") and cfg.binance.symbols else ["BTCUSDT", "ETHUSDT"]
     binance_feed = BinanceFeed(

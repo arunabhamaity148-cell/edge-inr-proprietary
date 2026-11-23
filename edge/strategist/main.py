@@ -1058,7 +1058,7 @@ async def main() -> None:
 
     async def _heartbeat_loop() -> None:
         logger.info("[STRATEGIST] Heartbeat loop started (proc=P4:strategist)")
-        breaker = MemoryBreaker(memory_max_mb=320, proc_name="P4:strategist")
+        breaker = MemoryBreaker(memory_max_mb=200, proc_name="P4:strategist")
         while True:
             breaker.check_or_exit()
             try:
@@ -1122,7 +1122,7 @@ async def main() -> None:
     # 1. Subscribe to canonical closed bars FIRST with seam buffer active
     svc._bootstrapping = True
     await bus.subscribe("v2.bar.>", svc.on_bar_msg)
-    await bus.subscribe("v2.feature.>", svc.on_feature_msg)
+    await bus.subscribe("v2.feature.*.*.*", svc.on_feature_msg)
     await bus.subscribe("v2.funding.>", svc.on_funding_msg)
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
