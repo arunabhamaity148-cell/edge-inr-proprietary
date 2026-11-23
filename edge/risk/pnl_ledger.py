@@ -64,6 +64,26 @@ class PnLLedger:
         self.current_week = f"{iso_year}-W{iso_week:02d}"
         self.current_month = now_dt.strftime("%Y-%m")
 
+    @classmethod
+    def from_config(cls, cfg: Any) -> "PnLLedger":
+        """Build PnLLedger using live RiskConfig limits and INR->USD equity."""
+        risk = getattr(cfg, "risk", None)
+        daily = float(getattr(risk, "daily_loss_limit_pct", getattr(risk, "daily_loss_cap_pct", getattr(risk, "max_daily_loss_pct", 0.03))) or 0.03)
+        weekly = float(getattr(risk, "weekly_loss_limit_pct", getattr(risk, "weekly_loss_cap_pct", getattr(risk, "max_weekly_loss_pct", 0.06))) or 0.06)
+        monthly = float(getattr(risk, "monthly_loss_limit_pct", getattr(risk, "monthly_loss_cap_pct", getattr(risk, "max_monthly_loss_pct", 0.10))) or 0.10)
+        consec = int(getattr(risk, "consecutive_loss_limit", getattr(risk, "max_consecutive_losses", 8)) or 8)
+        eq_inr = float(getattr(risk, "equity_inr", getattr(risk, "capital_inr", getattr(risk, "account_equity_inr", 500000.0))) or 500000.0)
+        fx = float(getattr(risk, "default_usdt_inr", getattr(risk, "usdt_inr", 90.0)) or 90.0)
+        eq_usd = round(eq_inr / fx, 2) if fx > 0 else 5555.56
+        return cls(
+            db_path=cfg.db.path,
+            daily_loss_limit_pct=daily,
+            weekly_loss_limit_pct=weekly,
+            monthly_loss_limit_pct=monthly,
+            consecutive_loss_limit=consec,
+            default_equity_usd=eq_usd,
+        )
+
     def check_rollover(self) -> bool:
         """Detect date/week/month transitions and reset period metrics."""
         now_dt = datetime.datetime.now(datetime.UTC)
@@ -263,9 +283,42 @@ class PnLLedger:
         """Consecutive loss count reached threshold."""
         return self.consecutive_losses >= self.consecutive_loss_limit
 
+    async def refresh(self) -> None:
+        """Reload live PnL aggregates and consecutive_losses from SQLite with rollover."""
+        self.check_rollover()
+        try:
+            async with get_db_connection(self.db_path) as conn:
+                cur = await conn.execute(
+                    "SELECT COALESCE(SUM(net_pnl_pct), 0.0) FROM pnl_ledger WHERE date_utc = ?;",
+                    (self.current_date,),
+                )
+                row = await cur.fetchone()
+                self.daily_pnl_pct = float(row[0]) if row else 0.0
+
+                cur = await conn.execute(
+                    "SELECT COALESCE(SUM(net_pnl_pct), 0.0) FROM pnl_ledger WHERE week_utc = ?;",
+                    (self.current_week,),
+                )
+                row = await cur.fetchone()
+                self.weekly_pnl_pct = float(row[0]) if row else 0.0
+
+                cur = await conn.execute(
+                    "SELECT COALESCE(SUM(net_pnl_pct), 0.0) FROM pnl_ledger WHERE month_utc = ?;",
+                    (self.current_month,),
+                )
+                row = await cur.fetchone()
+                self.monthly_pnl_pct = float(row[0]) if row else 0.0
+
+                cur = await conn.execute("SELECT v FROM risk_state WHERE k = 'consecutive_losses';")
+                row = await cur.fetchone()
+                self.consecutive_losses = int(row[0]) if row else 0
+        except Exception as exc:
+            logger.warning(f"[PNL_LEDGER] Refresh error from SQLite: {exc}")
+
     @property
     def is_halted(self) -> bool:
         """True if ANY circuit breaker loss limit is currently breached."""
+        self.check_rollover()
         return (
             self.is_daily_halted
             or self.is_weekly_halted

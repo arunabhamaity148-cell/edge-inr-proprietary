@@ -158,7 +158,7 @@ class TrackerService:
         self._last_event_ts = time.time()
         sig_id = ""
         px = 0.0
-        qty = 1.0
+        qty = 0.0
         try:
             fill = decode(raw_bytes, OrderFill)
             sig_id = fill.sig_id
@@ -169,7 +169,7 @@ class TrackerService:
                 payload = json.loads(raw_bytes.decode("utf-8"))
                 sig_id = str(payload.get("sig_id", ""))
                 px = float(payload.get("px", payload.get("fill_price", 0.0)))
-                qty = float(payload.get("qty", payload.get("fill_qty", 1.0)))
+                qty = float(payload.get("qty", payload.get("fill_qty", 0.0)))
             except Exception as e:
                 logger.debug(f"[TRACKER] Execution fill decode notice: {e}")
                 return
@@ -188,7 +188,7 @@ class TrackerService:
             action = ack.action.upper()
 
             if action == "FILL":
-                confirmed = await self.tracker.confirm_fill(sig_id, fill_price=ack.price, fill_qty=ack.qty or 1.0)
+                confirmed = await self.tracker.confirm_fill(sig_id, fill_price=ack.price, fill_qty=ack.qty or 0.0)
                 if confirmed:
                     logger.info(f"[TRACKER] JournalAck FILL confirmed for #{sig_id} at {ack.price:,.2f} -> ACTIVE.")
 
@@ -212,7 +212,9 @@ class TrackerService:
                 if trade and self.pnl_ledger and exit_px > 0:
                     entry_px = float(trade.get("entry_price") or trade.get("entry_lo", exit_px))
                     initial_sl = float(trade.get("initial_sl") or trade.get("sl", entry_px))
-                    qty = float(ack.qty if ack.qty > 0 else trade.get("qty", 1.0))
+                    _app_not = float(trade.get("approved_notional") or 0.0)
+                    _fb_qty = float(trade.get("qty") or (round(_app_not / entry_px, 8) if (_app_not > 0 and entry_px > 0) else 1.0))
+                    qty = float(ack.qty) if (ack.qty and ack.qty > 0 and not (ack.qty == 1.0 and abs(_fb_qty - 1.0) > 0.01)) else _fb_qty
                     dir_str = trade.get("dir", "LONG")
                     sym = trade.get("pair") or trade.get("symbol") or "BTC_USDT"
                     venue = trade.get("venue", "coindcx")
@@ -255,7 +257,7 @@ async def main() -> None:
 
     cfg = load_config()
     db = await init_db(cfg.db.path)
-    pnl_ledger = PnLLedger(cfg.db.path)
+    pnl_ledger = PnLLedger.from_config(cfg)
     await pnl_ledger.initialize()
 
     bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)

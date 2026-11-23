@@ -1,3 +1,4 @@
+import math
 """EDGE/INR Telegram Interface & Notification Bot.
 
 Blueprint §4.2, §4.3:
@@ -486,6 +487,25 @@ class TelegramBridge:
                 logger.debug(f"[TG_BRIDGE] _resolve_sig_info notice: {e}")
             return "LONG", "BTC_USDT", "coindcx"
 
+        async def _resolve_sig_qty(sig_id: str, px: float) -> tuple[float, bool]:
+            try:
+                sig = await self.db.get_signal(sig_id)
+                if sig:
+                    app_not = float(sig.get("approved_notional") or 0.0)
+                    if app_not > 0 and px > 0:
+                        return round(app_not / px, 8), True
+                    return 1.0, True
+            except Exception as e:
+                logger.debug(f"[TG_BRIDGE] _resolve_sig_qty notice: {e}")
+            return 1.0, False
+
+        def _fmt_px(v: float) -> str:
+            if v >= 100.0:
+                return f"{v:,.2f}"
+            if v >= 1.0:
+                return f"{v:,.4f}"
+            return f"{v:,.5f}"
+
         @self.dp.message(Command("pause"))
         async def cmd_pause(message: Message):
             if not self._is_authorized(message):
@@ -518,8 +538,13 @@ class TelegramBridge:
             user_id = message.from_user.id if message.from_user else 0
             try:
                 await self.db.set_config("killswitch", "0")
+                from edge.store.db import get_db_connection
+                _dbp = getattr(self.db, "db_path", getattr(self.db, "path", "/var/lib/edge/edge.db"))
+                async with get_db_connection(_dbp) as _conn:
+                    await _conn.execute("UPDATE risk_state SET v = '0' WHERE k = 'consecutive_losses';")
+                    await _conn.commit()
             except Exception as e:
-                logger.error(f"[TG_BRIDGE] DB killswitch reset error: {e}")
+                logger.error(f"[TG_BRIDGE] DB killswitch/loss reset error: {e}")
 
             if self.bus is not None:
                 try:
@@ -657,6 +682,13 @@ class TelegramBridge:
                     sig_id = self._last_signal_id or "UNKNOWN"
                     px = float(parts[0].replace(",", ""))
 
+                if not math.isfinite(px) or px <= 0:
+                    raise ValueError("non-finite or non-positive price")
+                fill_qty, sig_exists = await _resolve_sig_qty(sig_id, px)
+                if not sig_exists:
+                    await message.reply(f"⚠️ Signal <code>#{html.escape(sig_id)}</code> not found in DB.", parse_mode=ParseMode.HTML)
+                    return
+
                 now_ms = int(time.time() * 1000)
                 direction, pair, venue = await _resolve_sig_info(sig_id)
                 fill_side = "SELL" if direction == "SHORT" else "BUY"
@@ -666,7 +698,7 @@ class TelegramBridge:
                         sig_id=sig_id,
                         side=fill_side,
                         px=px,
-                        qty=1.0,
+                        qty=fill_qty,
                         fee=0.0,
                         slip_bps=0.0,
                         ts=now_ms,
@@ -683,20 +715,20 @@ class TelegramBridge:
                             symbol=pair,
                             venue=venue,
                             fill_price=px,
-                            fill_qty=1.0,
+                            fill_qty=fill_qty,
                             fee_inr=0.0,
                             status="FILLED",
                             reason="telegram_manual_fill",
                             ts=now_ms,
                         )
                         await self.bus.publish(SUBJECT_EXECUTION_FILL, fill_event)
-                        ack = JournalAck(sig_id=sig_id, action="FILL", price=px, qty=1.0, ts=now_ms)
+                        ack = JournalAck(sig_id=sig_id, action="FILL", price=px, qty=fill_qty, ts=now_ms)
                         await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Failed to publish fill/ack event: {bus_err}")
 
                 quote_curr = "INR" if "INR" in pair else "USDT"
-                await message.reply(f"✅ Fill acknowledgment recorded at `{px:,.2f}` {quote_curr}. Journal updated.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply(f"✅ Fill recorded at `{_fmt_px(px)}` {quote_curr} (qty `{fill_qty:.6g}`). Journal updated.", parse_mode=ParseMode.MARKDOWN)
             except ValueError:
                 await message.reply("⚠️ Invalid price format. Example: <code>/fill 5198000</code>", parse_mode=ParseMode.HTML)
 
@@ -717,6 +749,9 @@ class TelegramBridge:
                     sig_id = self._last_signal_id or "UNKNOWN"
                     px = float(parts[0].replace(",", ""))
 
+                if not math.isfinite(px) or px <= 0:
+                    raise ValueError("non-finite or non-positive price")
+                sl_qty, _sig_exists = await _resolve_sig_qty(sig_id, px)
                 now_ms = int(time.time() * 1000)
                 direction, _pair, _venue = await _resolve_sig_info(sig_id)
                 exit_side = "BUY" if direction == "SHORT" else "SELL"
@@ -727,7 +762,7 @@ class TelegramBridge:
                         sig_id=sig_id,
                         side=exit_side,
                         px=px,
-                        qty=1.0,
+                        qty=sl_qty,
                         fee=0.0,
                         slip_bps=0.0,
                         ts=now_ms,
@@ -737,7 +772,7 @@ class TelegramBridge:
 
                 if self.bus is not None:
                     try:
-                        ack = JournalAck(sig_id=sig_id, action="SL", price=px, qty=1.0, ts=now_ms)
+                        ack = JournalAck(sig_id=sig_id, action="SL", price=px, qty=sl_qty, ts=now_ms)
                         await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Failed to publish sl ack: {bus_err}")
@@ -1103,6 +1138,7 @@ class TelegramBridge:
                 except ValueError:
                     px_f = 0.0
 
+                fill_qty, _sig_exists = await _resolve_sig_qty(sig_id, px_f)
                 direction, pair, venue = await _resolve_sig_info(sig_id)
                 fill_side = "SELL" if direction == "SHORT" else "BUY"
 
@@ -1111,7 +1147,7 @@ class TelegramBridge:
                         sig_id=sig_id,
                         side=fill_side,
                         px=px_f,
-                        qty=1.0,
+                        qty=fill_qty,
                         fee=0.0,
                         slip_bps=0.0,
                         ts=now_ms,
@@ -1128,22 +1164,22 @@ class TelegramBridge:
                             symbol=pair,
                             venue=venue,
                             fill_price=px_f,
-                            fill_qty=1.0,
+                            fill_qty=fill_qty,
                             fee_inr=0.0,
                             status="FILLED",
                             reason="telegram_button_fill",
                             ts=now_ms,
                         )
                         await self.bus.publish(SUBJECT_EXECUTION_FILL, fill_event)
-                        ack = JournalAck(sig_id=sig_id, action="FILL", price=px_f, qty=1.0, ts=now_ms)
+                        ack = JournalAck(sig_id=sig_id, action="FILL", price=px_f, qty=fill_qty, ts=now_ms)
                         await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Button fill NATS publish failed: {bus_err}")
 
-                await call.answer(f"Fill confirmed for #{sig_id} at {px_f:,.2f} USDT!")
+                await call.answer(f"Fill confirmed for #{sig_id} at {_fmt_px(px_f)} USDT!")
                 if call.message:
                     await call.message.reply(
-                        f"✅ <b>Fill Confirmed via Button</b> for <code>#{html.escape(sig_id)}</code> at <code>{px_f:,.2f} USDT</code>.\nTrade is now ACTIVE and tracked.",
+                        f"✅ <b>Fill Confirmed via Button</b> for <code>#{html.escape(sig_id)}</code> at <code>{_fmt_px(px_f)} USDT</code> (qty <code>{fill_qty:.6g}</code>).\nTrade is now ACTIVE and tracked.",
                         parse_mode=ParseMode.HTML,
                     )
             elif data.startswith("act:cancel:"):

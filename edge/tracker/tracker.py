@@ -96,35 +96,61 @@ class TradeTracker:
         ts_utc = int(sig.get("ts_utc", now_ms))
         expiry_ts = ts_utc + (ttl_s * 1000)
 
+        app_notional = float(sig.get("approved_notional") or 0.0)
+        est_qty = round(app_notional / entry_mid, 8) if (app_notional > 0 and entry_mid > 0) else float(sig.get("qty") or 1.0)
         trade_record = {
             **sig,
             "state": TradeState.PENDING.value,
             "current_sl": initial_sl,
             "initial_sl": initial_sl,
             "entry_price": entry_mid,
+            "qty": est_qty,
             "expiry_ts": expiry_ts,
             "ttl_s": ttl_s,
         }
         self._pending_trades[sig_id] = trade_record
         logger.info("trade_registered_as_pending", sig_id=sig_id, pair=sig.get("pair"), expiry_ts=expiry_ts)
 
-    async def confirm_fill(self, sig_id: str, fill_price: float, fill_qty: float = 1.0) -> bool:
+    async def confirm_fill(self, sig_id: str, fill_price: float, fill_qty: float = 0.0) -> bool:
         """Transition trade from PENDING to ACTIVE upon validated fill acknowledgment (P0-08)."""
         trade = self._pending_trades.pop(sig_id, None)
         if trade is None:
             if sig_id in self._active_trades:
-                self._active_trades[sig_id]["entry_price"] = fill_price
+                self._active_trades[sig_id]["entry_price"] = float(fill_price)
+                if fill_qty and fill_qty > 0 and fill_qty != 1.0:
+                    self._active_trades[sig_id]["qty"] = float(fill_qty)
                 return True
             logger.warning("fill_received_for_unknown_or_expired_trade", sig_id=sig_id)
             return False
 
+        app_notional = float(trade.get("approved_notional") or 0.0)
+        if fill_qty and fill_qty > 0 and not (
+            fill_qty == 1.0 and app_notional > 0 and fill_price > 0 and abs(app_notional / fill_price - 1.0) > 0.01
+        ):
+            resolved_qty = float(fill_qty)
+        elif app_notional > 0 and fill_price > 0:
+            resolved_qty = round(app_notional / float(fill_price), 8)
+        else:
+            resolved_qty = float(trade.get("qty") or 1.0)
+
         trade["state"] = TradeState.ACTIVE.value
         trade["entry_price"] = float(fill_price)
-        trade["qty"] = float(fill_qty)
+        trade["qty"] = resolved_qty
         self._active_trades[sig_id] = trade
 
+        # Reset tick wick cache to fill price so pre-fill ticks never cause instant false SL/TP (P0-3)
+        sym = str(trade.get("pair") or trade.get("symbol") or "")
+        venue = str(trade.get("venue", "coindcx"))
+        if sym:
+            clean_sym = _normalize_key(sym, venue=venue)
+            raw_sym = sym.upper().replace("/", "").replace(":", "").replace("-", "")
+            for _k in (clean_sym, raw_sym):
+                if _k in self._tick_cache:
+                    self._tick_cache[_k]["high_wick"] = float(fill_price)
+                    self._tick_cache[_k]["low_wick"] = float(fill_price)
+
         await self.db.update_signal_fill(sig_id, entry_price=fill_price, state=TradeState.ACTIVE.value)
-        logger.info("trade_transitioned_to_active", sig_id=sig_id, fill_price=fill_price, qty=fill_qty)
+        logger.info("trade_transitioned_to_active", sig_id=sig_id, fill_price=fill_price, qty=resolved_qty)
         return True
 
     async def sync_from_db(self) -> None:
@@ -137,6 +163,8 @@ class TradeTracker:
                 r["current_sl"] = float(r["sl"])
                 r["initial_sl"] = float(r.get("initial_sl") if r.get("initial_sl") is not None else r["sl"])
                 r["entry_price"] = float(r.get("entry_price") if r.get("entry_price") is not None else (r["entry_lo"] + r["entry_hi"]) / 2.0)
+                _app_not = float(r.get("approved_notional") or 0.0)
+                r["qty"] = round(_app_not / r["entry_price"], 8) if (_app_not > 0 and r["entry_price"] > 0) else float(r.get("qty") or 1.0)
 
                 if state == TradeState.PENDING.value:
                     ttl_s = int(r.get("ttl_s", 300))
@@ -339,9 +367,18 @@ class TradeTracker:
                     sym_norm = _normalize_key(tick.symbol, venue=tick.venue)
                     raw_sym = tick.symbol.upper().replace("/", "").replace(":", "").replace("-", "")
                     now_ms = int(time.time() * 1000)
+                    has_active = any(
+                        _normalize_key(str(t.get("pair") or t.get("symbol") or ""), venue=str(t.get("venue", "coindcx"))) == sym_norm
+                        or str(t.get("pair") or t.get("symbol") or "").upper().replace("/", "").replace(":", "").replace("-", "") == raw_sym
+                        for t in self._active_trades.values()
+                    )
                     prev = self._tick_cache.get(sym_norm) or self._tick_cache.get(raw_sym)
-                    now_high = max(prev["high_wick"], tick.price) if prev and "high_wick" in prev else tick.price
-                    now_low = min(prev["low_wick"], tick.price) if prev and "low_wick" in prev else tick.price
+                    if has_active and prev and "high_wick" in prev:
+                        now_high = max(prev["high_wick"], tick.price)
+                        now_low = min(prev["low_wick"], tick.price)
+                    else:
+                        now_high = tick.price
+                        now_low = tick.price
                     entry = {
                         "price": tick.price,
                         "bid": tick.price,

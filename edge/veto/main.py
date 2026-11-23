@@ -543,6 +543,8 @@ class VetoService:
                 await self.bus.publish(SUBJECT_V2_VETO, decision)
                 return
 
+            if self.pnl_ledger is not None:
+                await self.pnl_ledger.refresh()
             ctx = self._build_context(cand)
             decision = self.engine.evaluate(cand, ctx)
 
@@ -586,7 +588,7 @@ async def main() -> None:
 
     engine = VetoEngine(cfg)
     ledger = VetoLedger(cfg.db.path)
-    pnl_ledger = PnLLedger(cfg.db.path)
+    pnl_ledger = PnLLedger.from_config(cfg)
     await pnl_ledger.initialize()
     svc = VetoService(engine, ledger, bus, pnl_ledger=pnl_ledger)
     breaker = MemoryBreaker(memory_max_mb=125, proc_name="P7:veto")
