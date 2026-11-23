@@ -239,6 +239,7 @@ def construct_i13_targets(
     epsilon: float = 0.0,
     tp1_r: float = 1.0,
     tp2_r: float = 2.2,
+    symbol: str = "",
 ) -> dict[str, Any]:
     """I13: Asymmetric Target Construction (Defaults: TP1 = 1.0R, TP2 = 2.2R, Chandelier Stop).
 
@@ -262,16 +263,49 @@ def construct_i13_targets(
 
     rr = tp2_r  # Max target R:R
     _px_prec = 2 if entry >= 100 else (4 if entry >= 1 else 5)
+    tick_sz: float | None = None
+    if symbol:
+        try:
+            from edge.common.instruments import InstrumentRegistry
+
+            inst = InstrumentRegistry.get(symbol)
+            if inst and inst.tick_size > 0:
+                tick_sz = inst.tick_size
+                if inst.price_precision > 0:
+                    _px_prec = max(_px_prec, inst.price_precision)
+        except Exception:
+            pass
+
+    def _round_px(px: float) -> float:
+        if tick_sz is not None and tick_sz > 0:
+            steps = round(px / tick_sz)
+            px = steps * tick_sz
+        return round(px, _px_prec)
+
+    r_tp1 = _round_px(tp1)
+    r_tp2 = _round_px(tp2)
+    # Guarantee sub-$1 precision never rounds TP1 to entry (P0-5 refinement)
+    if dir_upper == "LONG":
+        if r_tp1 <= entry:
+            r_tp1 = _round_px(entry + (tick_sz or (10 ** -_px_prec)))
+        if r_tp2 <= r_tp1:
+            r_tp2 = _round_px(r_tp1 + (tick_sz or (10 ** -_px_prec)))
+    else:
+        if r_tp1 >= entry:
+            r_tp1 = _round_px(entry - (tick_sz or (10 ** -_px_prec)))
+        if r_tp2 >= r_tp1:
+            r_tp2 = _round_px(r_tp1 - (tick_sz or (10 ** -_px_prec)))
+
     return {
         "valid": rr >= 1.8,
         "entry": entry,
         "sl": sl,
-        "tp1": round(tp1, _px_prec),
-        "tp2": round(tp2, _px_prec),
-        "be_sl": round(be_sl, _px_prec),
-        "risk_distance": round(risk_dist, 2),
+        "tp1": r_tp1,
+        "tp2": r_tp2,
+        "be_sl": _round_px(be_sl),
+        "risk_distance": round(risk_dist, _px_prec),
         "rr": rr,
-        "chandelier_distance": round(3.0 * atr_val, 2),
+        "chandelier_distance": round(3.0 * atr_val, _px_prec),
     }
 
 

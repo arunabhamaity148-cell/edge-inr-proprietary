@@ -16,6 +16,7 @@ import gc
 import json
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -137,9 +138,11 @@ class StrategistService:
         self._latest_features: dict[tuple[str, str, str], tuple[float, FeatureEvent]] = {}
         self._latest_features_by_sym: dict[str, tuple[float, FeatureEvent]] = {}
         self._latest_funding: dict[str, float] = {}
-        self._funding_history: dict[str, list[float]] = {}
+        self._funding_history: dict[str, deque[float]] = {}
+        self._last_funding_sample_ts: dict[str, float] = {}
         self._latest_mark: dict[str, MarkPriceEvent] = {}
-        self._basis_history: dict[str, list[float]] = {}
+        self._basis_history: dict[str, deque[float]] = {}
+        self._last_mark_sample_ts: dict[str, float] = {}
         self._latest_oi: dict[str, float] = {}
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm_sym -> list of (ts, oi)
         self._elr_history: dict[str, list[float]] = {}
@@ -200,6 +203,23 @@ class StrategistService:
             if override > 0:
                 self.size_override_multiplier = override
                 logger.info(f"[STRATEGIST] Updated size_override_multiplier to {override:.2f}x")
+                try:
+                    from edge.store.db import get_db_connection
+
+                    _dbp = getattr(self.config.db, "path", "/var/lib/edge/edge.db")
+                    if Path(_dbp).parent.exists():
+                        async with get_db_connection(_dbp) as conn:
+                            now_ms = int(time.time() * 1000)
+                            await conn.execute(
+                                "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);"
+                            )
+                            await conn.execute(
+                                "INSERT OR REPLACE INTO config (key, val, updated_at) VALUES ('size_override', ?, ?);",
+                                (str(override), now_ms),
+                            )
+                            await conn.commit()
+                except Exception as dbe:
+                    logger.debug(f"[STRATEGIST] Failed to persist size_override to DB: {dbe}")
         except Exception as e:
             logger.debug(f"[STRATEGIST] Risk override notice: {e}")
 
@@ -310,12 +330,15 @@ class StrategistService:
             fund = decode(raw_bytes, FundingEvent)
             norm = _norm_sym(fund.symbol)
             self._latest_funding[norm] = fund.funding_rate
+            now = time.time()
             if norm not in self._funding_history:
-                self._funding_history[norm] = []
-            self._funding_history[norm].append(float(fund.funding_rate))
-            if len(self._funding_history[norm]) > 200:
-                self._funding_history[norm].pop(0)
-            self._last_event_ts = time.time()
+                self._funding_history[norm] = deque(maxlen=500)
+            last_sample = self._last_funding_sample_ts.get(norm, 0.0)
+            # Sample once per minute into bounded deque (P1-1)
+            if (now - last_sample >= 60.0) or len(self._funding_history[norm]) == 0:
+                self._funding_history[norm].append(float(fund.funding_rate))
+                self._last_funding_sample_ts[norm] = now
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[STRATEGIST] Funding decode error: {e}")
 
@@ -324,14 +347,47 @@ class StrategistService:
             mark = decode(raw_bytes, MarkPriceEvent)
             norm = _norm_sym(mark.symbol)
             self._latest_mark[norm] = mark
+            now = time.time()
             if norm not in self._basis_history:
-                self._basis_history[norm] = []
-            self._basis_history[norm].append(float(mark.basis_bps))
-            if len(self._basis_history[norm]) > 200:
-                self._basis_history[norm].pop(0)
-            self._last_event_ts = time.time()
+                self._basis_history[norm] = deque(maxlen=500)
+            last_sample = self._last_mark_sample_ts.get(norm, 0.0)
+            # Sample once per minute into bounded deque (P1-1)
+            if (now - last_sample >= 60.0) or len(self._basis_history[norm]) == 0:
+                self._basis_history[norm].append(float(mark.basis_bps))
+                self._last_mark_sample_ts[norm] = now
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[STRATEGIST] Mark decode error: {e}")
+
+    async def _poll_usdt_inr_loop(self) -> None:
+        """Poll CoinDCX public ticker for USDTINR once per minute with safe fallback (P1-13)."""
+        import aiohttp
+
+        url = "https://api.coindcx.com/exchange/ticker"
+        while True:
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.0)) as session:
+                    async with session.get(url) as resp:
+                        if resp.status == 200:
+                            tickers = await resp.json()
+                            if isinstance(tickers, list):
+                                for t in tickers:
+                                    if isinstance(t, dict) and t.get("market") in (
+                                        "USDTINR",
+                                        "usdtinr",
+                                        "USDT_INR",
+                                        "B-USDT_INR",
+                                    ):
+                                        last_px = float(t.get("last_price", 0.0) or 0.0)
+                                        if last_px > 0:
+                                            self._latest_price["usdtinr"] = last_px
+                                            self._latest_price["usdt_inr"] = last_px
+                                            self._latest_price["coindcx:usdtinr"] = last_px
+                                            self._latest_price["coindcx:usdt_inr"] = last_px
+                                            break
+            except Exception as e:
+                logger.debug(f"[STRATEGIST] USDTINR FX polling exception (using fallback): {e}")
+            await asyncio.sleep(60.0)
 
     async def _process_bar(self, bar: Bar, silent_mode: bool = False) -> None:
         """Push closed bar into ring and evaluate S1-S4 scanners if not in silent mode."""
@@ -462,7 +518,11 @@ class StrategistService:
         )
 
         funding_rate = self._latest_funding.get(norm_sym, 0.0)
-        funding_z = funding_rate * 10000.0 / 1.5  # Approximate robust z-score proxy
+        funding_hist = np.array(self._funding_history.get(norm_sym, []), dtype=np.float64)
+        if len(funding_hist) >= 5:
+            funding_z = robust_zscore(funding_rate, funding_hist, eps=1e-5)
+        else:
+            funding_z = funding_rate * 10000.0 / 1.5  # Approximate fallback prior to warmup (P1-1)
 
         tail_15m = ring_15m.tail(ring_15m.n)
         tail_1h = ring_1h.tail(ring_1h.n)
@@ -723,24 +783,51 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: real ATR unavailable for {norm_sym} (P1-24)")
             return
 
-        # 1. Microstructure Metrics
-        price_change_k_bars = float(tail_15m[-1, 4] - tail_15m[0, 4]) if len(tail_15m) >= 5 else 0.0
-        delta_price = float((bar.close - tail_1h[0, 4]) / tail_1h[0, 4]) if len(tail_1h) >= 2 else 0.0
-        delta_oi = (
-            (self._oi_history[norm_sym][-1][1] - self._oi_history[norm_sym][0][1]) / max(1.0, self._oi_history[norm_sym][0][1])
-            if (norm_sym in self._oi_history and len(self._oi_history[norm_sym]) >= 2)
+        # 1. Microstructure Metrics (P1-7: matched lookback windows)
+        # Price change over last 4x 15m bars
+        price_change_k_bars = (
+            float(tail_15m[-1, 4] - tail_15m[-5, 4])
+            if len(tail_15m) >= 5
+            else (float(tail_15m[-1, 4] - tail_15m[0, 4]) if len(tail_15m) >= 2 else 0.0)
+        )
+        # Delta price over last 4h (1h bars)
+        ref_1h_idx = -5 if len(tail_1h) >= 5 else 0
+        delta_price = (
+            float((tail_1h[-1, 4] - tail_1h[ref_1h_idx, 4]) / max(1e-8, tail_1h[ref_1h_idx, 4]))
+            if len(tail_1h) >= 2
             else 0.0
         )
+
+        # Delta OI over matching 4h window
+        cur_oi = (
+            self._oi_history[norm_sym][-1][1]
+            if (norm_sym in self._oi_history and len(self._oi_history[norm_sym]) >= 1)
+            else 0.0
+        )
+        delta_oi = 0.0
+        delta_oi_contracts = 0.0
+        if norm_sym in self._oi_history and len(self._oi_history[norm_sym]) >= 2:
+            now_ms = self._oi_history[norm_sym][-1][0]
+            cutoff_4h = now_ms - (4 * 3600 * 1000)
+            past_samples = [oi for ts, oi in self._oi_history[norm_sym] if ts <= cutoff_4h]
+            ref_oi = past_samples[-1] if past_samples else self._oi_history[norm_sym][0][1]
+            if ref_oi > 0:
+                delta_oi = (cur_oi - ref_oi) / ref_oi
+                delta_oi_contracts = cur_oi - ref_oi
+
         mark_price = self._latest_mark[norm_sym].mark_price if norm_sym in self._latest_mark else bar.close
         index_price = self._latest_mark[norm_sym].index_price if norm_sym in self._latest_mark else bar.close
-        # R33, P1-25: Rolling robust z-score for basis and funding
+        # R33, P1-1: Rolling robust z-score for basis and funding with floor eps
         basis_bps_curr = self._latest_mark[norm_sym].basis_bps if norm_sym in self._latest_mark else 0.0
         basis_hist = np.array(self._basis_history.get(norm_sym, []), dtype=np.float64)
-        basis_z = robust_zscore(basis_bps_curr, basis_hist) if len(basis_hist) >= 5 else 0.0
+        basis_z = robust_zscore(basis_bps_curr, basis_hist, eps=0.5) if len(basis_hist) >= 5 else 0.0
 
         funding_rate = self._latest_funding.get(norm_sym, 0.0)
         funding_hist = np.array(self._funding_history.get(norm_sym, []), dtype=np.float64)
-        funding_z = robust_zscore(funding_rate, funding_hist) if len(funding_hist) >= 5 else 0.0
+        if len(funding_hist) >= 5:
+            funding_z = robust_zscore(funding_rate, funding_hist, eps=1e-5)
+        else:
+            funding_z = funding_rate * 10000.0 / 1.5
 
         # ====================================================
         # 14 QUANTITATIVE EDGES PROBABILISTIC SCORING ENGINE
@@ -768,9 +855,6 @@ class StrategistService:
         body_len = float(abs(tail_1h[-1, 4] - tail_1h[-1, 1])) if len(tail_1h) > 0 else 1.0
         total_rng = float(tail_1h[-1, 2] - tail_1h[-1, 3]) if len(tail_1h) > 0 else 1.0
 
-        cur_oi = self._oi_history[norm_sym][-1][1] if (self._oi_history.get(norm_sym)) else 0.0
-        old_oi = self._oi_history[norm_sym][0][1] if (self._oi_history.get(norm_sym)) else 0.0
-        delta_oi_contracts = cur_oi - old_oi
         delta_oi_notional = delta_oi_contracts * mark_price
         adv_notional = float(np.mean(tail_1h[:, 5]) * 24.0 * mark_price) if len(tail_1h) > 0 else 50000000.0
         adv_notional = max(100000.0, adv_notional)
@@ -920,6 +1004,7 @@ class StrategistService:
             atr_val=atr_val,
             tp1_r=1.5,
             tp2_r=3.0,
+            symbol=raw_cand.pair,
         )
         e_i13 = 1.0 if i13_targets.get("valid", False) else 0.0
         final_tp = [i13_targets["tp1"], i13_targets["tp2"], 0.0] if i13_targets.get("valid") else raw_cand.tp
@@ -970,11 +1055,15 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: stop loss too tight ({d_sl:.4f})")
             return
 
+        # P1-6: Conservative calibrated win probability (~0.50 + bounded edge) until live empirical hit-rate data exists
+        bounded_edge = (conf_weighted - 0.50) * 0.15
+        win_prob_conservative = round(min(0.65, max(0.45, 0.50 + bounded_edge)), 3)
+
         sizing = self.risk_manager.calculate_size(
             equity_inr=equity,
             entry_px=entry_mid,
             sl_px=raw_cand.sl,
-            win_prob_cal=c_calibrated,
+            win_prob_cal=win_prob_conservative,
             payoff_b=1.6,
         )
 
@@ -982,11 +1071,10 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by risk sizing: {sizing.rejection_reason}")
             return
 
-        # Total boost calculated from all market multipliers and operator size override
+        # Total boost calculated from all market multipliers (P1-2: do NOT multiply size_override twice here)
         total_boost = crowding.get("cluster_boost", 1.0) * vol_scaler * frag_scaler * seasonality_mult
         if refill_entry:
             total_boost *= 1.15
-        total_boost *= self.size_override_multiplier
 
         # P0-10 & R10: Apply risk multipliers BEFORE notional sizing, clamp strictly <= max_risk_pct (<= 0.02)
         final_notional, final_risk_pct = self.calculate_risk_and_notional(
@@ -1010,7 +1098,7 @@ class StrategistService:
             entry_price=entry_mid,
             target_price=target_px,
             stop_price=raw_cand.sl,
-            win_prob=c_calibrated,
+            win_prob=win_prob_conservative,
             funding_rate_8h=eff_funding,
             expected_hold_h=8.0,
             funding_interval_h=funding_interval_h,
@@ -1058,7 +1146,7 @@ class StrategistService:
             sub_scores=raw_cand.sub_scores,
             ttl_s=raw_cand.ttl_s,
             max_hold_h=raw_cand.max_hold_h,
-            reason=f"{raw_cand.reason} [WeightedEdgeScore={conf_weighted:.3f}]",
+            reason=f"{raw_cand.reason} [WeightedEdgeScore={conf_weighted:.3f}, win_prob={win_prob_conservative:.3f} (uncalibrated)]",
             inval=raw_cand.inval,
             feature_vector=[*raw_cand.feature_vector, conf_weighted],
             leverage=raw_cand.leverage,
@@ -1169,7 +1257,10 @@ async def main() -> None:
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.tick.>", svc.on_tick_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg, deliver_policy="last")
-    await bus.subscribe(SUBJECT_CMD_RISK_OVERRIDE, svc.on_risk_override_msg)
+    await bus.subscribe(SUBJECT_CMD_RISK_OVERRIDE, svc.on_risk_override_msg, deliver_policy="last")
+
+    # Start live USDT/INR FX rate polling background task (P1-13)
+    fx_task = asyncio.create_task(svc._poll_usdt_inr_loop())
 
     # 2. Run 5-TF REST bootstrap & silent replay (zero scanner execution)
     binance_symbols = (
@@ -1203,6 +1294,8 @@ async def main() -> None:
     except asyncio.CancelledError:
         logger.info("[STRATEGIST] Service shutdown requested.")
     finally:
+        if fx_task and not fx_task.done():
+            fx_task.cancel()
         if hb_task and not hb_task.done():
             hb_task.cancel()
             try:

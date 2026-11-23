@@ -11,19 +11,18 @@ Blueprint §1.4, §2:
 import numpy as np
 
 
-def robust_zscore(x: float, window: np.ndarray, winsorize: float = 4.0) -> float:
-    """Calculate robust z-score using median and MAD (Blueprint §2).
+def robust_zscore(x: float, window: np.ndarray, winsorize: float = 4.0, eps: float = 1e-6) -> float:
+    """Calculate robust z-score using median and MAD (Blueprint §2, P1-1).
 
-    z = (x - median) / (1.4826 * MAD), winsorized at +/- winsorize.
+    z = (x - median) / (1.4826 * max(MAD, eps)), winsorized at +/- winsorize.
     Gaussian standard deviations are strictly prohibited.
     """
     if len(window) < 5:
         return 0.0
     med = float(np.median(window))
     mad = float(np.median(np.abs(window - med)))
-    if mad < 1e-8:
-        return 0.0
-    z = (x - med) / (1.4826 * mad)
+    denom = 1.4826 * max(mad, eps)
+    z = (x - med) / denom
     return float(np.clip(z, -winsorize, winsorize))
 
 

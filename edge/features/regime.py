@@ -40,7 +40,7 @@ class RegimeState:
 class RegimeClassifier:
     """Classifies market dynamics deterministically into discrete regimes."""
 
-    SLOPE_THRESHOLD: Final[float] = 0.0005  # Minimum EMA slope required to confirm trend
+    SLOPE_THRESHOLD: Final[float] = 0.0001  # Minimum EMA slope required to confirm trend (P2-1)
 
     @classmethod
     def classify(cls, closes_4h: np.ndarray, rvol_history_20d: np.ndarray) -> RegimeState:
@@ -62,9 +62,9 @@ class RegimeClassifier:
         ema50 = float(ema50_series[-1])
         ema200 = float(ema200_series[-1])
 
-        # 5-bar slope of EMA50 normalized by price
+        # 4-interval slope of EMA50 normalized by price (P2-1)
         if len(ema50_series) >= 5 and ema50 > 0:
-            slope = float((ema50_series[-1] - ema50_series[-5]) / (5.0 * ema50))
+            slope = float((ema50_series[-1] - ema50_series[-5]) / (4.0 * ema50))
         else:
             slope = 0.0
 

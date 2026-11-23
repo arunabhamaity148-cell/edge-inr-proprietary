@@ -89,6 +89,7 @@ class RiskLimitsConfig:
     min_expected_move_pct: float = 0.015  # 1.5% cost floor minimum move
     max_adv_fraction: float = 0.05  # 5% of 20d median volume (Blueprint §4.1)
     adv_20d_inr: float = 500_000_000.0  # 50 Cr INR (~$5.5M USD) 20d median institutional volume
+    default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
     max_depth_fraction: float = 0.10  # 10% of ADV 1h depth @ 0.5%
 
 
@@ -143,6 +144,7 @@ class EdgeConfig:
     veto: VetoConfig = field(default_factory=VetoConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     resources: SystemResourceConfig = field(default_factory=SystemResourceConfig)
+    default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
 
 
 def _coerce_field(target_type: Any, val: Any, field_name: str) -> Any:

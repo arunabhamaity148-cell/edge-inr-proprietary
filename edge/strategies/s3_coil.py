@@ -63,7 +63,7 @@ class CoilReleaseScanner:
         bw = bollinger_bandwidth(closes_1h[:-1], 20)
         if len(closes_1h) >= 200:
             bw_pctl = bollinger_bandwidth_percentile(closes_1h[:-1], 200, 20)
-            if bw_pctl > 0.35 and bw > 0.08:
+            if bw_pctl > 0.35 or bw > 0.08:  # P2-2: strict compression requires both criteria not breached
                 return None
         elif bw > 0.10:
             return None
