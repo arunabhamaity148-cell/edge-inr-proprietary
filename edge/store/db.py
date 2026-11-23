@@ -226,7 +226,12 @@ class Database:
                 try:
                     await db.execute(mig)
                 except Exception as exc:
-                    logger.debug(f"[DB] Migration notice: {exc}")
+                    # SQLite does not have IF NOT EXISTS for ADD COLUMN; ignore only duplicate column errors
+                    if "duplicate column name" in str(exc).lower():
+                        logger.debug(f"[DB] Migration notice: {exc}")
+                    else:
+                        logger.error(f"[DB] Schema migration failed: {exc}")
+                        raise
             await db.commit()
             logger.info(f"[DB] Initialized schema at {self.db_path}")
 
@@ -301,12 +306,17 @@ class Database:
                     sql,
                     (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, json.dumps(conf_hist or []), tick_rate),
                 )
-            except Exception:
-                fallback_sql = "INSERT OR REPLACE INTO metrics (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, conf_hist) VALUES (?, ?, ?, ?, ?, ?, ?);"
-                await db.execute(
-                    fallback_sql,
-                    (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, json.dumps(conf_hist or [])),
-                )
+            except Exception as exc:
+                err_msg = str(exc).lower()
+                if "no column named tick_rate" in err_msg or "has no column named tick_rate" in err_msg:
+                    fallback_sql = "INSERT OR REPLACE INTO metrics (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, conf_hist) VALUES (?, ?, ?, ?, ?, ?, ?);"
+                    await db.execute(
+                        fallback_sql,
+                        (ts, rss_kb, lag_ms, feed_state, n_cand, n_fired, json.dumps(conf_hist or [])),
+                    )
+                else:
+                    logger.error(f"[DB] insert_metric failed: {exc}")
+                    raise
             await db.commit()
 
     record_metrics = insert_metric

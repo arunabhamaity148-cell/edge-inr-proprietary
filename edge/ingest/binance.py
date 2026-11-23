@@ -70,8 +70,16 @@ class BinanceFeed:
         self._last_u: dict[str, int] = {}
         self._depth_stale_until: dict[str, float] = {}
         self._feed_stale_until: dict[str, float] = {}
+        self._last_warn_log_ts: dict[str, float] = {}
         self._running: bool = False
         self._tasks: list[asyncio.Task[Any]] = []
+
+    def _log_rate_limited_warning(self, key: str, msg: str, interval_s: float = 10.0) -> None:
+        """Emit a rate-limited WARNING log to avoid log flooding."""
+        now = time.time()
+        if now - self._last_warn_log_ts.get(key, 0.0) >= interval_s:
+            logger.warning(msg)
+            self._last_warn_log_ts[key] = now
 
     @staticmethod
     def _normalize_symbol(sym: str) -> str:
@@ -197,7 +205,10 @@ class BinanceFeed:
                         )
                         await self.on_depth_cb(depth_evt)
                 except Exception as depth_err:
-                    logger.debug(f"[BINANCE_DEPTH] Calculation error on {sym}: {depth_err}")
+                    self._log_rate_limited_warning(
+                        f"depth_err_{sym}",
+                        f"[BINANCE_DEPTH] Calculation error on {sym}: {depth_err}",
+                    )
 
         # 3. Mark Price Event (Extract mark price, index price, funding rate)
         elif event_type == "markPriceUpdate":

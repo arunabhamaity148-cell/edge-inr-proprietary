@@ -79,7 +79,15 @@ class CoinDCXFeed:
         self._last_candle_poll_ts: float = 0.0
         self._candle_poll_interval: float = 30.0  # Throttled to avoid REST 429
         self._last_emitted_open_ts: dict[tuple[str, str], int] = {}
+        self._last_warn_log_ts: dict[str, float] = {}
         self._session: aiohttp.ClientSession | None = None
+
+    def _log_rate_limited_warning(self, key: str, msg: str, interval_s: float = 10.0) -> None:
+        """Emit a rate-limited WARNING log to avoid flooding during continuous network/polling outages."""
+        now = time.time()
+        if now - self._last_warn_log_ts.get(key, 0.0) >= interval_s:
+            logger.warning(msg)
+            self._last_warn_log_ts[key] = now
 
     @property
     def is_stale(self) -> bool:
@@ -165,10 +173,16 @@ class CoinDCXFeed:
                                     await self.on_tick_cb(tick)
                 else:
                     self._rest_error_attempts += 1
-                    logger.debug(f"[COINDCX_FEED] REST ticker status: {resp.status}")
+                    self._log_rate_limited_warning(
+                        f"ticker_status_{resp.status}",
+                        f"[COINDCX_FEED] REST ticker status: {resp.status}",
+                    )
         except Exception as exc:
             self._rest_error_attempts += 1
-            logger.debug(f"[COINDCX_FEED] REST ticker exception: {exc}")
+            self._log_rate_limited_warning(
+                "ticker_exception",
+                f"[COINDCX_FEED] REST ticker exception: {exc}",
+            )
 
     @fail_closed(default_return=None)
     async def poll_rest_candles(self, pair: str, interval: str = "1m") -> None:
@@ -305,7 +319,10 @@ class CoinDCXFeed:
                     if isinstance(data, dict):
                         await self.process_orderbook(pair, data)
         except Exception as exc:
-            logger.debug(f"[COINDCX_FEED] Orderbook poll error for {pair}: {exc}")
+            self._log_rate_limited_warning(
+                f"orderbook_{pair}",
+                f"[COINDCX_FEED] Orderbook poll error for {pair}: {exc}",
+            )
 
     async def _execute_rest_poll(self) -> None:
         """Execute decoupled REST polling: tickers every interval, candles throttled."""
@@ -374,7 +391,10 @@ class CoinDCXFeed:
                         self._rest_error_attempts += 1
                         jitter = random.uniform(0.0, 1.0)
                         rest_backoff = min(30.0, 1.0 * (2 ** min(5, self._rest_error_attempts)) + jitter)
-                        logger.debug(f"[COINDCX_FEED] REST polling error: {rest_err}. Backoff {rest_backoff:.1f}s.")
+                        self._log_rate_limited_warning(
+                            "rest_poll_loop",
+                            f"[COINDCX_FEED] REST polling error: {rest_err}. Backoff {rest_backoff:.1f}s.",
+                        )
                         await asyncio.sleep(rest_backoff)
                         continue
 
@@ -453,7 +473,10 @@ class CoinDCXFeed:
                     try:
                         await self._execute_rest_poll()
                     except Exception as rest_err:
-                        logger.debug(f"[COINDCX_FEED] REST fallback error: {rest_err}")
+                        self._log_rate_limited_warning(
+                            "rest_fallback",
+                            f"[COINDCX_FEED] REST fallback error: {rest_err}",
+                        )
 
                     if self._ws_consecutive_failures >= 3:
                         self._rest_only_until = time.time() + 900.0  # 15 minutes REST only

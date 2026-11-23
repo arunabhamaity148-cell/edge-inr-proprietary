@@ -10,7 +10,9 @@ Blueprint §3.3:
 import asyncio
 import hashlib
 import logging
+import re
 import time
+import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
 from collections.abc import Callable, Coroutine
 from typing import Any
@@ -159,6 +161,57 @@ class NewsHarvester:
 
             await asyncio.sleep(self.poll_interval_s)
 
+    @staticmethod
+    def _parse_feed_titles(feed_text: str) -> list[str]:
+        """Extract item/entry titles from RSS/Atom XML text using xml.etree.ElementTree with safe fallback."""
+        titles: list[str] = []
+        if not feed_text or not feed_text.strip():
+            return titles
+
+        # 1. ElementTree XML parsing (handles CDATA and namespaces safely)
+        try:
+            xml_bytes = feed_text.strip().encode("utf-8")
+            root = ET.fromstring(xml_bytes)
+
+            for elem in root.iter():
+                local_tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+                if local_tag in ("item", "entry"):
+                    for child in elem:
+                        child_local = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+                        if child_local == "title" and child.text:
+                            cleaned = child.text.strip()
+                            if cleaned:
+                                titles.append(cleaned)
+                                break
+            if titles:
+                return titles
+        except Exception as xml_err:
+            logger.warning(f"[NEWS_HARVESTER] XML parsing failed, attempting fallback: {xml_err}")
+
+        # 2. Resilient regex fallback for malformed feeds
+        item_blocks = re.findall(
+            r"<(?:item|entry)[\s>](.*?)(?:</(?:item|entry)>|(?=<(?:item|entry)[\s>]|$))",
+            feed_text,
+            re.DOTALL | re.IGNORECASE,
+        )
+        for block in item_blocks:
+            m = re.search(r"<title[\s>](?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", block, re.DOTALL | re.IGNORECASE)
+            if m:
+                t = re.sub(r"<!\[CDATA\[|\]\]>", "", m.group(1)).strip()
+                if t:
+                    titles.append(t)
+
+        if not titles:
+            all_titles = re.findall(
+                r"<title[\s>](?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", feed_text, re.DOTALL | re.IGNORECASE
+            )
+            for raw_t in all_titles:
+                t = re.sub(r"<!\[CDATA\[|\]\]>", "", raw_t).strip()
+                if t:
+                    titles.append(t)
+
+        return titles
+
     async def _poll_feeds(self) -> None:
         """Poll public RSS feeds with strict 5.0s network timeout and multi-feed resilience."""
         headers = {"User-Agent": "EDGE-Proprietary-Bot/1.0"}
@@ -174,17 +227,14 @@ class NewsHarvester:
                     async with session.get(url) as resp:
                         if resp.status == 200:
                             text = await resp.text()
-                            items = text.split("<item>")
-                            for item in items[1:6]:
-                                if "<title>" in item and "</title>" in item:
-                                    title = item.split("<title>")[1].split("</title>")[0]
-                                    title = title.replace("<![CDATA[", "").replace("]]>", "").strip()
-                                    await self.process_headline(
-                                        title=title,
-                                        src=src,
-                                        domain=domain,
-                                        tier="T2",
-                                    )
+                            titles = self._parse_feed_titles(text)
+                            for title in titles[:5]:
+                                await self.process_headline(
+                                    title=title,
+                                    src=src,
+                                    domain=domain,
+                                    tier="T2",
+                                )
                             self._last_successful_poll_ts = time.time()
                 except Exception as e:
                     logger.debug(f"[NEWS_HARVESTER] Feed fetch notice ({domain}): {e}")

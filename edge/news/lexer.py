@@ -14,11 +14,32 @@ from typing import Final, Literal
 ImpactType = Literal["structural_adverse", "structural_favorable", "directional", "noise"]
 
 # Blueprint §3.4 High-Severity Keywords
+# Contextual regex for halt / halted:
+# Must be paired with financial, exchange, trading, network, blockchain, or operations context.
+HALT_CONTEXT_PATTERN: Final[str] = (
+    r"(?:(?:trading|exchange|market|network|chain|blockchain|node|withdrawal|deposit|transfer|operations?)\s+(?:temporarily\s+)?(?:halts?|halted)"
+    r"|(?:halts?|halted)\s+(?:trading|withdrawals?|deposits?|transfers?|operations?|by\s+(?:regulators?|sec|cftc|authorities))"
+    r"|(?:trading|exchange|network|blockchain|chain)\s+halt"
+    r"|(?:trading|withdrawals?|deposits?|network|blockchain)\s+(?:is|are|were|been|has\s+been)\s+halted)"
+)
+
+# Contextual regex for lawsuit / sued:
+# Must be paired with regulatory, financial, legal authority, crypto entity, or fraud context.
+LAWSUIT_CONTEXT_PATTERN: Final[str] = (
+    r"(?:(?:sec|cftc|doj|fca|finra|regulators?|attorney\s+general|prosecutors?)\s+(?:lawsuit|charges|sues|sued)"
+    r"|(?:lawsuit|sued)\s+by\s+(?:the\s+)?(?:sec|cftc|doj|fca|finra|regulators?|authorities|investors?|creditors?)"
+    r"|(?:class\s+action|securities|fraud|aml|racketeering|investor)\s+lawsuit"
+    r"|(?:crypto|bitcoin|ethereum|btc|eth|binance|coinbase|kraken|coindcx|tether|ripple|ftx|exchange|token|protocol)\s+(?:[a-z0-9_\-]+\s+){0,3}(?:lawsuit|sued)"
+    r"|(?:sued|lawsuit)\s+(?:for|alleging|over)\s+(?:fraud|securities|unregistered|aml|scam|misleading|wash\s+trading))"
+)
+
 CRITICAL_ADVERSE_REGEX: Final[re.Pattern] = re.compile(
-    r"\b(hack|hacked|exploit|exploited|bridge hack|bridge exploit|bridge drain|drain|drained|depeg|de-peg|halt|halted|"
+    r"\b(hack|hacked|exploit|exploited|bridge hack|bridge exploit|bridge drain|drain|drained|depeg|de-peg|"
     r"freeze|frozen|insolvent|insolvency|bankrupt|bankruptcy|liquidat\w*|delist|delisted|"
-    r"sec lawsuit|sec charges|sec sues|lawsuit|sued|sanction|ofac|rug|rugpull|withdrawal paused|paused withdrawals|"
-    r"investigation|arrested|subpoena|breach)\b",
+    r"sec charges|sec sues|sanction|ofac|rug|rugpull|withdrawal paused|paused withdrawals|"
+    r"investigation|arrested|subpoena|breach)\b|"
+    rf"\b{HALT_CONTEXT_PATTERN}\b|"
+    rf"\b{LAWSUIT_CONTEXT_PATTERN}\b",
     re.IGNORECASE,
 )
 

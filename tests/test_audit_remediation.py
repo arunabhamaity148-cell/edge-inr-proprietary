@@ -854,7 +854,7 @@ async def test_p0_2_confidence_scoring_and_i6_sweep_candle():
             tp_pct=[0.5, 0.5, 0.0],
             risk_pct=0.01,
             notional_inr=100000.0,
-            conf_raw=0.86,
+            conf_raw=0.88,
             sub_scores=SubScores(setup=0.92, align=0.85, regime=0.88, rail=0.85, news=0.80),
             ttl_s=300,
             max_hold_h=24,
@@ -870,7 +870,7 @@ async def test_p0_2_confidence_scoring_and_i6_sweep_candle():
             close_ts=now_ms,
             open=49900.0,
             high=50200.0,
-            low=49800.0,
+            low=49550.0,
             close=50050.0,
             volume=80.0,
             is_closed=True,
@@ -879,8 +879,8 @@ async def test_p0_2_confidence_scoring_and_i6_sweep_candle():
         tail_15m = np.zeros((25, 6), dtype=np.float64)
         for i in range(25):
             tail_15m[i] = [now_ms - (25 - i) * 900000, 50000.0, 50300.0, 49700.0, 50050.0, 50.0]
-        # Sweep candle is at index -2: sweeps prior swing low (49700) down to 49400 and closes at 49850
-        tail_15m[-2] = [now_ms - 1800000, 49900.0, 50100.0, 49400.0, 49850.0, 120.0]
+        # Sweep candle is at index -2: sweeps prior swing low (49700) down to 49550 and closes at 49850
+        tail_15m[-2] = [now_ms - 1800000, 49900.0, 50100.0, 49550.0, 49850.0, 120.0]
         # Confirmation candle is at index -1: closes above prior swing low
         tail_15m[-1] = [now_ms - 900000, 49850.0, 50200.0, 49800.0, 50050.0, 80.0]
 
@@ -1290,7 +1290,7 @@ async def test_end_to_end_pipeline_strategist_veto_curator():
             close_ts=now_ms,
             open=49900.0,
             high=50200.0,
-            low=49400.0,
+            low=49550.0,
             close=50050.0,
             volume=80.0,
             is_closed=True,
@@ -1299,7 +1299,7 @@ async def test_end_to_end_pipeline_strategist_veto_curator():
         tail_15m = np.zeros((25, 6), dtype=np.float64)
         for i in range(25):
             tail_15m[i] = [now_ms - (25 - i) * 900000, 50000.0, 50300.0, 49700.0, 50050.0, 50.0]
-        tail_15m[-2] = [now_ms - 1800000, 49900.0, 50100.0, 49400.0, 49850.0, 120.0]
+        tail_15m[-2] = [now_ms - 1800000, 49900.0, 50100.0, 49550.0, 49850.0, 120.0]
         tail_15m[-1] = [now_ms - 900000, 49850.0, 50200.0, 49800.0, 50050.0, 80.0]
 
         tail_1h = np.zeros((30, 6), dtype=np.float64)

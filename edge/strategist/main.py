@@ -522,7 +522,7 @@ class StrategistService:
         if len(funding_hist) >= 5:
             funding_z = robust_zscore(funding_rate, funding_hist, eps=1e-5)
         else:
-            funding_z = funding_rate * 10000.0 / 1.5  # Approximate fallback prior to warmup (P1-1)
+            funding_z = 0.0  # Short sample history (< 5): return 0.0 instead of uncalibrated linear fallback (M-2)
 
         tail_15m = ring_15m.tail(ring_15m.n)
         tail_1h = ring_1h.tail(ring_1h.n)
@@ -827,7 +827,7 @@ class StrategistService:
         if len(funding_hist) >= 5:
             funding_z = robust_zscore(funding_rate, funding_hist, eps=1e-5)
         else:
-            funding_z = funding_rate * 10000.0 / 1.5
+            funding_z = 0.0
 
         # ====================================================
         # 14 QUANTITATIVE EDGES PROBABILISTIC SCORING ENGINE
@@ -1041,8 +1041,8 @@ class StrategistService:
             return
 
         # Combine calibrated setup confidence (raw_cand.conf_raw ~0.78-0.95) with normalized edge confirmation.
-        # Measurable active edges ceiling is ~0.60 (accounting for inactive/hardcoded-zero e_i7 and non-fade e_i1/e_i4).
-        norm_edge_score = min(1.0, weighted_edge_score / 0.60)
+        # Clean normalization without artificial / 0.60 inflation (M-2 & 4.2).
+        norm_edge_score = min(1.0, max(0.0, weighted_edge_score))
         conf_weighted = round(min(0.95, max(0.0, 0.50 * raw_cand.conf_raw + 0.50 * norm_edge_score)), 3)
 
         # Log candidate evaluation and edge score

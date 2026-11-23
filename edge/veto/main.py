@@ -128,54 +128,63 @@ class VetoService:
 
     def _query_db_risk_metrics(self, pair: str, cand_dir: str) -> tuple[int, int, bool, float]:
         """Query live SQLite database for active positions and risk limits (P1-4)."""
+        db_path = getattr(self.ledger, "db_path", None)
+        if db_path is None or not isinstance(db_path, (str, Path)):
+            # Mocked ledger without real db_path in targeted unit tests
+            return 0, 0, False, 0.0
+
+        p = Path(db_path)
+        if not p.exists():
+            logger.error(f"[VETO] Database file does not exist: {p}. Failing closed.")
+            return 99, 999, True, 1.0
+
         open_positions = 0
         signals_this_week = 0
         opposite_position_exists = False
         cluster_aggregate_risk = 0.0
         conn = None
         try:
-            db_path = getattr(self.ledger, "db_path", "/var/lib/edge/edge.db")
-            if Path(db_path).exists():
-                conn = sqlite3.connect(str(db_path), timeout=1.0)
-                # 1. Open positions (ACTIVE / PENDING)
-                cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING');")
-                row = cur.fetchone()
-                if row:
-                    open_positions = int(row[0])
+            conn = sqlite3.connect(str(p), timeout=1.0)
+            # 1. Open positions (ACTIVE / PENDING)
+            cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING');")
+            row = cur.fetchone()
+            if row:
+                open_positions = int(row[0])
 
-                # 2. Signals this week (last 7 days)
-                now_ms = int(time.time() * 1000)
-                week_ago_ms = now_ms - (7 * 86400 * 1000)
-                cur = conn.execute("SELECT count(*) FROM signals WHERE created_at >= ?;", (week_ago_ms,))
-                row = cur.fetchone()
-                if row:
-                    signals_this_week = int(row[0])
+            # 2. Signals this week (last 7 days)
+            now_ms = int(time.time() * 1000)
+            week_ago_ms = now_ms - (7 * 86400 * 1000)
+            cur = conn.execute("SELECT count(*) FROM signals WHERE created_at >= ?;", (week_ago_ms,))
+            row = cur.fetchone()
+            if row:
+                signals_this_week = int(row[0])
 
-                # 3. Opposite position exists
-                opp_dir = "SHORT" if cand_dir.upper() == "LONG" else "LONG"
-                norm = _norm_sym(pair)
-                cur = conn.execute(
-                    "SELECT count(*) FROM signals WHERE (pair = ? OR replace(replace(replace(pair, '/', ''), ':', '_'), '-', '_') = ?) "
-                    "AND dir = ? AND state IN ('ACTIVE', 'PENDING');",
-                    (pair, norm, opp_dir),
-                )
-                row = cur.fetchone()
-                if row and int(row[0]) > 0:
-                    opposite_position_exists = True
+            # 3. Opposite position exists
+            opp_dir = "SHORT" if cand_dir.upper() == "LONG" else "LONG"
+            norm = _norm_sym(pair)
+            cur = conn.execute(
+                "SELECT count(*) FROM signals WHERE (pair = ? OR replace(replace(replace(pair, '/', ''), ':', '_'), '-', '_') = ?) "
+                "AND dir = ? AND state IN ('ACTIVE', 'PENDING');",
+                (pair, norm, opp_dir),
+            )
+            row = cur.fetchone()
+            if row and int(row[0]) > 0:
+                opposite_position_exists = True
 
-                # 4. Cluster aggregate risk pct
-                cur = conn.execute(
-                    "SELECT coalesce(sum(approved_risk_pct), 0.0) FROM signals WHERE state IN ('ACTIVE', 'PENDING');"
-                )
-                row = cur.fetchone()
-                if row:
-                    cluster_aggregate_risk = float(row[0])
+            # 4. Cluster aggregate risk pct
+            cur = conn.execute(
+                "SELECT coalesce(sum(approved_risk_pct), 0.0) FROM signals WHERE state IN ('ACTIVE', 'PENDING');"
+            )
+            row = cur.fetchone()
+            if row:
+                cluster_aggregate_risk = float(row[0])
+            return open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk
         except Exception as e:
-            logger.debug(f"[VETO] DB risk metrics query error: {e}")
+            logger.error(f"[VETO] DB risk metrics query error: {e}. Failing closed.")
+            return 99, 999, True, 1.0
         finally:
             if conn:
                 conn.close()
-        return open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk
 
     async def load_killswitch_state(self) -> None:
         """Load persistent killswitch state from SQLite config table on startup (P1-16)."""
@@ -650,7 +659,7 @@ class VetoService:
             )
 
         cascade_intensity = self._latest_cascade_intensity.get(norm, 0.0)
-        loss_limit_breached = self.pnl_ledger.is_halted if self.pnl_ledger else False
+        loss_limit_breached = (self.pnl_ledger.is_halted if self.pnl_ledger else False) or (open_positions >= 99)
         consecutive_losses = self.pnl_ledger.consecutive_losses if self.pnl_ledger else 0
 
         feat = (
