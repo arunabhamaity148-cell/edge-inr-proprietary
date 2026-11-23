@@ -16,6 +16,7 @@ import gc
 import json
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -212,8 +213,47 @@ class StrategistService:
             else:
                 self.paused = False
                 logger.info("[STRATEGIST] ▶️ Killswitch deactivated (RESUME). Resuming candidate scanning.")
+
+            # Persist killswitch state to SQLite (P1-16)
+            try:
+                from edge.store.db import get_db_connection
+
+                _dbp = getattr(self.config.db, "path", "/var/lib/edge/edge.db")
+                if Path(_dbp).exists():
+                    val = "1" if is_halt else "0"
+                    now_ms = int(time.time() * 1000)
+                    async with get_db_connection(_dbp) as conn:
+                        await conn.execute(
+                            "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);"
+                        )
+                        await conn.execute(
+                            "INSERT INTO config (key, val, updated_at) VALUES ('killswitch', ?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET val=excluded.val, updated_at=excluded.updated_at;",
+                            (val, now_ms),
+                        )
+                        await conn.commit()
+            except Exception as dbe:
+                logger.debug(f"[STRATEGIST] DB persist killswitch state error: {dbe}")
         except Exception as e:
             logger.error(f"[STRATEGIST] Killswitch msg decode error: {e}")
+
+    async def load_killswitch_state(self) -> None:
+        """Load persistent killswitch state from SQLite config table on startup (P1-16)."""
+        try:
+            from edge.store.db import get_db_connection
+
+            _dbp = getattr(self.config.db, "path", "/var/lib/edge/edge.db")
+            if Path(_dbp).exists():
+                async with get_db_connection(_dbp) as conn:
+                    async with conn.execute("SELECT val FROM config WHERE key = 'killswitch';") as cur:
+                        row = await cur.fetchone()
+                        if row and str(row[0]) == "1":
+                            self.paused = True
+                            logger.critical("[STRATEGIST] 🛑 Restored active KILLSWITCH from SQLite config on startup.")
+                        else:
+                            logger.info("[STRATEGIST] Killswitch state loaded from DB: NORMAL.")
+        except Exception as e:
+            logger.debug(f"[STRATEGIST] Could not read killswitch from DB: {e}")
 
     def _get_bar_ring(self, key: str) -> Ring:
         if key not in self._bar_rings:
@@ -1118,6 +1158,7 @@ async def main() -> None:
     await bus.connect()
 
     svc = StrategistService(bus, cfg)
+    await svc.load_killswitch_state()
 
     # 1. Subscribe to canonical closed bars FIRST with seam buffer active
     svc._bootstrapping = True
@@ -1127,7 +1168,7 @@ async def main() -> None:
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.tick.>", svc.on_tick_msg)
-    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
+    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg, deliver_policy="last")
     await bus.subscribe(SUBJECT_CMD_RISK_OVERRIDE, svc.on_risk_override_msg)
 
     # 2. Run 5-TF REST bootstrap & silent replay (zero scanner execution)

@@ -88,6 +88,7 @@ class RiskLimitsConfig:
     max_signals_per_week: int = 8  # Manual execution ceiling (Blueprint §0 A2)
     min_expected_move_pct: float = 0.015  # 1.5% cost floor minimum move
     max_adv_fraction: float = 0.05  # 5% of 20d median volume (Blueprint §4.1)
+    adv_20d_inr: float = 500_000_000.0  # 50 Cr INR (~$5.5M USD) 20d median institutional volume
     max_depth_fraction: float = 0.10  # 10% of ADV 1h depth @ 0.5%
 
 

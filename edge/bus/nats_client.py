@@ -103,6 +103,7 @@ class AsyncNatsBus:
 
         # In-memory subscription registry for mock/offline fallback
         self._in_memory_subs: dict[str, list[Callable[[bytes], Coroutine[Any, Any, None]]]] = defaultdict(list)
+        self._in_memory_retained: dict[str, bytes] = {}
 
     async def connect(self) -> bool:
         """Connect to NATS cluster with retry and exponential backoff."""
@@ -118,10 +119,12 @@ class AsyncNatsBus:
                 sys.exit(1)
 
         attempt = 0
+        connect_timeout = 0.5 if is_test_mode else self.connect_timeout_s
+        max_attempts = 1 if is_test_mode else self.max_reconnect_attempts
         connect_kwargs: dict[str, Any] = {
             "servers": [self.url],
-            "connect_timeout": self.connect_timeout_s,
-            "max_reconnect_attempts": -1 if self.env not in ("test", "backtest") else self.max_reconnect_attempts,
+            "connect_timeout": connect_timeout,
+            "max_reconnect_attempts": -1 if self.env not in ("test", "backtest") else 1,
             "reconnect_time_wait": self.reconnect_delay_s,
             "error_cb": self._on_error,
             "disconnected_cb": self._on_disconnected,
@@ -138,7 +141,7 @@ class AsyncNatsBus:
             tls_ctx.load_cert_chain(self.tls_cert, self.tls_key)
             connect_kwargs["tls"] = tls_ctx
 
-        while attempt < self.max_reconnect_attempts:
+        while attempt < max_attempts:
             try:
                 self.nc = await nats.connect(**connect_kwargs)
                 self.js = self.nc.jetstream()
@@ -148,16 +151,18 @@ class AsyncNatsBus:
                 return True
             except Exception as e:
                 attempt += 1
+                if is_test_mode:
+                    break
                 backoff = min(self.reconnect_delay_s * (1.5 ** attempt), 30.0) + random.uniform(0, 0.5)
                 logger.warning(f"[NATS] Connection attempt {attempt} failed: {e}. Retrying in {backoff:.1f}s...")
                 await asyncio.sleep(backoff)
 
-        self.is_connected = False
-        is_test_mode = self.env in ("test", "backtest")
         if is_test_mode:
-            logger.warning(f"[NATS] Exhausted {self.max_reconnect_attempts} reconnect attempts in test mode. Falling back to in-memory bus.")
-            return False
+            logger.warning("[NATS] Connection failed in test mode. Falling back to in-memory bus.")
+            self.is_connected = True
+            return True
         else:
+            self.is_connected = False
             logger.critical(f"[NATS] Connect failed: Exhausted {self.max_reconnect_attempts} reconnect attempts in {self.env}. Failing closed.")
             sys.exit(1)
 
@@ -201,6 +206,7 @@ class AsyncNatsBus:
             raise NatsTransportError(f"NATS not connected in {self.env} while publishing to {subject}")
 
         # In-memory delivery path (for tests, local simulation, or offline fallback)
+        self._in_memory_retained[subject] = payload
         callbacks: list[Callable[[bytes], Coroutine[Any, Any, None]]] = []
         for pat, handlers in self._in_memory_subs.items():
             if nats_subject_matches(pat, subject):
@@ -219,8 +225,10 @@ class AsyncNatsBus:
         subject: str,
         handler: Callable[[bytes], Coroutine[Any, Any, None]],
         queue: str | None = None,
+        deliver_policy: Any = None,
+        stream: str | None = None,
     ) -> Any:
-        """Subscribe to a subject, with automatic decoding support."""
+        """Subscribe to a subject, with automatic decoding support and optional JetStream deliver_policy."""
         if self.nc and self.nc.is_connected:
             async def _msg_handler(msg: Any) -> None:
                 await handler(msg.data)
@@ -237,6 +245,25 @@ class AsyncNatsBus:
                     except Exception as err:
                         logger.debug(f"[NATS] JetStream ack failed on {getattr(msg, 'subject', subject)}: {err}")
 
+            if self.js and deliver_policy is not None:
+                try:
+                    from nats.js.api import DeliverPolicy
+                    dp = (
+                        DeliverPolicy.LAST
+                        if str(deliver_policy).lower() in ("last", "deliverpolicy.last")
+                        else deliver_policy
+                    )
+                    js_kwargs: dict[str, Any] = {"deliver_policy": dp}
+                    if queue:
+                        js_kwargs["queue"] = queue
+                    if stream:
+                        js_kwargs["stream"] = stream
+                    return await self.js.subscribe(subject, cb=_msg_handler, **js_kwargs)
+                except Exception as e:
+                    logger.warning(
+                        f"[NATS] JetStream subscribe with deliver_policy failed on {subject}: {e}. Falling back to core subscribe."
+                    )
+
             if queue:
                 return await self.nc.subscribe(subject, queue=queue, cb=_msg_handler)
             return await self.nc.subscribe(subject, cb=_msg_handler)
@@ -248,6 +275,11 @@ class AsyncNatsBus:
 
         # In-memory registration
         self._in_memory_subs[subject].append(handler)
+        if deliver_policy is not None and subject in self._in_memory_retained:
+            retained_data = self._in_memory_retained[subject]
+            t = asyncio.create_task(handler(retained_data))
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
         return handler
 
     async def ping(self) -> float:

@@ -14,9 +14,12 @@ from __future__ import annotations
 import asyncio
 import gc
 import hashlib
+import sqlite3
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -54,6 +57,7 @@ from edge.bus.subjects import (
 from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
+from edge.features.indicators import robust_zscore
 from edge.risk.pnl_ledger import PnLLedger
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
@@ -63,6 +67,15 @@ logger = setup_logger("edge.veto")
 
 def _norm_sym(sym: str, venue: str | None = None) -> str:
     return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
+
+
+def _extract_base_asset(pair: str) -> str:
+    """Extract clean base asset e.g. 'BTC' from 'B-BTC_USDT', 'BTCUSDT', or 'BTC/INR'."""
+    s = pair.upper().replace("B-", "").replace("/", "").replace("_", "").replace(":", "")
+    for quote in ("USDT", "INR", "USD", "BTC", "ETH"):
+        while s.endswith(quote) and len(s) > len(quote):
+            s = s[:-len(quote)]
+    return s
 
 
 class VetoService:
@@ -80,14 +93,15 @@ class VetoService:
         self.bus = bus
         self.pnl_ledger = pnl_ledger
 
-        # Live market cache
-        self._last_tick_ts: dict[str, float] = {}
-        self._latest_price: dict[str, float] = {}
-        self._latest_funding_ann: dict[str, float] = {}
-        self._latest_basis_bps: dict[str, float] = {}
-        self._latest_spread_bps: dict[str, float] = {}
-        self._latest_depth_mult: dict[str, float] = {}
-        self._latest_depth_notional: dict[str, float] = {}
+        # Multi-venue live market cache: keyed by (venue, norm) and norm fallback (P1-10)
+        self._last_tick_ts: dict[Any, float] = {}
+        self._latest_price: dict[Any, float] = {}
+        self._latest_funding_ann: dict[Any, float] = {}
+        self._latest_basis_bps: dict[Any, float] = {}
+        self._latest_spread_bps: dict[Any, float] = {}
+        self._latest_depth_mult: dict[Any, float] = {}
+        self._latest_depth_notional: dict[Any, float] = {}
+        self._basis_history: dict[Any, deque[float]] = {}
         self._latest_features: dict[tuple[str, str], FeatureEvent] = {}
         self._rvol_history: dict[tuple[str, str], list[float]] = {}
         self._processed_sig_ids: deque[str] = deque(maxlen=500)
@@ -95,9 +109,11 @@ class VetoService:
         self._latest_oi: dict[str, float] = {}
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm -> [(ts_s, oi)]
         self._latest_cascade_intensity: dict[str, float] = {}
+        self._adverse_news_assets: dict[str, float] = {}  # asset -> clearance_ts (P1-12)
         self._has_adverse_news: bool = False
         self._news_clearance_ts: float = 0.0
         self._macro_blackout_until: float = 0.0
+        self._btc_prices: deque[tuple[float, float]] = deque(maxlen=500)
 
         # Health & killswitch tracking
         self._agent_heartbeats: dict[str, float] = {}  # proc -> last_beat_ts_s
@@ -110,13 +126,85 @@ class VetoService:
         else:
             logger.info("[VETO] News Guard is ENABLED.")
 
+    def _query_db_risk_metrics(self, pair: str, cand_dir: str) -> tuple[int, int, bool, float]:
+        """Query live SQLite database for active positions and risk limits (P1-4)."""
+        open_positions = 0
+        signals_this_week = 0
+        opposite_position_exists = False
+        cluster_aggregate_risk = 0.0
+        try:
+            db_path = getattr(self.ledger, "db_path", "/var/lib/edge/edge.db")
+            if Path(db_path).exists():
+                with sqlite3.connect(str(db_path), timeout=1.0) as conn:
+                    # 1. Open positions (ACTIVE / PENDING)
+                    cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING');")
+                    row = cur.fetchone()
+                    if row:
+                        open_positions = int(row[0])
+
+                    # 2. Signals this week (last 7 days)
+                    now_ms = int(time.time() * 1000)
+                    week_ago_ms = now_ms - (7 * 86400 * 1000)
+                    cur = conn.execute("SELECT count(*) FROM signals WHERE created_at >= ?;", (week_ago_ms,))
+                    row = cur.fetchone()
+                    if row:
+                        signals_this_week = int(row[0])
+
+                    # 3. Opposite position exists
+                    opp_dir = "SHORT" if cand_dir.upper() == "LONG" else "LONG"
+                    norm = _norm_sym(pair)
+                    cur = conn.execute(
+                        "SELECT count(*) FROM signals WHERE (pair = ? OR replace(replace(replace(pair, '/', ''), ':', '_'), '-', '_') = ?) "
+                        "AND dir = ? AND state IN ('ACTIVE', 'PENDING');",
+                        (pair, norm, opp_dir),
+                    )
+                    row = cur.fetchone()
+                    if row and int(row[0]) > 0:
+                        opposite_position_exists = True
+
+                    # 4. Cluster aggregate risk pct
+                    cur = conn.execute(
+                        "SELECT coalesce(sum(approved_risk_pct), 0.0) FROM signals WHERE state IN ('ACTIVE', 'PENDING');"
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        cluster_aggregate_risk = float(row[0])
+        except Exception as e:
+            logger.debug(f"[VETO] DB risk metrics query error: {e}")
+        return open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk
+
+    async def load_killswitch_state(self) -> None:
+        """Load persistent killswitch state from SQLite config table on startup (P1-16)."""
+        try:
+            from edge.store.db import get_db_connection
+            _dbp = getattr(self.ledger, "db_path", "/var/lib/edge/edge.db")
+            if Path(_dbp).exists():
+                async with get_db_connection(_dbp) as conn:
+                    await conn.execute("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);")
+                    async with conn.execute("SELECT val FROM config WHERE key = 'killswitch';") as cur:
+                        row = await cur.fetchone()
+                        if row and str(row[0]) == "1":
+                            self._kill_switch_active = True
+                            self.paused = True
+                            logger.critical("[VETO] 🛑 Restored active KILLSWITCH from SQLite config on startup.")
+                        else:
+                            logger.info("[VETO] Killswitch state loaded from DB: NORMAL.")
+        except Exception as e:
+            logger.debug(f"[VETO] Could not read killswitch from DB: {e}")
+
     async def on_tick_msg(self, raw_bytes: bytes) -> None:
         try:
             tick = decode(raw_bytes, Tick)
-            norm = _norm_sym(tick.symbol)
+            venue = tick.venue.lower()
+            norm = _norm_sym(tick.symbol, venue=venue)
             now = time.time()
-            self._last_tick_ts[norm] = now
+            evt_ts = (tick.ts / 1000.0) if tick.ts > 0 else now
+            self._last_tick_ts[(venue, norm)] = evt_ts
+            self._last_tick_ts[norm] = evt_ts
+            self._latest_price[(venue, norm)] = tick.price
             self._latest_price[norm] = tick.price
+            if "btc" in norm:
+                self._btc_prices.append((evt_ts, tick.price))
             self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[VETO] Tick decode error: {e}")
@@ -130,35 +218,54 @@ class VetoService:
                 depth_evt = None
 
             if depth_evt is not None:
-                norm = _norm_sym(depth_evt.sym, venue=depth_evt.venue)
-                self._latest_spread_bps[norm] = float(depth_evt.spread_bps)
-                self._latest_depth_notional[norm] = float(depth_evt.depth_05pct_notional)
-                self._latest_depth_mult[norm] = float(depth_evt.depth_05pct_notional)
+                venue = depth_evt.venue.lower()
+                norm = _norm_sym(depth_evt.sym, venue=venue)
+                sp = float(depth_evt.spread_bps)
+                dn = float(depth_evt.depth_05pct_notional)
+                self._latest_spread_bps[(venue, norm)] = sp
+                self._latest_spread_bps[norm] = sp
+                self._latest_depth_notional[(venue, norm)] = dn
+                self._latest_depth_notional[norm] = dn
+                self._latest_depth_mult[(venue, norm)] = dn
+                self._latest_depth_mult[norm] = dn
                 self._last_event_ts = time.time()
                 return
 
             import json
             data = json.loads(raw_bytes.decode("utf-8")) if raw_bytes.startswith(b"{") else {}
             sym = data.get("symbol") or data.get("s") or data.get("sym")
+            venue = str(data.get("venue", "coindcx")).lower()
             if sym:
-                norm = _norm_sym(sym)
+                norm = _norm_sym(sym, venue=venue)
                 if "spread_bps" in data:
-                    self._latest_spread_bps[norm] = float(data["spread_bps"])
+                    sp = float(data["spread_bps"])
+                    self._latest_spread_bps[(venue, norm)] = sp
+                    self._latest_spread_bps[norm] = sp
                 elif "best_bid" in data and "best_ask" in data:
                     bid = float(data["best_bid"])
                     ask = float(data["best_ask"])
                     mid = (bid + ask) / 2.0
                     if mid > 0:
-                        self._latest_spread_bps[norm] = round(((ask - bid) / mid) * 10000.0, 2)
+                        sp = round(((ask - bid) / mid) * 10000.0, 2)
+                        self._latest_spread_bps[(venue, norm)] = sp
+                        self._latest_spread_bps[norm] = sp
 
                 if "depth_05pct_notional" in data:
-                    self._latest_depth_notional[norm] = float(data["depth_05pct_notional"])
-                    self._latest_depth_mult[norm] = float(data["depth_05pct_notional"])
+                    dn = float(data["depth_05pct_notional"])
+                    self._latest_depth_notional[(venue, norm)] = dn
+                    self._latest_depth_notional[norm] = dn
+                    self._latest_depth_mult[(venue, norm)] = dn
+                    self._latest_depth_mult[norm] = dn
                 elif "depth_mult_05pct" in data:
-                    self._latest_depth_notional[norm] = float(data["depth_mult_05pct"])
-                    self._latest_depth_mult[norm] = float(data["depth_mult_05pct"])
+                    dn = float(data["depth_mult_05pct"])
+                    self._latest_depth_notional[(venue, norm)] = dn
+                    self._latest_depth_notional[norm] = dn
+                    self._latest_depth_mult[(venue, norm)] = dn
+                    self._latest_depth_mult[norm] = dn
                 elif "depth_mult" in data:
-                    self._latest_depth_mult[norm] = float(data["depth_mult"])
+                    dm = float(data["depth_mult"])
+                    self._latest_depth_mult[(venue, norm)] = dm
+                    self._latest_depth_mult[norm] = dm
                 self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Depth decode error: {e}")
@@ -191,7 +298,9 @@ class VetoService:
     async def on_funding_msg(self, raw_bytes: bytes) -> None:
         try:
             fund = decode(raw_bytes, FundingEvent)
-            norm = _norm_sym(fund.symbol)
+            venue = fund.venue.lower()
+            norm = _norm_sym(fund.symbol, venue=venue)
+            self._latest_funding_ann[(venue, norm)] = fund.funding_rate_ann
             self._latest_funding_ann[norm] = fund.funding_rate_ann
             self._last_event_ts = time.time()
         except Exception as e:
@@ -200,8 +309,15 @@ class VetoService:
     async def on_mark_msg(self, raw_bytes: bytes) -> None:
         try:
             mark = decode(raw_bytes, MarkPriceEvent)
-            norm = _norm_sym(mark.symbol)
+            venue = mark.venue.lower()
+            norm = _norm_sym(mark.symbol, venue=venue)
+            self._latest_basis_bps[(venue, norm)] = mark.basis_bps
             self._latest_basis_bps[norm] = mark.basis_bps
+            if (venue, norm) not in self._basis_history:
+                self._basis_history[(venue, norm)] = deque(maxlen=200)
+            self._basis_history[(venue, norm)].append(mark.basis_bps)
+            if "btc" in norm:
+                self._btc_prices.append((time.time(), mark.mark_price))
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Mark decode error: {e}")
@@ -227,11 +343,14 @@ class VetoService:
         try:
             news = decode(raw_bytes, NewsEvent)
             now = time.time()
+            asset = str(getattr(news, "asset", "GLOBAL")).upper()
             if news.impact == "structural_adverse" or news.pol <= -0.60:
                 self._has_adverse_news = True
                 self._news_clearance_ts = now + (news.ttl_min * 60.0)
-                logger.warning(f"[VETO] Structural adverse news received for {news.asset}: {news.title}")
-            if getattr(news, "tier", "") in ("T1", "HIGH", "CRITICAL") or news.impact in ("macro_blackout", "structural_adverse"):
+                self._adverse_news_assets[asset] = now + (news.ttl_min * 60.0)
+                logger.warning(f"[VETO] Structural adverse news received for {asset}: {news.title}")
+            # P1-12: Arm macro blackout ONLY for macro-impact class items (not single-asset news)
+            if news.impact in ("macro_blackout", "macro_impact", "macro"):
                 ttl_s = (news.ttl_min * 60.0) if news.ttl_min > 0 else 1200.0
                 self._macro_blackout_until = now + ttl_s
                 logger.warning(f"[VETO] Macro blackout armed until +{ttl_s:.0f}s: {news.title}")
@@ -258,24 +377,41 @@ class VetoService:
                 self._kill_switch_active = False
                 self.paused = False
                 logger.info("[VETO] ▶️ Killswitch deactivated (RESUME). Resuming normal operations.")
+
+            try:
+                from edge.store.db import get_db_connection
+                _dbp = getattr(self.ledger, "db_path", "/var/lib/edge/edge.db")
+                if Path(_dbp).parent.exists():
+                    async with get_db_connection(_dbp) as conn:
+                        now_ms = int(time.time() * 1000)
+                        val = "1" if is_halt else "0"
+                        await conn.execute("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);")
+                        await conn.execute("INSERT OR REPLACE INTO config (key, val, updated_at) VALUES ('killswitch', ?, ?);", (val, now_ms))
+                        await conn.commit()
+            except Exception as dbe:
+                logger.debug(f"[VETO] Failed to persist killswitch to DB: {dbe}")
         except Exception as e:
             logger.error(f"[VETO] Killswitch decode error: {e}")
 
     def _build_context(self, candidate: Candidate) -> GateContext:
         """Construct real GateContext from live feeds. Strictly fail-closed if data is missing or stale."""
         now = time.time()
-        norm = _norm_sym(candidate.pair, venue=candidate.venue)
+        exec_venue = candidate.venue.lower()
+        norm = _norm_sym(candidate.pair, venue=exec_venue)
+        base = _extract_base_asset(candidate.pair)
 
         # 1. IST Dead Zone check (23:00 - 04:00 IST)
         IST = timezone(timedelta(hours=5, minutes=30))
         now_ist = datetime.now(IST)
         is_dead_zone = (now_ist.hour >= 23 or now_ist.hour < 4)
 
-        # 2. Macro blackout check (A/B Test bypass if news_guard_enabled is False)
+        # 2. Macro blackout check & Asset-scoped News Guard (P1-12)
         news_guard_enabled = getattr(self.engine.config.veto, "news_guard_enabled", True)
         if news_guard_enabled:
             is_macro_blackout = (now < self._macro_blackout_until)
-            adverse_news_active = self._has_adverse_news and (now < self._news_clearance_ts)
+            adverse_news_active = any(
+                now < ts for a, ts in self._adverse_news_assets.items() if a in ("GLOBAL", "ALL", base)
+            )
         else:
             is_macro_blackout = False
             adverse_news_active = False
@@ -290,7 +426,7 @@ class VetoService:
                     dead_agents.append(p)
         agent_heartbeat_dead = len(dead_agents) > 0
 
-        # 4. Open Interest 15m delta Z-score calculation (real 15m pct delta with 1.5% vol floor)
+        # 4. Open Interest 15m delta Z-score calculation (0.65% std floor per P1-11)
         oi_delta_15m_z = 0.0
         hist = self._oi_history.get(norm, [])
         if len(hist) >= 2 and (hist[-1][0] - hist[0][0]) >= 300.0:
@@ -309,9 +445,41 @@ class VetoService:
                     if ts_i - hist[j][0] >= 300.0 and hist[j][1] > 0:
                         pct_15m_hist.append(((oi_i - hist[j][1]) / hist[j][1]) * 100.0)
                 rolling_std = float(np.std(pct_15m_hist)) if len(pct_15m_hist) >= 4 else 0.0
-                oi_delta_15m_z = round(pct_15m / max(1.5, rolling_std), 2)
+                oi_delta_15m_z = round(pct_15m / max(0.65, rolling_std), 2)
 
-        last_tick = self._last_tick_ts.get(norm)
+        # 5. Live SQLite context queries (open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk_pct) (P1-4)
+        open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk = self._query_db_risk_metrics(candidate.pair, candidate.dir)
+
+        # 6. BTC 4H Drawdown calculation (P1-4)
+        btc_4h_drawdown = 0.0
+        if self._btc_prices:
+            window_prices = [p for t, p in self._btc_prices if t >= now - 14400.0]
+            if len(window_prices) >= 2:
+                max_btc = max(window_prices)
+                cur_btc = window_prices[-1]
+                if max_btc > 0:
+                    btc_4h_drawdown = round(max(0.0, (max_btc - cur_btc) / max_btc), 4)
+
+        # 7. Counter-trend determination (P1-4)
+        feat_regime = (
+            self._latest_features.get((norm, "4h"))
+            or self._latest_features.get((norm, "1h"))
+            or self._latest_features.get((norm, "15m"))
+        )
+        is_counter_trend = False
+        if feat_regime:
+            t_state = getattr(feat_regime, "trend_state", "CHOP")
+            if (candidate.dir.upper() == "LONG" and t_state == "TREND_DOWN") or (candidate.dir.upper() == "SHORT" and t_state == "TREND_UP"):
+                is_counter_trend = True
+
+        last_tick = self._last_tick_ts.get((exec_venue, norm), self._last_tick_ts.get(norm))
+        # P1-10: For CoinDCX futures depending on Binance reference prices, ensure Binance feed is alive
+        if exec_venue != "binance" and getattr(candidate, "is_futures", False):
+            binance_tick = self._last_tick_ts.get(("binance", norm))
+            if binance_tick is not None and (now - binance_tick) > 60.0:
+                logger.warning(f"[VETO] Binance feed is stale ({now - binance_tick:.1f}s) for reference pair {norm}")
+                last_tick = binance_tick
+
         if last_tick is None:
             # No market data ever received for this pair -> FAIL CLOSED
             logger.warning(f"[VETO] Fail-Closed: Missing spread/depth for {candidate.pair} (no tick data)")
@@ -328,27 +496,46 @@ class VetoService:
                 dead_agents=dead_agents,
                 kill_switch_active=self._kill_switch_active,
                 oi_delta_15m_z=oi_delta_15m_z,
+                open_positions=open_positions,
+                signals_this_week=signals_this_week,
+                opposite_position_exists=opposite_position_exists,
+                cluster_aggregate_risk_pct=cluster_aggregate_risk,
+                btc_4h_drawdown=btc_4h_drawdown,
+                is_counter_trend=is_counter_trend,
             )
 
         feed_age = now - last_tick
-        funding_ann = self._latest_funding_ann.get(norm)
-        basis_bps = self._latest_basis_bps.get(norm)
-        spread_bps = self._latest_spread_bps.get(norm)
+        funding_ann = self._latest_funding_ann.get((exec_venue, norm), self._latest_funding_ann.get(("binance", norm), self._latest_funding_ann.get(norm)))
+        basis_bps = self._latest_basis_bps.get((exec_venue, norm), self._latest_basis_bps.get(("binance", norm), self._latest_basis_bps.get(norm)))
+        spread_bps = self._latest_spread_bps.get((exec_venue, norm), self._latest_spread_bps.get(norm))
 
-        # G11 depth ratio calculation: compute true depth ratio against candidate notional USD
+        # P1-4: basis_ann_z calculation
+        basis_ann_z = 0.0
+        b_hist = self._basis_history.get((exec_venue, norm), self._basis_history.get(("binance", norm)))
+        if b_hist is not None and len(b_hist) >= 5 and basis_bps is not None:
+            basis_ann_z = round(float(robust_zscore(basis_bps, np.array(b_hist, dtype=np.float32))), 2)
+
+        # P2-3: Fix adv_ratio unit mismatch and compute real effective_leverage
         usdt_rate = (
-            self._latest_price.get("coindcx:usdt_inr")
+            self._latest_price.get(("coindcx", "usdt_inr"))
+            or self._latest_price.get(("coindcx", "usdtinr"))
             or self._latest_price.get("usdt_inr")
-            or self._latest_price.get("coindcx:usdtinr")
             or self._latest_price.get("usdtinr")
             or 90.0
         )
         cand_quote_curr = getattr(candidate, "quote_currency", "USDT")
-        if cand_quote_curr == "USDT" or getattr(candidate, "is_futures", True):
+        is_usdt = cand_quote_curr == "USDT" or getattr(candidate, "is_futures", True)
+        if is_usdt:
             cand_notional_usd = candidate.notional_inr if candidate.notional_inr > 0 else 1000.0
+            cand_notional_inr = cand_notional_usd * usdt_rate
         else:
-            cand_notional_usd = candidate.notional_inr / usdt_rate if candidate.notional_inr > 0 else 1000.0
-        raw_depth = self._latest_depth_notional.get(norm, self._latest_depth_mult.get(norm))
+            cand_notional_inr = candidate.notional_inr if candidate.notional_inr > 0 else (1000.0 * usdt_rate)
+            cand_notional_usd = cand_notional_inr / usdt_rate
+
+        raw_depth = self._latest_depth_notional.get(
+            (exec_venue, norm),
+            self._latest_depth_notional.get(norm, self._latest_depth_mult.get((exec_venue, norm), self._latest_depth_mult.get(norm)))
+        )
         if raw_depth is not None:
             if raw_depth > 100.0:
                 depth_mult = raw_depth / max(1.0, cand_notional_usd)
@@ -367,8 +554,13 @@ class VetoService:
         else:
             liq_distance_sl_mult = 99.0
 
-        adv_inr = float(getattr(self.engine.config.risk, "adv_20d_inr", 50000000.0))
-        adv_ratio = (candidate.notional_inr / adv_inr) if adv_inr > 0 else 0.0
+        adv_inr = float(getattr(self.engine.config.risk, "adv_20d_inr", 500000000.0))
+        adv_ratio = (cand_notional_inr / adv_inr) if adv_inr > 0 else 0.0
+
+        equity_inr = float(getattr(self.engine.config.risk, "equity_inr", 500000.0))
+        if self.pnl_ledger and hasattr(self.pnl_ledger, "equity") and self.pnl_ledger.equity > 0:
+            equity_inr = float(self.pnl_ledger.equity) * usdt_rate
+        effective_leverage = round(cand_notional_inr / equity_inr, 2) if equity_inr > 0 else 1.0
 
         tp1 = (
             candidate.tp[0]
@@ -399,10 +591,17 @@ class VetoService:
                 kill_switch_active=self._kill_switch_active,
                 oi_delta_15m_z=oi_delta_15m_z,
                 liq_distance_sl_mult=round(liq_distance_sl_mult, 2),
-                effective_leverage=candidate.leverage,
+                effective_leverage=effective_leverage,
                 adv_participation_ratio=round(adv_ratio, 4),
                 gross_edge_bps=round(gross_edge, 2),
                 total_friction_bps=round(friction, 2),
+                open_positions=open_positions,
+                signals_this_week=signals_this_week,
+                opposite_position_exists=opposite_position_exists,
+                cluster_aggregate_risk_pct=cluster_aggregate_risk,
+                btc_4h_drawdown=btc_4h_drawdown,
+                basis_ann_z=basis_ann_z,
+                is_counter_trend=is_counter_trend,
             )
 
         # Fail-closed: futures contract missing funding or mark price basis triggers VETO
@@ -433,10 +632,17 @@ class VetoService:
                 kill_switch_active=self._kill_switch_active,
                 oi_delta_15m_z=oi_delta_15m_z,
                 liq_distance_sl_mult=round(liq_distance_sl_mult, 2),
-                effective_leverage=candidate.leverage,
+                effective_leverage=effective_leverage,
                 adv_participation_ratio=round(adv_ratio, 4),
                 gross_edge_bps=round(gross_edge, 2),
                 total_friction_bps=round(friction, 2),
+                open_positions=open_positions,
+                signals_this_week=signals_this_week,
+                opposite_position_exists=opposite_position_exists,
+                cluster_aggregate_risk_pct=cluster_aggregate_risk,
+                btc_4h_drawdown=btc_4h_drawdown,
+                basis_ann_z=basis_ann_z,
+                is_counter_trend=is_counter_trend,
             )
 
         cascade_intensity = self._latest_cascade_intensity.get(norm, 0.0)
@@ -500,13 +706,20 @@ class VetoService:
             oi_delta_15m_z=oi_delta_15m_z,
             cascade_intensity=cascade_intensity,
             liq_distance_sl_mult=round(liq_distance_sl_mult, 2),
-            effective_leverage=candidate.leverage,
+            effective_leverage=effective_leverage,
             adv_participation_ratio=round(adv_ratio, 4),
             gross_edge_bps=round(gross_edge, 2),
             total_friction_bps=round(friction, 2),
             consecutive_losses=consecutive_losses,
             vol_regime=vol_regime,
             rvol_pctl=rvol_pctl,
+            open_positions=open_positions,
+            signals_this_week=signals_this_week,
+            opposite_position_exists=opposite_position_exists,
+            cluster_aggregate_risk_pct=cluster_aggregate_risk,
+            btc_4h_drawdown=btc_4h_drawdown,
+            basis_ann_z=basis_ann_z,
+            is_counter_trend=is_counter_trend,
         )
 
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
@@ -592,6 +805,7 @@ async def main() -> None:
     pnl_ledger = PnLLedger.from_config(cfg)
     await pnl_ledger.initialize()
     svc = VetoService(engine, ledger, bus, pnl_ledger=pnl_ledger)
+    await svc.load_killswitch_state()
     breaker = MemoryBreaker(memory_max_mb=125, proc_name="P7:veto")
 
     async def heartbeat_loop() -> None:
@@ -647,7 +861,7 @@ async def main() -> None:
     await bus.subscribe("v2.feature.*.*.*", svc.on_feature_msg)
     await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
     await bus.subscribe(SUBJECT_HEALTH_BEAT, svc.on_heartbeat_msg)
-    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
+    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg, deliver_policy="last")
     logger.info("[VETO] Armed. Subscribed to candidate, market context, features, heartbeat, and killswitch streams.")
 
     try:
