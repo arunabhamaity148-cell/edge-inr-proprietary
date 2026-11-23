@@ -55,8 +55,8 @@ async def main() -> None:
     await bus.connect()
 
     parquet_writer = ParquetDailyWriter()
-    breaker_p1 = MemoryBreaker(memory_max_mb=130, proc_name="P1:ingest.binance")
-    breaker_p2 = MemoryBreaker(memory_max_mb=130, proc_name="P2:ingest.coindcx")
+    breaker_p1 = MemoryBreaker(memory_max_mb=180, proc_name="P1:ingest.binance")
+    breaker_p2 = MemoryBreaker(memory_max_mb=180, proc_name="P2:ingest.coindcx")
 
     last_event_ts = time.time()
     last_binance_ts = time.time()
