@@ -213,8 +213,8 @@ class VetoService:
         try:
             from edge.store.db import get_db_connection
             async with get_db_connection(str(p)) as conn:
-                await conn.execute("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);")
-                async with conn.execute("SELECT val FROM config WHERE key = 'killswitch';") as cur:
+                await conn.execute("CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at INTEGER);")
+                async with conn.execute("SELECT v FROM config WHERE k = 'killswitch';") as cur:
                     row = await cur.fetchone()
                     if row and str(row[0]) == "1":
                         self._kill_switch_active = True
@@ -427,8 +427,8 @@ class VetoService:
                     async with get_db_connection(_dbp) as conn:
                         now_ms = int(time.time() * 1000)
                         val = "1" if is_halt else "0"
-                        await conn.execute("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);")
-                        await conn.execute("INSERT OR REPLACE INTO config (key, val, updated_at) VALUES ('killswitch', ?, ?);", (val, now_ms))
+                        await conn.execute("CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at INTEGER);")
+                        await conn.execute("INSERT OR REPLACE INTO config (k, v, updated_at) VALUES ('killswitch', ?, ?);", (val, now_ms))
                         await conn.commit()
             except Exception as dbe:
                 logger.error(f"[VETO] Failed to persist killswitch to DB: {dbe}")
