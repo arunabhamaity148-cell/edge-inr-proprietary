@@ -47,6 +47,7 @@ class NewsHarvester:
         self._running: bool = False
         self._last_successful_poll_ts: float = time.time()
         self._stale_veto_emitted: bool = False
+        self._last_stale_veto_ts: float = 0.0
 
     def _compute_hash(self, text: str) -> str:
         return hashlib.sha256(text.strip().lower().encode("utf-8")).hexdigest()[:16]
@@ -134,10 +135,10 @@ class NewsHarvester:
 
             # Check staleness fail-closed condition: if news is stale > 300s, trigger emergency VETO
             if (now - self._last_successful_poll_ts) > self.MAX_STALENESS_TIMEOUT_S:
-                if not self._stale_veto_emitted:
+                if (now - self._last_stale_veto_ts) >= min(60.0, max(0.01, self.poll_interval_s)):
                     logger.critical(
                         f"[NEWS_HARVESTER] News feed is STALE (last update {now - self._last_successful_poll_ts:.1f}s ago > 300s). "
-                        f"Emitting structural_adverse event to trigger global trade VETO."
+                        f"Emitting/refreshing structural_adverse event to trigger global trade VETO."
                     )
                     stale_event = NewsEvent(
                         id=f"NE-STALE-{int(now)}",
@@ -156,8 +157,10 @@ class NewsHarvester:
                     if self.on_event_cb:
                         await self.on_event_cb(stale_event)
                     self._stale_veto_emitted = True
+                    self._last_stale_veto_ts = now
             else:
                 self._stale_veto_emitted = False
+                self._last_stale_veto_ts = 0.0
 
             await asyncio.sleep(self.poll_interval_s)
 

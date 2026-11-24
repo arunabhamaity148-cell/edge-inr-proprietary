@@ -760,6 +760,28 @@ class StrategistService:
         )
         return final_notional, final_risk_pct
 
+    def get_usdt_inr_rate(self) -> float:
+        """Get live USDT/INR rate from cache or fall back to risk config default_usdt_inr (H5)."""
+        usdt_rate = (
+            self._latest_price.get("coindcx:usdt_inr")
+            or self._latest_price.get("usdt_inr")
+            or self._latest_price.get("coindcx:usdtinr")
+            or self._latest_price.get("usdtinr")
+        )
+        if not usdt_rate or usdt_rate <= 0:
+            fallback_fx = float(
+                getattr(getattr(self.config, "risk", None), "default_usdt_inr", None)
+                or getattr(self.config, "default_usdt_inr", 90.0)
+            )
+            now_ts = time.time()
+            if now_ts - self._last_fx_warn_ts > 60.0:
+                logger.warning(
+                    f"[STRATEGIST] Missing live USDT/INR FX rate in price cache; falling back to {fallback_fx}"
+                )
+                self._last_fx_warn_ts = now_ts
+            return fallback_fx
+        return float(usdt_rate)
+
     async def _process_and_publish_candidate(
         self,
         raw_cand: Candidate,
@@ -851,7 +873,9 @@ class StrategistService:
         # I3: Liquidation Cascade & Refill Detection (w=0.08, P2-12, R34, R35)
         rv_5 = realized_volatility(tail_1h[:, 4], window=5) if len(tail_1h) >= 5 else 0.01
         rv_50 = realized_volatility(tail_1h[:, 4], window=50) if len(tail_1h) >= 20 else 0.01
-        wick_len = float(tail_1h[-1, 2] - max(tail_1h[-1, 1], tail_1h[-1, 4])) if len(tail_1h) > 0 else 0.0
+        upper_wick = float(tail_1h[-1, 2] - max(tail_1h[-1, 1], tail_1h[-1, 4])) if len(tail_1h) > 0 else 0.0
+        lower_wick = float(min(tail_1h[-1, 1], tail_1h[-1, 4]) - tail_1h[-1, 3]) if len(tail_1h) > 0 else 0.0
+        wick_len = max(upper_wick, lower_wick)
         body_len = float(abs(tail_1h[-1, 4] - tail_1h[-1, 1])) if len(tail_1h) > 0 else 1.0
         total_rng = float(tail_1h[-1, 2] - tail_1h[-1, 3]) if len(tail_1h) > 0 else 1.0
 
@@ -869,6 +893,8 @@ class StrategistService:
             rv_50=rv_50,
             atr_val=atr_val,
             price_reclaimed_vwap=True,
+            upper_wick=upper_wick,
+            lower_wick=lower_wick,
         )
         e_i3 = 1.0 if (refill_entry or (not is_casc and ci <= 2.0)) else 0.0
         if is_casc and not refill_entry:
@@ -892,19 +918,11 @@ class StrategistService:
 
         # I5: Fiat Premium Divergence (w=0.05)
         inr_px = self._latest_price.get(f"coindcx:{norm_sym}", self._latest_price.get(norm_sym, bar.close))
-        usdt_rate = (
-            self._latest_price.get("coindcx:usdt_inr")
-            or self._latest_price.get("usdt_inr")
-            or self._latest_price.get("coindcx:usdtinr")
-            or self._latest_price.get("usdtinr")
+        has_inr_spot = any(
+            self._latest_price.get(k, 0) > 0
+            for k in ("coindcx:usdt_inr", "usdt_inr", "coindcx:usdtinr", "usdtinr")
         )
-        has_inr_spot = usdt_rate is not None and usdt_rate > 0
-        if not usdt_rate or usdt_rate <= 0:
-            now_ts = time.time()
-            if now_ts - self._last_fx_warn_ts > 60.0:
-                logger.warning("[STRATEGIST] Missing live USDT/INR FX rate in price cache; falling back to 90.0")
-                self._last_fx_warn_ts = now_ts
-            usdt_rate = float(getattr(self.config, "default_usdt_inr", 90.0))
+        usdt_rate = self.get_usdt_inr_rate()
 
         binance_px = self._latest_price.get(f"binance:{norm_sym}", self._latest_price.get("btcusdt", bar.close / usdt_rate))
         i5_res = evaluate_i5_fiat_premium(

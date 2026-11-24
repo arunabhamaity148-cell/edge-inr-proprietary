@@ -178,10 +178,11 @@ class VetoEngine:
             penalties["SANITY_GEOMETRY_SHORT_SL_BELOW_ENTRY"] = 1.0
             reasons.append("VETO_INVALID_GEOMETRY_SHORT_SL_BELOW_ENTRY")
 
-        # Signal TTL / Expiry Guard (P1-54)
-        if candidate.ts > 1_000_000_000_000 and candidate.ttl_s > 0:
+        # Signal TTL / Expiry Guard (P1-54, Batch 3 remediation)
+        cand_ts_ms = (candidate.ts * 1000) if (1_000_000_000 <= candidate.ts <= 1_000_000_000_000) else candidate.ts
+        if cand_ts_ms > 1_000_000_000_000 and candidate.ttl_s > 0:
             now_ms = int(time.time() * 1000)
-            signal_age_s = (now_ms - candidate.ts) / 1000.0
+            signal_age_s = (now_ms - cand_ts_ms) / 1000.0
             if signal_age_s > candidate.ttl_s:
                 penalties["VETO_SIGNAL_EXPIRED"] = 1.0
                 reasons.append(f"VETO_SIGNAL_EXPIRED_{signal_age_s:.1f}S_GT_TTL_{candidate.ttl_s}S")
@@ -458,15 +459,17 @@ class VetoEngine:
             penalties["G04_BTC_DRAWDOWN_EXTREME"] = 1.0
             reasons.append(f"G04_BTC_4H_DRAWDOWN_{ctx.btc_4h_drawdown*100:.1f}PCT_GE_10PCT")
 
-        # 3. Max 2 concurrent positions (Blueprint G5)
-        if ctx.open_positions is not None and ctx.open_positions > 2:
+        # 3. Max concurrent positions (Blueprint G5, C4 audit fix)
+        max_positions = getattr(getattr(self.config, "risk", None), "max_concurrent_positions", 2) or 2
+        if ctx.open_positions is not None and ctx.open_positions >= max_positions:
             penalties["G08_MAX_POSITIONS_REACHED"] = 1.0
-            reasons.append(f"G08_MAX_2_CONCURRENT_POSITIONS_{ctx.open_positions}")
+            reasons.append(f"G08_MAX_{max_positions}_CONCURRENT_POSITIONS_{ctx.open_positions}")
 
-        # 4. Weekly signal quota (<= 8 signals/week)
-        if ctx.signals_this_week is not None and ctx.signals_this_week > 8:
+        # 4. Weekly signal quota (Blueprint §0 A2, C4 audit fix)
+        max_signals = getattr(getattr(self.config, "risk", None), "max_signals_per_week", 8) or 8
+        if ctx.signals_this_week is not None and ctx.signals_this_week >= max_signals:
             penalties["G08_WEEKLY_QUOTA_REACHED"] = 1.0
-            reasons.append(f"G08_MAX_8_SIGNALS_PER_WEEK_{ctx.signals_this_week}")
+            reasons.append(f"G08_MAX_{max_signals}_SIGNALS_PER_WEEK_{ctx.signals_this_week}")
 
         # ====================================================
         # 6 SOFT DEGRADERS (Apply score penalties & size scalers)

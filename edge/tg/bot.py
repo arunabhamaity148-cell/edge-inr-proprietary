@@ -976,7 +976,7 @@ class TelegramBridge:
                 elif severity == "HARD":
                     lines.append(f"• 🛑 *[HARD VETO]* `{rule_id}`: #{sig_id}\n  ↳ _{detail}_")
                 elif rule_id == "CLEARED":
-                    lines.append(f"• ✅ *[PASSED]* #{sig_id}{conf_str}\n  ↳ _{detail}_")
+                    lines.append(f"• ✅ [PASSED] #{sig_id}{conf_str}\n  ↳ _{detail}_")
                 else:
                     lines.append(f"• 🚫 *[{severity}]* `{rule_id}`: #{sig_id}\n  ↳ _{detail}_")
 
@@ -1318,12 +1318,8 @@ class TelegramBridge:
                 backoff = base_backoff_s * (2 ** (attempt - 1))
                 logger.warning(
                     f"[TG_BRIDGE] Telegram API timeout on attempt {attempt}/{max_retries}. "
-                    f"Backing off {backoff:.1f}s: {te}"
+                    f"Backing off {backoff:.1f}s (will retry): {te}"
                 )
-                if sig_id:
-                    # In Telegram Bot API, a 5s client timeout often means Telegram received and delivered
-                    # the message, but the connection timed out before ACK. Mark sent to dedupe retries (P2-8).
-                    await self.db.mark_signal_broadcast_sent(sig_id, str(chat_id), status="SENT")
                 if attempt < max_retries:
                     await asyncio.sleep(backoff)
             except Exception as e:

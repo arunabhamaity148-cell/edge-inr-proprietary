@@ -88,14 +88,20 @@ def rsi(prices: np.ndarray, period: int = 14) -> np.ndarray:
     avg_gain = float(np.mean(gains[:period]))
     avg_loss = float(np.mean(losses[:period]))
 
-    for i in range(period, n):
+    if avg_loss == 0.0:
+        out[period] = 100.0 if avg_gain > 0.0 else 50.0
+    else:
+        rs = avg_gain / avg_loss
+        out[period] = 100.0 - (100.0 / (1.0 + rs))
+
+    for i in range(period + 1, n):
         gain = gains[i - 1]
         loss = losses[i - 1]
         avg_gain = (avg_gain * (period - 1) + gain) / period
         avg_loss = (avg_loss * (period - 1) + loss) / period
 
         if avg_loss == 0.0:
-            out[i] = 100.0
+            out[i] = 100.0 if avg_gain > 0.0 else 50.0
         else:
             rs = avg_gain / avg_loss
             out[i] = 100.0 - (100.0 / (1.0 + rs))

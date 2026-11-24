@@ -52,10 +52,25 @@ BULLISH_KEYWORDS: Final[re.Pattern] = re.compile(
 ASSET_PATTERNS: Final[dict[str, re.Pattern]] = {
     "BTC": re.compile(r"\b(btc|bitcoin)\b", re.IGNORECASE),
     "ETH": re.compile(r"\b(eth|ethereum)\b", re.IGNORECASE),
+    "SOL": re.compile(r"\b(sol|solana)\b", re.IGNORECASE),
+    "XRP": re.compile(r"\b(xrp|ripple)\b", re.IGNORECASE),
+    "DOGE": re.compile(r"\b(doge|dogecoin)\b", re.IGNORECASE),
+    "LINK": re.compile(r"\b(link|chainlink)\b", re.IGNORECASE),
+    "ADA": re.compile(r"\b(ada|cardano)\b", re.IGNORECASE),
     "USDT": re.compile(r"\b(usdt|tether)\b", re.IGNORECASE),
     "USDC": re.compile(r"\b(usdc|circle)\b", re.IGNORECASE),
     "BNB": re.compile(r"\b(bnb|binance coin)\b", re.IGNORECASE),
 }
+
+DIRECTIONAL_BULLISH_REGEX: Final[re.Pattern] = re.compile(
+    r"\b(rally|surge|gain|gains|breakout)\b",
+    re.IGNORECASE,
+)
+
+DIRECTIONAL_BEARISH_REGEX: Final[re.Pattern] = re.compile(
+    r"\b(drop|drops|fall|falls|slip|slips|decline|declines|selloff)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -100,14 +115,14 @@ class NewsLexer:
             )
 
         # General directional or noise
-        if any(w in text.lower() for w in ["rally", "surge", "gain", "breakout"]):
+        if DIRECTIONAL_BULLISH_REGEX.search(text):
             return SentimentResult(
                 impact="directional",
                 polarity=0.40,
                 asset=detected_asset,
                 is_structural_adverse=False,
             )
-        elif any(w in text.lower() for w in ["drop", "fall", "slip", "decline", "selloff"]):
+        elif DIRECTIONAL_BEARISH_REGEX.search(text):
             return SentimentResult(
                 impact="directional",
                 polarity=-0.40,

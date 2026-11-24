@@ -292,6 +292,7 @@ class Kill(msgspec.Struct, frozen=True):
     actor: str  # "human", "watchdog", "memmon", "gate_g0"
     ts: int  # UTC ms timestamp of command
     version: str = SCHEMA_VERSION
+    action: str = ""
 
 
 class JournalAck(msgspec.Struct, frozen=True):

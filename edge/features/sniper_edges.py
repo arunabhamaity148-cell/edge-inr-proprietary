@@ -420,13 +420,15 @@ def evaluate_i7_order_flow(
 def evaluate_i3_liquidation_cascade(
     delta_oi_neg: float,
     adv: float,
-    wick_len: float,
-    body_len: float,
-    total_range: float,
-    rv_5: float,
-    rv_50: float,
-    atr_val: float,
-    price_reclaimed_vwap: bool,
+    wick_len: float = 0.0,
+    body_len: float = 1.0,
+    total_range: float = 1.0,
+    rv_5: float = 0.01,
+    rv_50: float = 0.01,
+    atr_val: float = 1.0,
+    price_reclaimed_vwap: bool = True,
+    upper_wick: float | None = None,
+    lower_wick: float | None = None,
 ) -> tuple[bool, bool, float]:
     """I3: Liquidation Cascade Detection -> Air-Pocket Refill.
 
@@ -441,11 +443,17 @@ def evaluate_i3_liquidation_cascade(
     body_safe = max(1e-4, body_len)
     rv50_safe = max(1e-6, rv_50)
 
+    # Compute symmetric wick: detect long liquidations (lower wick) and short liquidations (upper wick)
+    if upper_wick is not None or lower_wick is not None:
+        effective_wick = max(upper_wick or 0.0, lower_wick or 0.0, wick_len)
+    else:
+        effective_wick = wick_len
+
     # Dimensionless CI with real ΔOI notional (P2-12, R35)
     # If caller passed a fractional ratio (< 1.0), convert to notional using adv_safe
     notional_delta_oi = abs(delta_oi_neg) * adv_safe if abs(delta_oi_neg) < 1.0 else abs(delta_oi_neg)
     oi_ratio = notional_delta_oi / adv_safe
-    wick_body_ratio = wick_len / body_safe
+    wick_body_ratio = effective_wick / body_safe
     rv_ratio = rv_5 / rv50_safe
 
     ci = oi_ratio * wick_body_ratio * rv_ratio * 10.0
@@ -453,7 +461,7 @@ def evaluate_i3_liquidation_cascade(
     # Check cascade conditions
     is_cascade = (
         ci > 3.0
-        and wick_len > (2.0 * atr_val)
+        and effective_wick > (2.0 * atr_val)
         and total_range > 0
         and (body_len / total_range) < 0.30
     )

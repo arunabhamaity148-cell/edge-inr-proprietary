@@ -113,7 +113,8 @@ class VetoService:
         self._has_adverse_news: bool = False
         self._news_clearance_ts: float = 0.0
         self._macro_blackout_until: float = 0.0
-        self._btc_prices: deque[tuple[float, float]] = deque(maxlen=500)
+        self._btc_prices: deque[tuple[float, float]] = deque(maxlen=240)
+        self._last_btc_sample_ts: float = 0.0
 
         # Health & killswitch tracking
         self._agent_heartbeats: dict[str, float] = {}  # proc -> last_beat_ts_s
@@ -186,24 +187,45 @@ class VetoService:
             if conn:
                 conn.close()
 
+    def _record_btc_price(self, ts: float, price: float) -> None:
+        """Sample BTC price at most once per minute into a 240-entry (4h) deque (H5)."""
+        if price <= 0:
+            return
+        if not self._btc_prices or (ts - self._last_btc_sample_ts) >= 60.0:
+            self._btc_prices.append((ts, price))
+            self._last_btc_sample_ts = ts
+        else:
+            self._btc_prices[-1] = (self._last_btc_sample_ts, price)
+
     async def load_killswitch_state(self) -> None:
-        """Load persistent killswitch state from SQLite config table on startup (P1-16)."""
+        """Load persistent killswitch state from SQLite config table on startup (P1-16, C7/H4 fail-closed)."""
+        _dbp = getattr(self.ledger, "db_path", "/var/lib/edge/edge.db")
+        if _dbp is None or not isinstance(_dbp, (str, Path)):
+            return
+
+        p = Path(_dbp)
+        if not p.exists():
+            self._kill_switch_active = True
+            self.paused = True
+            logger.critical(f"[VETO] 🛑 Database file does not exist on startup: {p}. Failing closed (paused).")
+            return
+
         try:
             from edge.store.db import get_db_connection
-            _dbp = getattr(self.ledger, "db_path", "/var/lib/edge/edge.db")
-            if Path(_dbp).exists():
-                async with get_db_connection(_dbp) as conn:
-                    await conn.execute("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);")
-                    async with conn.execute("SELECT val FROM config WHERE key = 'killswitch';") as cur:
-                        row = await cur.fetchone()
-                        if row and str(row[0]) == "1":
-                            self._kill_switch_active = True
-                            self.paused = True
-                            logger.critical("[VETO] 🛑 Restored active KILLSWITCH from SQLite config on startup.")
-                        else:
-                            logger.info("[VETO] Killswitch state loaded from DB: NORMAL.")
+            async with get_db_connection(str(p)) as conn:
+                await conn.execute("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);")
+                async with conn.execute("SELECT val FROM config WHERE key = 'killswitch';") as cur:
+                    row = await cur.fetchone()
+                    if row and str(row[0]) == "1":
+                        self._kill_switch_active = True
+                        self.paused = True
+                        logger.critical("[VETO] 🛑 Restored active KILLSWITCH from SQLite config on startup.")
+                    else:
+                        logger.info("[VETO] Killswitch state loaded from DB: NORMAL.")
         except Exception as e:
-            logger.debug(f"[VETO] Could not read killswitch from DB: {e}")
+            self._kill_switch_active = True
+            self.paused = True
+            logger.critical(f"[VETO] 🛑 Failed to read killswitch from DB on startup, failing closed (paused): {e}")
 
     async def on_tick_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -217,7 +239,7 @@ class VetoService:
             self._latest_price[(venue, norm)] = tick.price
             self._latest_price[norm] = tick.price
             if "btc" in norm:
-                self._btc_prices.append((evt_ts, tick.price))
+                self._record_btc_price(evt_ts, tick.price)
             self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[VETO] Tick decode error: {e}")
@@ -330,7 +352,7 @@ class VetoService:
                 self._basis_history[(venue, norm)] = deque(maxlen=200)
             self._basis_history[(venue, norm)].append(mark.basis_bps)
             if "btc" in norm:
-                self._btc_prices.append((time.time(), mark.mark_price))
+                self._record_btc_price(time.time(), mark.mark_price)
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Mark decode error: {e}")
@@ -381,12 +403,19 @@ class VetoService:
     async def on_killswitch_msg(self, raw_bytes: bytes) -> None:
         try:
             kill = decode(raw_bytes, Kill)
-            is_halt = kill.state or (getattr(kill, "action", "").upper() in ("HALT", "KILL", "PAUSE"))
+            action = getattr(kill, "action", "").upper()
+            is_halt = kill.state or (action in ("HALT", "KILL", "PAUSE"))
             if is_halt:
                 self._kill_switch_active = True
                 self.paused = True
                 logger.critical(f"[VETO] 🛑 Emergency killswitch activated: {kill.reason}")
             else:
+                # Do not auto-resume on unrecognized Kill actions when state=False (C7/H4)
+                if action and action not in ("RESUME", "UNPAUSE", "START", "NORMAL", "CLEAR"):
+                    logger.warning(
+                        f"[VETO] Ignored unrecognized Kill action '{action}' with state=False. Not resuming."
+                    )
+                    return
                 self._kill_switch_active = False
                 self.paused = False
                 logger.info("[VETO] ▶️ Killswitch deactivated (RESUME). Resuming normal operations.")
@@ -394,7 +423,7 @@ class VetoService:
             try:
                 from edge.store.db import get_db_connection
                 _dbp = getattr(self.ledger, "db_path", "/var/lib/edge/edge.db")
-                if Path(_dbp).parent.exists():
+                if _dbp and Path(_dbp).parent.exists():
                     async with get_db_connection(_dbp) as conn:
                         now_ms = int(time.time() * 1000)
                         val = "1" if is_halt else "0"
@@ -402,7 +431,7 @@ class VetoService:
                         await conn.execute("INSERT OR REPLACE INTO config (key, val, updated_at) VALUES ('killswitch', ?, ?);", (val, now_ms))
                         await conn.commit()
             except Exception as dbe:
-                logger.debug(f"[VETO] Failed to persist killswitch to DB: {dbe}")
+                logger.error(f"[VETO] Failed to persist killswitch to DB: {dbe}")
         except Exception as e:
             logger.error(f"[VETO] Killswitch decode error: {e}")
 
@@ -571,8 +600,10 @@ class VetoService:
         adv_ratio = (cand_notional_inr / adv_inr) if adv_inr > 0 else 0.0
 
         equity_inr = float(getattr(self.engine.config.risk, "equity_inr", 500000.0))
-        if self.pnl_ledger and hasattr(self.pnl_ledger, "equity") and self.pnl_ledger.equity > 0:
-            equity_inr = float(self.pnl_ledger.equity) * usdt_rate
+        if self.pnl_ledger:
+            live_eq = getattr(self.pnl_ledger, "equity_usd", getattr(self.pnl_ledger, "equity", 0.0))
+            if live_eq and live_eq > 0:
+                equity_inr = float(live_eq) * usdt_rate
         effective_leverage = round(cand_notional_inr / equity_inr, 2) if equity_inr > 0 else 1.0
 
         tp1 = (
@@ -736,6 +767,7 @@ class VetoService:
         )
 
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
+        cand: Candidate | None = None
         try:
             cand = decode(raw_bytes, Candidate)
             if cand.sig_id in self._processed_sig_set:
@@ -745,6 +777,11 @@ class VetoService:
             self._processed_sig_ids.append(cand.sig_id)
             if len(self._processed_sig_ids) == self._processed_sig_ids.maxlen:
                 self._processed_sig_set = set(self._processed_sig_ids)
+
+            # Normalize seconds-based timestamps to ms (H5 & TTL Wiring)
+            if 1_000_000_000 <= cand.ts <= 1_000_000_000_000:
+                import msgspec.structs
+                cand = msgspec.structs.replace(cand, ts=cand.ts * 1000)
 
             logger.info(f"[DEBUG] Veto received candidate: {cand.pair} #{cand.sig_id} ({cand.strat})")
             if self.paused or self._kill_switch_active:
@@ -799,6 +836,32 @@ class VetoService:
             )
         except Exception as e:
             logger.error(f"[VETO] Error processing candidate: {e}", exc_info=True)
+            if cand is not None:
+                try:
+                    now_ms = int(time.time() * 1000)
+                    fail_decision = VetoDecision(
+                        sig_id=cand.sig_id,
+                        ts=now_ms,
+                        passed=False,
+                        action="VETO",
+                        conf_raw=cand.conf_raw,
+                        conf_cal=0.0,
+                        conf_final=0.0,
+                        sub_scores=cand.sub_scores,
+                        candidate=cand,
+                        veto_reasons=[f"VETO_UNEXPECTED_EVAL_EXCEPTION_{type(e).__name__}"],
+                        veto_hash=hashlib.sha256(f"{cand.sig_id}:EXCEPTION:{e}".encode()).hexdigest()[:16],
+                    )
+                    if hasattr(self.ledger, "arecord"):
+                        res = self.ledger.arecord(fail_decision)
+                        if asyncio.iscoroutine(res):
+                            await res
+                    elif hasattr(self.ledger, "record"):
+                        self.ledger.record(fail_decision)
+                    await self.bus.publish(SUBJECT_VETO_DECISION, fail_decision)
+                    await self.bus.publish(SUBJECT_V2_VETO, fail_decision)
+                except Exception as pub_err:
+                    logger.critical(f"[VETO] Failed to publish fail-closed VETO on exception: {pub_err}")
 
 
 async def main() -> None:

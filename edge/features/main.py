@@ -41,6 +41,15 @@ def _norm_sym(sym: str, venue: str | None = None) -> str:
     return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
 
 
+def _format_indicator_precision(val: float, ref_price: float) -> float:
+    """Preserve sub-$1 precision for ATR and EMAs (avoid 4-decimal truncation for DOGE/XRP/ADA)."""
+    if ref_price < 1.0:
+        return round(val, 8)
+    elif ref_price < 10.0:
+        return round(val, 6)
+    return round(val, 4)
+
+
 class FeaturesService:
     """Real-time feature calculation engine with pre-allocated NumPy ring buffers."""
 
@@ -125,17 +134,18 @@ class FeaturesService:
                 )
             )
 
+        px_ref = bar.close if bar.close > 0 else 100.0
         return FeatureEvent(
             venue=bar.venue,
             symbol=bar.symbol,
             timeframe=bar.timeframe,
             ts=int(time.time() * 1000),
             close=bar.close,
-            atr_14=round(atr_val, 4),
+            atr_14=_format_indicator_precision(atr_val, px_ref),
             rvol_20=round(rvol_val, 2),
             rsi_14=round(rsi_val, 2),
-            ema_50=round(ema50_val, 4),
-            ema_200=round(ema200_val, 4),
+            ema_50=_format_indicator_precision(ema50_val, px_ref),
+            ema_200=_format_indicator_precision(ema200_val, px_ref),
             trend_state=regime.trend,
             vol_state=regime.vol,
         )

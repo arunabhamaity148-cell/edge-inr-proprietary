@@ -189,9 +189,6 @@ class BinanceFeed:
                         ask_boundary = mid * 1.005
                         depth_05 = sum(float(p) * float(q) for p, q in bids if float(p) >= bid_boundary) + \
                                    sum(float(p) * float(q) for p, q in asks if float(p) <= ask_boundary)
-                        if depth_05 <= 0.0 and (bids or asks):
-                            depth_05 = sum(float(p) * float(q) for p, q in bids[:20]) + \
-                                       sum(float(p) * float(q) for p, q in asks[:20])
 
                         depth_evt = DepthEvent(
                             ts=ts,

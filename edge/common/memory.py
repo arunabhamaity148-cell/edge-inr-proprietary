@@ -70,12 +70,13 @@ class ObjectPool(Generic[T]):
 class MemoryManager:
     """Manages deterministic GC triggers, memory thresholds, and RSS sampling."""
 
-    __slots__ = ("_baseline_rss_mb", "_last_collect_ts", "_msg_count")
+    __slots__ = ("_baseline_rss_mb", "_last_collect_ts", "_last_gen2_ts", "_msg_count")
 
     def __init__(self) -> None:
         self._msg_count = 0
-        self._baseline_rss_mb = self.get_rss_mb()
         self._last_collect_ts = time.time()
+        self._last_gen2_ts = time.time()
+        self._baseline_rss_mb = self.get_rss_mb()
 
     @staticmethod
     def setup_boot_limits() -> None:
@@ -92,12 +93,28 @@ class MemoryManager:
             logger.warning("failed_to_freeze_gc", error=str(exc))
 
     def on_message_decoded(self) -> None:
-        """Call after decoding messages to trigger scheduled gen0 sweeps."""
+        """Call after decoding messages to trigger scheduled gen0 sweeps and periodic gen2 sweeps."""
         self._msg_count += 1
-        # Section 1.7: Trigger gc.collect(0) every 500 decoded messages or when idle
-        if self._msg_count >= 500:
-            self.collect_gen0(reason="500_msgs_decoded")
+        now = time.time()
+        # Schedule periodic gc.collect() (gen2) every 300s or 5000 messages to reclaim cyclic garbage on 1GB RAM nodes
+        if (now - self._last_gen2_ts) >= 300.0 or self._msg_count >= 5000:
+            self.collect_full(reason="periodic_gen2_reclaim")
+            self._last_gen2_ts = now
             self._msg_count = 0
+            return
+
+        # Section 1.7: Trigger gc.collect(0) every 500 decoded messages or when idle
+        if self._msg_count % 500 == 0:
+            self.collect_gen0(reason="500_msgs_decoded")
+
+    def schedule_periodic_gc(self, interval_s: float = 300.0) -> bool:
+        """Periodic check to reclaim cyclic garbage via gen2 collection on 1GB RAM nodes."""
+        now = time.time()
+        if (now - self._last_gen2_ts) >= interval_s:
+            self.collect_full(reason="scheduled_gen2_reclaim")
+            self._last_gen2_ts = now
+            return True
+        return False
 
     def collect_gen0(self, reason: str = "") -> None:
         """Perform microsecond gen0 collection only."""
@@ -111,7 +128,7 @@ class MemoryManager:
     def collect_full(self, reason: str = "") -> None:
         """Full gen2 collection and re-freeze.
 
-        Only executed at quiescence or terminal trade transitions.
+        Only executed at quiescence, scheduled periodic sweeps, or terminal trade transitions.
         """
         logger.info("executing_full_maintenance_gc", reason=reason)
         gc.collect(2)
@@ -119,11 +136,25 @@ class MemoryManager:
             gc.freeze()
         except Exception as exc:
             _ = exc
+        self._last_gen2_ts = time.time()
         self._baseline_rss_mb = self.get_rss_mb()
 
     @staticmethod
     def get_rss_mb() -> float:
-        """Sample Resident Set Size in megabytes."""
+        """Sample Resident Set Size in megabytes.
+
+        Treats read failure conservatively (does not silently return 0/50.0 that masks a breach;
+        returns conservative fail-closed estimate of 999.0 MB).
+        """
+        try:
+            from edge.common.logger import get_rss_kb
+
+            kb = get_rss_kb()
+            if kb > 0:
+                return round(kb / 1024.0, 2)
+        except Exception:
+            pass
+
         try:
             if sys.platform == "win32":
                 import ctypes
@@ -156,8 +187,11 @@ class MemoryManager:
                             parts = line.split()
                             return round(float(parts[1]) / 1024.0, 2)
         except Exception as exc:
-            _ = exc
-        return 50.0  # Safe fallback estimate
+            logger.warning("rss_read_exception", error=str(exc))
+
+        # Fail-closed conservative fallback (never mask a memory breach with low 0/50 MB estimate)
+        logger.error("rss_read_failed_returning_conservative_estimate")
+        return 999.0
 
 
 # Global Singleton Manager

@@ -425,7 +425,7 @@ async def test_send_with_retry_timeout_deduplication(test_config: EdgeConfig, tm
     bridge.bot = MagicMock()
 
     # Simulate: attempt 1 raises TimeoutError (5.0s timeout)
-    # On attempt 2, the DB marker should suppress duplicate emission
+    # Per C9, TimeoutError does NOT mark sent prematurely, allowing attempt 2 to retry and succeed
     call_count = 0
 
     async def mock_send(*args, **kwargs):
@@ -446,11 +446,11 @@ async def test_send_with_retry_timeout_deduplication(test_config: EdgeConfig, tm
         sig_id=sig_id,
     )
 
-    # The function should return True because attempt 1 marked it sent upon timeout,
-    # and attempt 2 detected the DB marker and suppressed the duplicate!
+    # The function should return True because attempt 2 retried and succeeded,
+    # marking it sent in DB only after confirmed success
     assert res is True
-    # send_message should have been called exactly once (not duplicated on attempt 2)
-    assert call_count == 1
+    # send_message was retried on attempt 2 instead of being suppressed
+    assert call_count == 2
     assert await db.is_signal_broadcast_sent(sig_id) is True
 
 
