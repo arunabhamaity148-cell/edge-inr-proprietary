@@ -259,10 +259,22 @@ class Database:
         params.setdefault("initial_sl", params.get("sl", 0.0))
         entry_mid = (params.get("entry_lo", 0.0) + params.get("entry_hi", 0.0)) / 2.0
         params.setdefault("entry_price", entry_mid)
+        params.setdefault("tp1", 0.0)
+        params.setdefault("tp2", 0.0)
+        params.setdefault("tp3", 0.0)
+        params.setdefault("size_pct", 1.0)
         params.setdefault("approved_notional", params.get("notional_inr", 0.0))
         params.setdefault("approved_risk_pct", params.get("size_pct", 0.0))
         params.setdefault("r_multiple", 0.0)
+        params.setdefault("conf_raw", 0.0)
+        params.setdefault("conf_cal", 0.0)
+        params.setdefault("conf_final", 0.0)
+        params.setdefault("sub_scores", "")
+        params.setdefault("veto_hash", "")
+        params.setdefault("news_clearance_id", "")
+        params.setdefault("ttl_s", 180)
         params.setdefault("state", "PENDING")
+        params.setdefault("created_at", int(time.time() * 1000))
 
         async with self.connect() as db:
             await db.execute(sql, params)

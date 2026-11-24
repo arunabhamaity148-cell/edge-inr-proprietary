@@ -12,6 +12,7 @@ import html
 import json
 import logging
 import math
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -217,6 +218,30 @@ def format_tracker_alert(event: TrackerEvent) -> str:
     return f"{header}\n━━━━━━━━━━━━━━━━━━━━━\n{body}{footer}"
 
 
+def format_relative_age(ts_ms: int | float, now_ms: int | float | None = None) -> str:
+    """Format UTC millisecond timestamp into concise relative age (e.g. '5s ago', '5m ago', '2h 15m ago', '8h ago')."""
+    if ts_ms <= 0:
+        return "unknown"
+    if now_ms is None:
+        now_ms = time.time() * 1000
+    if 1e9 <= ts_ms <= 1e12:
+        ts_ms = ts_ms * 1000
+    diff_s = max(0.0, (now_ms - ts_ms) / 1000.0)
+    if diff_s < 60:
+        return f"{max(1, int(diff_s))}s ago"
+    diff_min = int(diff_s / 60)
+    if diff_min < 60:
+        return f"{diff_min}m ago"
+    diff_h = int(diff_min / 60)
+    rem_min = diff_min % 60
+    if diff_h < 24:
+        if rem_min > 0:
+            return f"{diff_h}h {rem_min}m ago"
+        return f"{diff_h}h ago"
+    diff_days = int(diff_h / 24)
+    return f"{diff_days}d ago"
+
+
 class TelegramBridge:
     """Manages Telegram bot polling and signal delivery."""
 
@@ -283,33 +308,61 @@ class TelegramBridge:
         if not self.dp:
             return
 
+        @self.dp.message(Command("start"))
+        async def cmd_start(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
+                return
+            welcome = (
+                "💎 <b>EDGE QUANT | Arun — The Crypto Researcher</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n"
+                "Welcome to <b>EDGE/INR Institutional Quant Terminal</b>.\n\n"
+                "The bot is active and listening for human-in-the-loop trade execution commands.\n"
+                "• Type /status to check node health and feeds\n"
+                "• Type /why to diagnose signal gating\n"
+                "• Type /help for the full command reference\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n"
+                "✍️ <i>Arun — The Crypto Researcher</i>"
+            )
+            await message.reply(welcome, parse_mode=ParseMode.HTML)
+
         @self.dp.message(Command("help"))
         async def cmd_help(message: Message):
             if not self._is_authorized(message):
-                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
                 return
             help_text = (
-                "📖 *EDGE/INR BOT COMMAND REFERENCE*\n\n"
-                "*System Controls:*\n"
-                "• `/status` — View bot health, feeds, positions, and limits\n"
-                "• `/positions` — View currently open active positions\n"
-                "• `/pause` — Freeze new signal emissions (SL/TPs tracked)\n"
-                "• `/resume` — Re-enable signal scanner emissions\n"
-                "• `/sl <px>` — Report stop-loss hit (e.g. `/sl 5052000`)\n"
-                "• `/tp <target> <px>` — Report TP hit (e.g. `/tp 1 5447000`)\n"
-                "• `/cancel` — Cancel pending limit signal order\n"
-                "• `/size <pct>` — Override trade risk % (e.g. `/size 0.5`)\n\n"
-                "*Audit & Performance:*\n"
-                "• `/why` or `/diagnose` — Diagnose why pairs are not generating signals\n• `/vetolog` or `/veto log` — View last 10 gate veto events\n"
-                "• `/calib` — View probability calibration / ECE statistics\n"
-                "• `/help` — Show this reference guide"
+                "📖 <b>EDGE/INR BOT COMMAND REFERENCE</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n\n"
+                "📊 <b>Read-Only & Diagnostics:</b>\n"
+                "• <code>/status</code> — View bot health, feeds, positions, and limits\n"
+                "• <code>/why</code> or <code>/diagnose</code> — Diagnose why pairs are blocked or not generating signals\n"
+                "• <code>/positions</code> — View currently open active positions and live R-multiples\n"
+                "• <code>/pnl</code> — View realized PnL, win rate, and trade performance\n"
+                "• <code>/vetolog</code> or <code>/veto log</code> — View last 10 gate veto & soft reject audit records\n"
+                "• <code>/calib</code> — View probability calibration (ECE) bucket statistics\n"
+                "• <code>/help</code> — Show this reference guide\n\n"
+                "⚙️ <b>Trade & Risk Controls (State-Changing):</b>\n"
+                "• <code>/fill &lt;px&gt;</code> or <code>/fill &lt;id&gt; &lt;px&gt;</code> — Report trade entry fill price\n"
+                "• <code>/sl &lt;px&gt;</code> or <code>/sl &lt;id&gt; &lt;px&gt;</code> — Report stop-loss hit (closes position)\n"
+                "• <code>/tp &lt;target&gt; &lt;px&gt;</code> — Report take-profit hit (e.g. <code>/tp 1 66500</code>)\n"
+                "• <code>/close [id]</code> — Emergency close position flat at market\n"
+                "• <code>/cancel [id]</code> — Cancel pending limit signal order\n"
+                "• <code>/skip [id]</code> — Skip/cancel candidate signal\n"
+                "• <code>/confirm &lt;id&gt;</code> — Confirm manual trade execution within TTL\n"
+                "• <code>/size &lt;pct&gt;</code> — Override trade risk % of equity (e.g. <code>/size 0.5</code>)\n"
+                "• <code>/pause</code> — Freeze new signal emissions (SL/TP tracking continues)\n"
+                "• <code>/resume</code> — Re-enable signal scanner emissions and reset loss counters\n"
+                "• <code>/liquidate</code> or <code>/kill</code> — Emergency halt system-wide and prompt manual liquidation\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n"
+                "✍️ <i>Arun — The Crypto Researcher</i>"
             )
-            await message.reply(help_text, parse_mode=ParseMode.MARKDOWN)
+            await message.reply(help_text, parse_mode=ParseMode.HTML)
 
         @self.dp.message(Command("status"))
         async def cmd_status(message: Message):
             if not self._is_authorized(message):
-                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
                 return
 
             db_file = self.config.db.path
@@ -334,7 +387,7 @@ class TelegramBridge:
                         conn.close()
 
             if not row:
-                await message.reply("Telemetry data unavailable. Waiting for Watchdog...", parse_mode=ParseMode.MARKDOWN)
+                await message.reply("Telemetry data unavailable. Waiting for Watchdog...", parse_mode=ParseMode.HTML)
                 return
 
             # Extract real telemetry values from SQLite metrics row
@@ -415,14 +468,14 @@ class TelegramBridge:
             overall_status = "⏸ PAUSED" if self.paused else "🟢 OPERATIONAL"
 
             status_msg = (
-                f"🖥️ *SYSTEM HEALTH REPORT*\n"
-                f"• VPS A (Core): RAM {vps_a_ram_str} | Ticks: {ticks_rate}/s\n"
-                f"• VPS B (Gate): RAM {vps_b_ram_str} | Heartbeats: {hb_report}\n"
+                "🖥️ <b>SYSTEM HEALTH REPORT</b>\n"
+                f"• VPS A (Core): RAM {html.escape(vps_a_ram_str)} | Ticks: {ticks_rate}/s\n"
+                f"• VPS B (Gate): RAM {html.escape(vps_b_ram_str)} | Heartbeats: {html.escape(hb_report)}\n"
                 f"• NATS Tunnel: Connected (Latency: {nats_latency:.1f}ms)\n"
-                f"• Veto Engine: {veto_status}\n"
-                f"• Status: {overall_status}"
+                f"• Veto Engine: {html.escape(veto_status)}\n"
+                f"• Status: {html.escape(overall_status)}"
             )
-            await message.reply(status_msg, parse_mode=ParseMode.MARKDOWN)
+            await message.reply(status_msg, parse_mode=ParseMode.HTML)
 
         @self.dp.message(Command("positions"))
         async def cmd_positions(message: Message):
@@ -485,15 +538,16 @@ class TelegramBridge:
                     merged_positions.append(p)
 
             if not merged_positions:
-                await message.reply("No active positions found.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply("No active positions found.", parse_mode=ParseMode.HTML)
                 return
-            lines = [f"📊 *ACTIVE POSITIONS* ({len(merged_positions)} Open)\n"]
+            lines = [f"📊 <b>ACTIVE POSITIONS</b> ({len(merged_positions)} Open)\n"]
             for pos in merged_positions:
-                sig_id = pos.get("sig_id", "N/A")
-                pair = pos.get("pair") or pos.get("symbol") or "BTCINR"
-                direction = pos.get("dir", "LONG")
-                strat = pos.get("strat_id", "S1")
-                state = pos.get("state", "ACTIVE")
+                sig_id = html.escape(str(pos.get("sig_id", "N/A")))
+                pair = html.escape(str(pos.get("pair") or pos.get("symbol") or "BTCINR"))
+                direction = html.escape(str(pos.get("dir", "LONG")).upper())
+                dir_emoji = "🟢" if "LONG" in direction else "🔴"
+                strat = html.escape(str(pos.get("strat_id", "S1")))
+                state = html.escape(str(pos.get("state", "ACTIVE")))
                 entry_lo = float(pos.get("entry_lo", 0.0))
                 entry_hi = float(pos.get("entry_hi", 0.0))
                 entry_str = format_price(entry_lo) if entry_lo == entry_hi else f"{format_price(entry_lo)} - {format_price(entry_hi)}"
@@ -504,12 +558,91 @@ class TelegramBridge:
                 r_mult = float(pos.get("r_multiple", 0.0))
 
                 lines.append(
-                    f"• *#{sig_id}* | *{pair}* *{direction}* (`{strat}`)\n"
-                    f"  State: `{state}` | Size: `{size_pct:.1f}%` | R: `{r_mult:+.2f}R`\n"
-                    f"  Entry: `{entry_str}` | SL: `{format_price(sl)}` | TP1: `{format_price(tp1)}` | TP2: `{format_price(tp2)}`"
+                    f"• {dir_emoji} <b>#{sig_id}</b> | <b>{pair}</b> {direction} (<code>{strat}</code>)\n"
+                    f"  State: <code>{state}</code> | Size: <code>{size_pct:.1f}%</code> | R: <code>{r_mult:+.2f}R</code>\n"
+                    f"  Entry: <code>{entry_str}</code> | SL: <code>{format_price(sl)}</code> | TP1: <code>{format_price(tp1)}</code> | TP2: <code>{format_price(tp2)}</code>"
                 )
 
-            await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+            await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
+
+        @self.dp.message(Command("pnl"))
+        async def cmd_pnl(message: Message):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
+                return
+
+            db_file = self.config.db.path
+            if not Path(db_file).exists() and Path("data/edge.db").exists():
+                db_file = "data/edge.db"
+
+            total_trades = 0
+            wins = 0
+            losses = 0
+            total_net_pnl_usd = 0.0
+            total_r = 0.0
+            today_pnl_usd = 0.0
+            now = time.time()
+            today_date = time.strftime("%Y-%m-%d", time.gmtime(now))
+
+            if Path(db_file).exists():
+                try:
+                    from edge.store.db import get_db_connection
+                    async with get_db_connection(db_file) as conn:
+                        conn.row_factory = sqlite3.Row
+                        async with conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='pnl_ledger'") as cur:
+                            if await cur.fetchone():
+                                async with conn.execute("SELECT net_pnl_usd, r_multiple, date_utc FROM pnl_ledger ORDER BY ts ASC") as pcur:
+                                    rows = await pcur.fetchall()
+                                    for r in rows:
+                                        total_trades += 1
+                                        pnl = float(r["net_pnl_usd"] or 0.0)
+                                        r_mult = float(r["r_multiple"] or 0.0)
+                                        total_net_pnl_usd += pnl
+                                        total_r += r_mult
+                                        if pnl > 0 or r_mult > 0:
+                                            wins += 1
+                                        else:
+                                            losses += 1
+                                        if r["date_utc"] == today_date:
+                                            today_pnl_usd += pnl
+                except Exception as e:
+                    logger.debug(f"[TG_BRIDGE] /pnl query error: {e}")
+
+            if total_trades == 0 and Path(db_file).exists():
+                try:
+                    from edge.store.db import get_db_connection
+                    async with get_db_connection(db_file) as conn:
+                        conn.row_factory = sqlite3.Row
+                        async with conn.execute("SELECT state, r_multiple FROM signals WHERE state IN ('TP1_HIT', 'TP2_HIT', 'SL_HIT', 'CLOSED')") as scur:
+                            rows = await scur.fetchall()
+                            for r in rows:
+                                total_trades += 1
+                                r_mult = float(r["r_multiple"] or 0.0)
+                                total_r += r_mult
+                                if r_mult > 0 or "TP" in str(r["state"]):
+                                    wins += 1
+                                else:
+                                    losses += 1
+                except Exception as e:
+                    logger.debug(f"[TG_BRIDGE] /pnl signals fallback error: {e}")
+
+            win_rate = (wins / total_trades * 100.0) if total_trades > 0 else 0.0
+            usdt_rate = getattr(self.config.risk, "default_usdt_inr", 90.0)
+            total_net_pnl_inr = total_net_pnl_usd * usdt_rate
+            today_pnl_inr = today_pnl_usd * usdt_rate
+
+            pnl_text = (
+                "📈 <b>PORTFOLIO & PnL PERFORMANCE</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>Total Closed Trades:</b> <code>{total_trades}</code> (Wins: <code>{wins}</code> | Losses: <code>{losses}</code>)\n"
+                f"• <b>Win Rate:</b> <code>{win_rate:.1f}%</code>\n"
+                f"• <b>Accumulated Return:</b> <code>{total_r:+.2f}R</code>\n"
+                f"• <b>Net Realized PnL:</b> <code>${total_net_pnl_usd:+,.2f} USDT</code> (approx. <code>₹{total_net_pnl_inr:+,.0f}</code>)\n"
+                f"• <b>Today's PnL:</b> <code>${today_pnl_usd:+,.2f} USDT</code> (approx. <code>₹{today_pnl_inr:+,.0f}</code>)\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n"
+                "✍️ <i>Arun — The Crypto Researcher</i>"
+            )
+            await message.reply(pnl_text, parse_mode=ParseMode.HTML)
 
         async def _resolve_sig_info(sig_id: str) -> tuple[str, str, str]:
             try:
@@ -558,7 +691,7 @@ class TelegramBridge:
 
             if self.bus is not None:
                 try:
-                    kill = Kill(state=True, reason="manual_telegram_pause", actor=str(user_id), ts=now_ms)
+                    kill = Kill(state=True, reason="manual_telegram_pause", actor=str(user_id), ts=now_ms, action="PAUSE")
                     await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
                 except Exception as e:
                     logger.warning(f"[TG_BRIDGE] Failed to publish killswitch: {e}")
@@ -585,7 +718,7 @@ class TelegramBridge:
 
             if self.bus is not None:
                 try:
-                    kill = Kill(state=False, reason="manual_telegram_resume", actor=str(user_id), ts=now_ms)
+                    kill = Kill(state=False, reason="manual_telegram_resume", actor=str(user_id), ts=now_ms, action="RESUME")
                     await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
                 except Exception as e:
                     logger.warning(f"[TG_BRIDGE] Failed to publish resume killswitch: {e}")
@@ -593,6 +726,7 @@ class TelegramBridge:
             await message.reply("▶️ <b>System Resumed</b>: Signal scanners re-enabled.", parse_mode=ParseMode.HTML)
 
         @self.dp.message(Command("liquidate"))
+        @self.dp.message(Command("kill"))
         async def cmd_liquidate(message: Message):
             if not self._is_authorized(message):
                 await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
@@ -607,7 +741,7 @@ class TelegramBridge:
 
             if self.bus is not None:
                 try:
-                    kill = Kill(state=True, reason="emergency_telegram_liquidate", actor=str(user_id), ts=now_ms)
+                    kill = Kill(state=True, reason="emergency_telegram_liquidate", actor=str(user_id), ts=now_ms, action="KILL")
                     await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
                 except Exception as e:
                     logger.warning(f"[TG_BRIDGE] Failed to publish emergency killswitch: {e}")
@@ -895,10 +1029,56 @@ class TelegramBridge:
 
             await message.reply(f"🚫 Order cancellation acknowledged for <code>#{html.escape(sig_id)}</code>. Signal marked CANCELLED in journal.", parse_mode=ParseMode.HTML)
 
+        @self.dp.message(Command("skip"))
+        async def cmd_skip(message: Message, command: CommandObject | None = None):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
+                return
+            sig_id = self._last_signal_id or "UNKNOWN"
+            if command and command.args:
+                sig_id = command.args.split()[0].replace("#", "")
+            now_ms = int(time.time() * 1000)
+            try:
+                await self.db.update_signal_state(sig_id, state="CANCELLED")
+            except Exception as db_err:
+                logger.error(f"[TG_BRIDGE] DB skip update error: {db_err}")
+
+            if self.bus is not None:
+                try:
+                    ack = JournalAck(sig_id=sig_id, action="CANCEL", price=0.0, ts=now_ms)
+                    await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
+                except Exception as bus_err:
+                    logger.warning(f"[TG_BRIDGE] Failed to publish skip ack: {bus_err}")
+
+            await message.reply(f"🚫 Signal <code>#{html.escape(sig_id)}</code> skipped/cancelled by operator.", parse_mode=ParseMode.HTML)
+
+        @self.dp.message(Command("close"))
+        async def cmd_close(message: Message, command: CommandObject | None = None):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
+                return
+            sig_id = self._last_signal_id or "UNKNOWN"
+            if command and command.args:
+                sig_id = command.args.split()[0].replace("#", "")
+            now_ms = int(time.time() * 1000)
+            try:
+                await self.db.update_signal_state(sig_id, state="CLOSED")
+            except Exception as db_err:
+                logger.error(f"[TG_BRIDGE] DB close update error: {db_err}")
+
+            if self.bus is not None:
+                try:
+                    ack = JournalAck(sig_id=sig_id, action="CLOSE", price=0.0, ts=now_ms)
+                    await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
+                except Exception as bus_err:
+                    logger.warning(f"[TG_BRIDGE] Failed to publish close ack: {bus_err}")
+
+            await message.reply(f"🚨 <b>Emergency Close Executed</b> for <code>#{html.escape(sig_id)}</code>. Position marked CLOSED.", parse_mode=ParseMode.HTML)
+
         @self.dp.message(Command("calib"))
         async def cmd_calib(message: Message):
             if not self._is_authorized(message):
-                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
                 return
             conn = None
             try:
@@ -906,13 +1086,13 @@ class TelegramBridge:
                 cursor = conn.cursor()
                 cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='calib'")
                 if not cursor.fetchone():
-                    await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
+                    await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
                     return
 
                 cursor.execute("SELECT COUNT(*) FROM calib")
                 count_row = cursor.fetchone()
                 if not count_row or count_row[0] == 0:
-                    await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
+                    await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
                     return
 
                 # Try modern schema: score_bucket, total_trades, wins, losses, calibrated_probability
@@ -920,10 +1100,13 @@ class TelegramBridge:
                     cursor.execute("SELECT score_bucket, total_trades, wins, losses, calibrated_probability FROM calib ORDER BY id ASC")
                     rows = cursor.fetchall()
                     if rows:
-                        lines = ["📊 *Isotonic Calibration Table:*"]
+                        lines = ["📊 <b>Isotonic Calibration Table:</b>\n━━━━━━━━━━━━━━━━━━━━━"]
                         for r in rows:
-                            lines.append(f"• Bucket [{r[0]}]: Trades={r[1]}, Wins={r[2]}, Losses={r[3]}, Calibrated P={float(r[4]):.3f}")
-                        await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+                            bucket = html.escape(str(r[0]))
+                            lines.append(
+                                f"• Bucket [<code>{bucket}</code>]: Trades=<code>{r[1]}</code>, Wins=<code>{r[2]}</code>, Losses=<code>{r[3]}</code>, Calibrated P=<code>{float(r[4]):.3f}</code>"
+                            )
+                        await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
                         return
                 except sqlite3.OperationalError as exc:
                     _ = exc
@@ -933,18 +1116,20 @@ class TelegramBridge:
                     cursor.execute("SELECT bin_lo, bin_hi, n, hit, calibrated_p FROM calib ORDER BY bin_lo ASC")
                     rows = cursor.fetchall()
                     if rows:
-                        lines = ["📊 *Isotonic Calibration Table:*"]
+                        lines = ["📊 <b>Isotonic Calibration Table:</b>\n━━━━━━━━━━━━━━━━━━━━━"]
                         for r in rows:
-                            lines.append(f"• Bin [{r[0]:.2f} - {r[1]:.2f}]: N={r[2]}, Hits={r[3]}, Calibrated P={float(r[4]):.3f}")
-                        await message.reply("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+                            lines.append(
+                                f"• Bin [<code>{r[0]:.2f} - {r[1]:.2f}</code>]: N=<code>{r[2]}</code>, Hits=<code>{r[3]}</code>, Calibrated P=<code>{float(r[4]):.3f}</code>"
+                            )
+                        await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
                         return
                 except sqlite3.OperationalError as exc:
                     _ = exc
 
-                await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
+                await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
             except Exception as e:
                 logger.error(f"[TG_BRIDGE] /calib query error: {e}")
-                await message.reply("⚠️ Not enough trade data to calculate calibration yet.")
+                await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
             finally:
                 if conn:
                     conn.close()
@@ -953,40 +1138,40 @@ class TelegramBridge:
         @self.dp.message(Command("veto"))
         async def cmd_vetolog(message: Message, command: CommandObject):
             if not self._is_authorized(message):
-                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
                 return
             if command.command == "veto" and command.args and command.args.strip().lower() != "log":
-                await message.reply("Usage: `/veto log` — View recent veto records.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply("Usage: <code>/veto log</code> — View recent veto records.", parse_mode=ParseMode.HTML)
                 return
             recent = self.ledger.get_recent_vetoes(limit=10)
             if not recent:
-                await message.reply("No veto events recorded yet.")
+                await message.reply("No veto events recorded yet.", parse_mode=ParseMode.HTML)
                 return
-            lines = ["🛡️ *Recent Veto & Soft Reject Audit Log:*"]
+            lines = ["🛡️ <b>Recent Veto & Soft Reject Audit Log:</b>\n━━━━━━━━━━━━━━━━━━━━━"]
             for r in recent:
-                severity = r.get("severity", "HARD")
-                rule_id = r.get("rule_id", "VETO")
-                sig_id = r.get("blocked_sig", "N/A")
-                detail = r.get("detail", "")
+                severity = html.escape(str(r.get("severity", "HARD")))
+                rule_id = html.escape(str(r.get("rule_id", "VETO")))
+                sig_id = html.escape(str(r.get("blocked_sig", "N/A")))
+                detail = html.escape(str(r.get("detail", "")))
                 conf = r.get("conf_final")
                 conf_str = f" (Score: {conf:.2f})" if conf is not None else ""
 
                 if severity == "SOFT" or "LOW_SCORE_REJECT" in rule_id:
-                    lines.append(f"• ⚠️ *[SOFT REJECT]* `{rule_id}`: #{sig_id}\n  ↳ _{detail}_")
+                    lines.append(f"• ⚠️ [SOFT REJECT] {rule_id}: #{sig_id}\n  ↳ <i>{detail}</i>")
                 elif severity == "HARD":
-                    lines.append(f"• 🛑 *[HARD VETO]* `{rule_id}`: #{sig_id}\n  ↳ _{detail}_")
+                    lines.append(f"• 🛑 [HARD VETO] {rule_id}: #{sig_id}\n  ↳ <i>{detail}</i>")
                 elif rule_id == "CLEARED":
-                    lines.append(f"• ✅ [PASSED] #{sig_id}{conf_str}\n  ↳ _{detail}_")
+                    lines.append(f"• ✅ [PASSED] #{sig_id}{conf_str}\n  ↳ <i>{detail}</i>")
                 else:
-                    lines.append(f"• 🚫 *[{severity}]* `{rule_id}`: #{sig_id}\n  ↳ _{detail}_")
+                    lines.append(f"• 🚫 [{severity}] {rule_id}: #{sig_id}\n  ↳ <i>{detail}</i>")
 
-            await message.reply("\n\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+            await message.reply("\n\n".join(lines), parse_mode=ParseMode.HTML)
 
         @self.dp.message(Command("why"))
         @self.dp.message(Command("diagnose"))
         async def cmd_why(message: Message):
             if not self._is_authorized(message):
-                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
                 return
 
             db_file = self.config.db.path
@@ -1056,27 +1241,49 @@ class TelegramBridge:
                 except Exception as e:
                     logger.debug(f"[TG_BRIDGE] /why ledger query error: {e}")
 
-            target_pairs = [
-                ("BTC", "BTC/INR", ["BTCINR", "BTC/INR", "BTC_USDT", "BTCUSDT", "B-BTC", "BTC"]),
-                ("ETH", "ETH/INR", ["ETHINR", "ETH/INR", "ETH_USDT", "ETHUSDT", "B-ETH", "ETH"]),
-                ("SOL", "SOL/INR", ["SOLINR", "SOL/INR", "SOL_USDT", "SOLUSDT", "B-SOL", "SOL"]),
-                ("XRP", "XRP/INR", ["XRPINR", "XRP/INR", "XRP_USDT", "XRPUSDT", "B-XRP", "XRP"]),
-            ]
+            # 3. Dynamic discovery covering all configured traded symbols (all 7 pairs)
+            configured_symbols: list[str] = []
+            if hasattr(self.config, "binance") and hasattr(self.config.binance, "symbols") and self.config.binance.symbols:
+                for s in self.config.binance.symbols:
+                    base = s.split("/")[0].split(":")[0].replace("B-", "").replace("USDT", "").replace("INR", "").replace("_", "").strip().upper()
+                    if base and base not in configured_symbols:
+                        configured_symbols.append(base)
 
-            import re
+            if hasattr(self.config, "coindcx") and hasattr(self.config.coindcx, "pairs") and self.config.coindcx.pairs:
+                for p in self.config.coindcx.pairs:
+                    base = p.split("/")[0].split(":")[0].replace("B-", "").replace("USDT", "").replace("INR", "").replace("_", "").strip().upper()
+                    if base and base not in configured_symbols:
+                        configured_symbols.append(base)
+
+            # Ensure all 7 canonical traded symbols are present in institutional priority order
+            canonical_symbols = ["BTC", "ETH", "SOL", "XRP", "DOGE", "LINK", "ADA"]
+            for s in canonical_symbols:
+                if s not in configured_symbols:
+                    configured_symbols.append(s)
+
+            target_pairs: list[tuple[str, str, list[str]]] = []
+            for sym in configured_symbols:
+                target_pairs.append((
+                    sym,
+                    f"{sym}/INR",
+                    [
+                        f"{sym}INR", f"{sym}/INR", f"{sym}_USDT", f"{sym}USDT",
+                        f"{sym}/USDT", f"B-{sym}", f"B-{sym}_USDT", sym
+                    ]
+                ))
 
             def match_log(log_row: dict[str, Any], sym: str, aliases: list[str]) -> bool:
                 sig = str(log_row.get("blocked_sig", "")).upper()
                 det = str(log_row.get("detail", "")).upper()
                 rid = str(log_row.get("rule_id", "")).upper()
                 combined = f"{sig} {det} {rid}"
-                if f"[{sym}]" in combined or f"[{sym}INR]" in combined or f"[{sym}/INR]" in combined:
+                if f"[{sym}]" in combined or f"[{sym}INR]" in combined or f"[{sym}/INR]" in combined or f"[{sym}USDT]" in combined:
                     return True
                 for a in aliases:
                     ua = a.upper()
                     if ua in combined:
-                        if ua == "ETH":
-                            if re.search(r'(^|[^A-Z])ETH([^A-Z]|$)', combined):
+                        if ua in ("ETH", "SOL", "ADA"):
+                            if re.search(rf'(^|[^A-Z]){ua}([^A-Z]|$)', combined):
                                 return True
                         else:
                             return True
@@ -1121,6 +1328,11 @@ class TelegramBridge:
                     detail = selected_row.get("detail", "")
                     severity = selected_row.get("severity", "HARD")
                     conf = selected_row.get("conf_final")
+                    log_ts = selected_row.get("ts", 0)
+                    age_str = format_relative_age(log_ts, now_ms)
+                    # Check if veto is active (within last 1 hour) or stale
+                    is_recent = (now_ms - (log_ts if log_ts > 1e12 else log_ts * 1000)) <= 3600 * 1000
+                    status_badge = f"(Active veto: {age_str})" if is_recent else f"(Stale reject: {age_str})"
 
                     clean_detail = re.sub(r'^\[[^\]]+\]\s*', '', detail).strip()
 
@@ -1144,27 +1356,28 @@ class TelegramBridge:
                         if missing_str and missing_str != "Score below 0.75 threshold":
                             clean_missing = missing_str.replace("Wide Spread", "Spread")
                             clean_missing = re.sub(r'\s*\(-[0-9\.]+\)', '', clean_missing)
-                            reason = f"[LOW_SCORE_REJECT] Score: {score_str} (Required: 0.75). Missing: {clean_missing}."
+                            reason = f"[LOW_SCORE_REJECT] Score: {score_str} (Required: 0.75). Missing: {clean_missing}. {status_badge}"
                         else:
-                            reason = f"[LOW_SCORE_REJECT] Score: {score_str}."
+                            reason = f"[LOW_SCORE_REJECT] Score: {score_str}. {status_badge}"
 
                     elif any(k in rule_id for k in ("MISSING_DATA", "MISSING_SPREAD", "MISSING_DEPTH")) or "Missing spread/depth" in clean_detail:
-                        reason = "[HARD_VETO] Fail-Closed: Missing spread/depth."
+                        reason = f"[HARD_VETO] Fail-Closed: Missing spread/depth. {status_badge}"
                     elif "MACRO" in rule_id:
-                        reason = "[HARD_VETO] Macro Blackout Active."
+                        reason = f"[HARD_VETO] Macro Blackout Active. {status_badge}"
                     elif "DEAD_ZONE" in rule_id:
-                        reason = "[HARD_VETO] Venue dead-zone active (23:00 - 04:00 IST)."
+                        reason = f"[HARD_VETO] Venue dead-zone active (23:00 - 04:00 IST). {status_badge}"
                     elif "KILLSWITCH" in rule_id or "LOSS_LIMIT" in rule_id:
-                        reason = "[HARD_VETO] Circuit Loss Limit or Killswitch Active."
+                        reason = f"[HARD_VETO] Circuit Loss Limit or Killswitch Active. {status_badge}"
                     else:
                         clean_rid = rule_id.replace("_", " ").title()
-                        reason = f"[{severity}_VETO] {clean_rid}." if severity == "HARD" else f"[{severity}] {clean_rid}."
+                        prefix = f"[{severity}_VETO]" if severity == "HARD" else f"[{severity}]"
+                        reason = f"{prefix} {clean_rid}. {status_badge}"
 
                     lines.append(f"• {label}: NO SIGNAL. Reason: {reason}")
                 elif global_block:
                     lines.append(f"• {label}: NO SIGNAL. Reason: {global_block}")
                 else:
-                    lines.append(f"• {label}: NO SIGNAL. Reason: Waiting for enough data to evaluate.")
+                    lines.append(f"• {label}: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)")
 
             await message.reply("\n".join(lines))
 
