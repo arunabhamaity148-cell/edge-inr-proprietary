@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -64,6 +65,7 @@ class GateContext:
     # G01-G02 Funding
     funding_rate_ann: float | None = None  # Fail-Closed default None
     funding_flipped_recently: bool = False
+    funding_z: float | None = None
 
     # G03 EV Hurdle
     ev_net_bps: float | None = None  # Fail-Closed: None/0.0 ensures unprovided EV fails G03
@@ -71,6 +73,8 @@ class GateContext:
 
     # G04-G05 Open Interest
     oi_delta_15m_z: float | None = None
+    oi_delta_15m_pct: float | None = None
+    oi_delta_1h_pct: float | None = None
     is_counter_trend: bool = False
 
     # G06 Cascade Intensity
@@ -95,6 +99,7 @@ class GateContext:
 
     # G14-G17 Session & Portfolio
     is_dead_zone: bool = False
+    is_weekend_utc: bool = False
     is_macro_blackout: bool = False
     adl_top_band_active: bool = False
     cluster_aggregate_risk_pct: float | None = None  # Must be <= 0.010 (1.0% equity)
@@ -123,8 +128,11 @@ class GateContext:
             "missing_data": False,
             "feed_age_s": 0.0,
             "funding_rate_ann": 0.0,
+            "funding_z": 0.0,
             "ev_net_bps": 25.0,
             "oi_delta_15m_z": 0.0,
+            "oi_delta_15m_pct": 0.0,
+            "oi_delta_1h_pct": 0.0,
             "cascade_intensity": 0.0,
             "liq_distance_sl_mult": 10.0,
             "effective_leverage": 1.0,
@@ -139,13 +147,14 @@ class GateContext:
             "total_friction_bps": 8.0,
             "rvol_pctl": 0.50,
             "btc_4h_drawdown": 0.0,
+            "is_weekend_utc": False,
         }
         defaults.update(kwargs)
         return cls(**defaults)
 
 
 class VetoEngine:
-    """SNIPER v2: 20 Hard Gates + 6 Soft Degraders."""
+    """SNIPER v2: Hard Catastrophic Gates + Strategy-Aware Soft Degraders (Phase 1)."""
 
     def __init__(self, config: EdgeConfig) -> None:
         self.config = config
@@ -157,10 +166,29 @@ class VetoEngine:
             logger.info("[VETO] News Guard is ENABLED.")
 
     def evaluate(self, candidate: Candidate, ctx: GateContext) -> VetoDecision:
-        """Evaluate candidate against the complete 20 Gates and 6 Degraders using Probabilistic Scoring."""
+        """Evaluate candidate against Phase 1 Hard Gates, Soft Degraders, and Cohort A/B tagging."""
         reasons: list[str] = []
         penalties: dict[str, float] = {}
         direction = candidate.dir.upper()
+        strat_upper = candidate.strat.upper()
+        is_s2 = "S2" in strat_upper
+        is_s3 = "S3" in strat_upper
+        is_s4 = "S4" in strat_upper
+
+        veto_cfg = self.config.veto
+        funding_z_hard = float(getattr(veto_cfg, "funding_abs_z_hard", 3.0))
+        funding_z_penalty = float(getattr(veto_cfg, "funding_abs_z_penalty", 2.0))
+        oi_spike_hard = float(getattr(veto_cfg, "oi_spike_z_hard", 4.5))
+        rvol_pctl_soft = float(getattr(veto_cfg, "rvol_pctl_hard", 0.95))
+        oi_drop_15m_hard = float(getattr(veto_cfg, "oi_drop_15m_hard_pct", 0.12))
+        oi_drop_1h_hard = float(getattr(veto_cfg, "oi_drop_1h_hard_pct", 0.20))
+        oi_drop_soft = float(getattr(veto_cfg, "oi_drop_soft_pct", 0.04))
+        t1_fire = float(getattr(veto_cfg, "min_confidence_fire", 0.78))
+        t2_half = float(getattr(veto_cfg, "min_confidence_half_size", 0.70))
+        watchlist_min = float(getattr(veto_cfg, "min_confidence_watchlist", 0.65))
+        min_combined_mult = float(getattr(veto_cfg, "min_combined_multiplier", 0.25))
+
+        size_multiplier = 1.0
 
         # ====================================================
         # INVIOLABLE CANDIDATE SANITY & CRITICAL BOUNDARIES (P = 1.0)
@@ -222,10 +250,24 @@ class VetoEngine:
             reasons.append("VETO_MISSING_DATA_ADV")
 
         # ====================================================
-        # 20 GATES: PROBABILISTIC PENALTY SCORING (0.0 to 1.0)
+        # GATES: HARD CATASTROPHIC + DIRECTIONAL / STRATEGY-AWARE SOFT
         # ====================================================
 
-        # G01: Funding against you
+        # G01: Directional Funding Crowding (Deliverable 3.1)
+        # Contrarian entries pass at 1.0x; trading WITH crowded side:
+        # |z| > 3.0 -> hard veto; 2.0 < |z| <= 3.0 -> soft 0.60x size scaler.
+        if ctx.funding_z is not None and math.isfinite(ctx.funding_z):
+            fz = ctx.funding_z
+            abs_fz = abs(fz)
+            with_crowded = (direction == "LONG" and fz > 0.0) or (direction == "SHORT" and fz < 0.0)
+            if with_crowded and abs_fz > funding_z_hard:
+                penalties["G01_FUNDING_CROWDED_EXTREME"] = 1.0
+                reasons.append(f"G01_FUNDING_CROWDED_EXTREME_{fz:.2f}Z")
+            elif with_crowded and abs_fz > funding_z_penalty:
+                size_multiplier *= 0.60
+                reasons.append(f"G01_FUNDING_CROWDED_SOFT_{fz:.2f}Z_0.60X")
+
+        # Legacy annualized funding bleed penalty when trading against extreme funding cost
         fr_ann = ctx.funding_rate_ann if ctx.funding_rate_ann is not None else 0.0
         if direction == "LONG" and fr_ann > 0.15:
             if fr_ann <= 0.25:
@@ -266,28 +308,52 @@ class VetoEngine:
             penalties["G03_EV_HURDLE_FAILED"] = p_g03
             reasons.append(f"G03_EV_HURDLE_FAILED_{eff_ev:.1f}_LT_{eff_hurdle:.1f}BPS")
 
-        # G04: OI Collapse
+        # G04: OI Collapse Split (Deliverable 3.2)
+        # Hard veto ONLY on catastrophic flush (15m OI drop > 12% or 1h OI drop > 20%).
+        # Moderate 4%-12% 15m drop: S2 passes at 1.0x, S4 soft 0.75x, S1/S3 soft 0.50x.
         oi_z = ctx.oi_delta_15m_z if ctx.oi_delta_15m_z is not None else 0.0
-        if oi_z < -1.5:
-            if oi_z >= -2.0:
-                p_g04 = 0.15
-            elif oi_z > -3.0:
-                p_g04 = round(0.20 + 0.80 * (abs(oi_z) - 2.0) / 1.0, 3)
+        oi_drop_15m = (
+            -(ctx.oi_delta_15m_pct)
+            if (ctx.oi_delta_15m_pct is not None and math.isfinite(ctx.oi_delta_15m_pct))
+            else 0.0
+        )
+        oi_drop_1h = (
+            -(ctx.oi_delta_1h_pct)
+            if (ctx.oi_delta_1h_pct is not None and math.isfinite(ctx.oi_delta_1h_pct))
+            else 0.0
+        )
+        if oi_drop_15m > oi_drop_15m_hard or oi_drop_1h > oi_drop_1h_hard:
+            penalties["G04_OI_COLLAPSE"] = 1.0
+            reasons.append(f"G04_OI_COLLAPSE_FLUSH_15M_{oi_drop_15m*100:.1f}PCT_1H_{oi_drop_1h*100:.1f}PCT")
+        elif oi_drop_soft <= oi_drop_15m <= oi_drop_15m_hard:
+            if is_s2:
+                reasons.append(f"G04_OI_COLLAPSE_S2_PASS_{oi_drop_15m*100:.1f}PCT")
+            elif is_s4:
+                size_multiplier *= 0.75
+                reasons.append(f"G04_OI_COLLAPSE_SOFT_S4_{oi_drop_15m*100:.1f}PCT_0.75X")
             else:
-                p_g04 = 1.0
-            penalties["G04_OI_COLLAPSE"] = p_g04
-            reasons.append(f"G04_OI_COLLAPSE_{oi_z:.2f}Z")
+                size_multiplier *= 0.50
+                reasons.append(f"G04_OI_COLLAPSE_SOFT_{oi_drop_15m*100:.1f}PCT_0.50X")
 
-        # G05: OI Squeeze Extreme
-        if oi_z > 2.5 and ctx.is_counter_trend:
-            if oi_z <= 3.0:
-                p_g05 = 0.20
-            elif oi_z < 4.0:
-                p_g05 = round(min(1.0, 0.40 + (oi_z - 3.0) * 0.30), 3)
+        # G05: OI Spike & Extreme Squeeze (Deliverable 3.4)
+        # Hard veto ONLY at extreme oi_spike_z > 4.5 (or extreme counter-trend squeeze > 4.5).
+        # Soft 0.75x volatility scaler when rvol_pctl > 0.95 or 3.0 < oi_spike_z <= 4.5 (for S2/S3 breakouts & general).
+        if oi_z > oi_spike_hard:
+            penalties["G05_OI_SPIKE_EXTREME"] = 1.0
+            reasons.append(f"G05_OI_SPIKE_EXTREME_{oi_z:.2f}Z")
+        elif oi_z > 2.5 and oi_z <= 3.0 and ctx.is_counter_trend:
+            penalties["G05_OI_SQUEEZE_EXTREME"] = 0.20
+            reasons.append(f"G05_OI_SQUEEZE_COUNTER_{oi_z:.2f}Z")
+
+        rvol_triggered = ctx.rvol_pctl is not None and math.isfinite(ctx.rvol_pctl) and ctx.rvol_pctl > rvol_pctl_soft
+        oi_spike_soft = 3.0 < oi_z <= oi_spike_hard
+        if rvol_triggered or oi_spike_soft:
+            if is_s2 or is_s3:
+                size_multiplier *= 0.75
+                reasons.append(f"G05_BREAKOUT_VOL_SOFT_0.75X_RVOL_{ctx.rvol_pctl or 0.0:.2f}_OIZ_{oi_z:.2f}")
             else:
-                p_g05 = 1.0
-            penalties["G05_OI_SQUEEZE_EXTREME"] = p_g05
-            reasons.append(f"G05_OI_SQUEEZE_EXTREME_{oi_z:.2f}Z")
+                size_multiplier *= 0.75
+                reasons.append(f"G05_VOL_SPIKE_SOFT_0.75X_RVOL_{ctx.rvol_pctl or 0.0:.2f}_OIZ_{oi_z:.2f}")
 
         # G06: Cascade in Progress
         ci = ctx.cascade_intensity if ctx.cascade_intensity is not None else 0.0
@@ -351,13 +417,14 @@ class VetoEngine:
             penalties["G10_MARK_INDEX_DISLOCATION"] = p_g10
             reasons.append(f"G10_MARK_INDEX_DISLOCATION_{mark_disloc:.1f}BPS")
 
-        # G11: Spread / Depth
-        # Baseline soft threshold is 15.0 bps; extreme threshold is max_spread_bps (35.0 bps)
+        # G11: Spread / Depth (KEEP HARD)
         max_spread = self.config.veto.max_spread_bps
         soft_spread_threshold = 15.0
+        spread_hard_failed = False
         if ctx.spread_bps is not None and ctx.spread_bps > soft_spread_threshold:
             if ctx.spread_bps >= max_spread:
-                p_spread = 1.0  # Extreme spread -> Hard Veto
+                p_spread = 1.0
+                spread_hard_failed = True
             elif ctx.spread_bps <= 22.0:
                 p_spread = round(0.20 + 0.15 * (ctx.spread_bps - soft_spread_threshold) / (22.0 - soft_spread_threshold), 3)
             else:
@@ -366,9 +433,11 @@ class VetoEngine:
             reasons.append(f"G11_WIDE_SPREAD_{ctx.spread_bps:.1f}BPS")
 
         min_depth = self.config.veto.min_depth_mult
+        depth_hard_failed = False
         if ctx.depth_mult_05pct is not None and ctx.depth_mult_05pct < min_depth:
             if ctx.depth_mult_05pct < min_depth * 0.3:
                 p_depth = 1.0
+                depth_hard_failed = True
             else:
                 p_depth = round(0.20 + 0.60 * (min_depth - ctx.depth_mult_05pct) / max(0.1, min_depth * 0.7), 3)
             penalties["G11_THIN_DEPTH"] = p_depth
@@ -392,12 +461,17 @@ class VetoEngine:
             penalties["G13_FRICTION_EXCEEDS_EDGE"] = p_g13
             reasons.append(f"G13_FRICTION_EXCEEDS_EDGE_{total_friction:.1f}_GE_{gross_edge:.1f}BPS")
 
-        # G14: Session / Thin Hours (P1-30: restored to 1.0 hard veto)
-        if ctx.is_dead_zone:
+        # G14: Session / Dead Zone (Deliverable 3.3)
+        # Hard veto ONLY for breakout (S3) during weekend UTC trough (Sat-Sun).
+        # Soft 0.65x during weekday Asian low-vol hours (provided spread & depth gates pass).
+        if is_s3 and ctx.is_weekend_utc:
             penalties["G14_DEAD_ZONE"] = 1.0
-            reasons.append("G14_DEAD_ZONE_HOURS")
+            reasons.append("G14_DEAD_ZONE_WEEKEND_S3")
+        elif ctx.is_dead_zone and not spread_hard_failed and not depth_hard_failed:
+            size_multiplier *= 0.65
+            reasons.append("G14_DEAD_ZONE_SOFT_0.65X")
 
-        # G15: Event Veto / Blackout (News Guard / Macro Blackout / Structural Adverse News)
+        # G15: Event Veto / Blackout (KEEP HARD - News Guard)
         if self.news_guard_enabled:
             if ctx.is_macro_blackout:
                 penalties["G15_MACRO_BLACKOUT"] = 0.35
@@ -406,11 +480,10 @@ class VetoEngine:
                 penalties["G15_ADVERSE_NEWS"] = 0.80
                 reasons.append("G15_MACRO_EVENT_BLACKOUT")
         else:
-            # A/B Test: News Guard is DISABLED. Bypass G4/G15 Hard Veto & set news penalties to 0.0
             penalties["G15_MACRO_BLACKOUT"] = 0.0
             penalties["G15_ADVERSE_NEWS"] = 0.0
 
-        # G16: ADL Queue Top Band (P1-30: restored to 1.0 hard veto)
+        # G16: ADL Queue Top Band
         if ctx.adl_top_band_active:
             penalties["G16_ADL_TOP_BAND"] = 1.0
             reasons.append("G16_ADL_QUEUE_TOP_BAND")
@@ -425,12 +498,12 @@ class VetoEngine:
             penalties["G17_CLUSTER_RISK"] = p_g17
             reasons.append(f"G17_CLUSTER_RISK_CAP_EXCEEDED_{clust_risk*100:.2f}PCT")
 
-        # G18: Circuit Loss Limits
+        # G18: Circuit Loss Limits (KEEP HARD: Daily -3%, Weekly -6%, Monthly -10%, Killswitch)
         if ctx.loss_limit_breached or ctx.kill_switch_active:
             penalties["G18_LOSS_LIMIT"] = 1.0
             reasons.append("G18_LOSS_LIMIT_OR_KILLSWITCH_ACTIVE")
 
-        # G19: Data Staleness & Agent Health
+        # G19: Data Staleness & Agent Health (KEEP HARD)
         if ctx.feed_age_s is not None and ctx.feed_age_s > self.config.veto.feed_stale_max_s:
             if not any("G19_FEED_STALE" in r for r in reasons):
                 if ctx.feed_age_s <= self.config.veto.feed_stale_max_s * 2.0:
@@ -443,29 +516,23 @@ class VetoEngine:
             dead_str = ",".join(ctx.dead_agents) if ctx.dead_agents else "UNKNOWN"
             reasons.append(f"G19_AGENT_HEARTBEAT_DEAD_{dead_str}")
 
-        # G20: Position-State Conflict (P1-30: restored to 1.0 hard veto)
+        # G20: Position-State Conflict
         if ctx.opposite_position_exists:
             penalties["G20_OPPOSITE_POSITION"] = 1.0
             reasons.append("G20_OPPOSITE_POSITION_CONFLICT")
 
-        # Four Dead Hard Gates (P1-29)
-        # 1. RVOL extreme (> 0.95)
-        if ctx.rvol_pctl is not None and ctx.rvol_pctl >= 0.95:
-            penalties["G05_RVOL_P95_EXTREME"] = 1.0
-            reasons.append(f"G05_RVOL_P95_EXTREME_{ctx.rvol_pctl:.2f}")
-
-        # 2. BTC 4h Drawdown (> 10%)
+        # BTC 4h Drawdown >= 10% (KEEP HARD)
         if ctx.btc_4h_drawdown is not None and ctx.btc_4h_drawdown >= 0.10:
             penalties["G04_BTC_DRAWDOWN_EXTREME"] = 1.0
             reasons.append(f"G04_BTC_4H_DRAWDOWN_{ctx.btc_4h_drawdown*100:.1f}PCT_GE_10PCT")
 
-        # 3. Max concurrent positions (Blueprint G5, C4 audit fix)
+        # Max concurrent positions
         max_positions = getattr(getattr(self.config, "risk", None), "max_concurrent_positions", 2) or 2
         if ctx.open_positions is not None and ctx.open_positions >= max_positions:
             penalties["G08_MAX_POSITIONS_REACHED"] = 1.0
             reasons.append(f"G08_MAX_{max_positions}_CONCURRENT_POSITIONS_{ctx.open_positions}")
 
-        # 4. Weekly signal quota (Blueprint §0 A2, C4 audit fix)
+        # Weekly signal quota
         max_signals = getattr(getattr(self.config, "risk", None), "max_signals_per_week", 8) or 8
         if ctx.signals_this_week is not None and ctx.signals_this_week >= max_signals:
             penalties["G08_WEEKLY_QUOTA_REACHED"] = 1.0
@@ -474,69 +541,84 @@ class VetoEngine:
         # ====================================================
         # 6 SOFT DEGRADERS (Apply score penalties & size scalers)
         # ====================================================
-        size_multiplier = 1.0
-
-        # S1: Vol regime CHAOTIC
         if ctx.vol_regime == "CHAOTIC":
             penalties["S1_VOL_CHAOTIC"] = 0.15
             size_multiplier *= 0.50
 
-        # S2: High Fragility Index
         if ctx.fragility_index > 1.5:
             p_s2 = round(min(0.25, 0.15 * (ctx.fragility_index - 1.5)), 3)
             penalties["S2_FRAGILITY_HIGH"] = p_s2
             size_multiplier *= 1.0 / (1.0 + 0.35 * (ctx.fragility_index - 1.5))
 
-        # S3: Quadrant Instability
         if not ctx.quadrant_stable:
             penalties["S3_QUADRANT_UNSTABLE"] = 0.10
 
-        # S4: Calibration Drift
         if ctx.calibration_drift_pct > 0.10:
             penalties["S4_CALIBRATION_DRIFT"] = 0.15
             size_multiplier *= 0.75
 
-        # S5: Consecutive Loss Derate
         if ctx.consecutive_losses >= 3:
             penalties["S5_CONSECUTIVE_LOSS_DERATE"] = 0.20
             size_multiplier *= 0.50
 
-        # S6: Low-liquidity Instrument Probation
         if ctx.is_probationary_instrument:
             penalties["S6_PROBATIONARY_INSTRUMENT"] = 0.10
             size_multiplier *= 0.70
 
         # ====================================================
-        # PROBABILISTIC COMPOSITE SCORING & FIRING LOGIC
-        # Isotonic probability calibration: C_cal = isotonic(C_raw) (P0-12, R43)
-        # Final Score = (Calibrated Probability C_cal) - (Total Penalty Score)
-        # Threshold: Final Score >= 0.75 triggers trade firing.
+        # PROBABILISTIC COMPOSITE SCORING, TIER CALIBRATION & FLOOR
         # ====================================================
         conf_cal = round(self.scorer.calibrate(candidate.conf_raw), 3)
         total_penalty = round(sum(penalties.values()), 3)
         final_score = round(conf_cal - total_penalty, 3)
+        conf_final = max(0.0, final_score)
 
         has_hard_veto = any(p >= 1.0 for p in penalties.values())
 
-        if not has_hard_veto and final_score >= 0.75:
-            passed = True
-            if final_score >= 0.85:
-                action = "FIRE_T1"
-                size_multiplier = round(size_multiplier * 1.0, 3)
-            elif final_score >= 0.78:
-                action = "FIRE_T2"
-                size_multiplier = round(size_multiplier * 0.75, 3)
-            else:
-                action = "FIRE_T3"
-                size_multiplier = round(size_multiplier * 0.50, 3)
-        else:
+        if has_hard_veto or final_score < watchlist_min:
             action = "VETO"
             passed = False
             size_multiplier = 0.0
-            if final_score < 0.75 and not any("SCORE_BELOW_THRESHOLD" in r for r in reasons):
-                reasons.append(f"FINAL_SCORE_BELOW_THRESHOLD_{final_score:.3f}_LT_0.75")
+            if final_score < t2_half and not any("SCORE_BELOW_THRESHOLD" in r for r in reasons):
+                reasons.append(f"FINAL_SCORE_BELOW_THRESHOLD_{final_score:.3f}_LT_{t2_half:.2f}")
+        elif final_score < t2_half:
+            action = "WATCHLIST"
+            passed = False
+            size_multiplier = 0.0
+            reasons.append(f"WATCHLIST_SCORE_{final_score:.3f}_LT_{t2_half:.2f}")
+        else:
+            if final_score >= t1_fire:
+                cand_action = "FIRE_T1"
+                tier_mult = 1.00
+            else:
+                cand_action = "FIRE_T2"
+                tier_mult = 0.65
+            combined_multiplier = round(size_multiplier * tier_mult, 3)
+            if combined_multiplier < min_combined_mult:
+                action = "VETO"
+                passed = False
+                size_multiplier = 0.0
+                reasons.append(f"SOFT_DEGRADER_FLOOR_{combined_multiplier:.3f}_LT_{min_combined_mult:.2f}")
+            else:
+                action = cand_action
+                passed = True
+                size_multiplier = combined_multiplier
 
-        conf_final = max(0.0, final_score)
+        # ====================================================
+        # COHORT A/B TAGGING (Phase 1 Deliverable 5)
+        # "A" if legacy-eligible (conf >= 0.85, move >= 1.5%, no demoted hard-gate); else "B".
+        # ====================================================
+        entry_mid = (candidate.entry_lo + candidate.entry_hi) / 2.0
+        tp1 = candidate.tp[0] if (candidate.tp and len(candidate.tp) > 0 and candidate.tp[0] > 0.0) else 0.0
+        expected_move_pct = (abs(tp1 - entry_mid) / entry_mid) if (entry_mid > 0.0 and tp1 > 0.0) else 0.0
+        demoted_hard_gate = (
+            (ctx.funding_z is not None and math.isfinite(ctx.funding_z) and abs(ctx.funding_z) > 2.5)
+            or (ctx.oi_delta_15m_pct is not None and math.isfinite(ctx.oi_delta_15m_pct) and ctx.oi_delta_15m_pct < -oi_drop_soft)
+            or (ctx.oi_delta_15m_z is not None and math.isfinite(ctx.oi_delta_15m_z) and (ctx.oi_delta_15m_z < -3.0 or ctx.oi_delta_15m_z > 3.0))
+            or ctx.is_dead_zone
+            or (ctx.rvol_pctl is not None and math.isfinite(ctx.rvol_pctl) and ctx.rvol_pctl >= rvol_pctl_soft)
+        )
+        cohort = "A" if (conf_final >= 0.85 and expected_move_pct >= 0.015 and not demoted_hard_gate) else "B"
 
         return self._build_decision(
             candidate=candidate,
@@ -547,6 +629,7 @@ class VetoEngine:
             conf_cal=conf_cal,
             conf_final=conf_final,
             size_multiplier=round(size_multiplier, 3),
+            cohort=cohort,
             ctx=ctx,
         )
 
@@ -561,9 +644,9 @@ class VetoEngine:
         conf_final: float,
         size_multiplier: float,
         ctx: GateContext,
+        cohort: str = "B",
     ) -> VetoDecision:
         now_ms = int(time.time() * 1000)
-        # Merkle audit hash with full gate-vector penalties
         hasher = hashlib.sha256()
         hasher.update(candidate.sig_id.encode())
         hasher.update(action.encode())
@@ -594,4 +677,5 @@ class VetoEngine:
             size_multiplier=size_multiplier,
             approved_notional=approved_notional,
             approved_risk_pct=approved_risk_pct,
+            cohort=cohort,
         )

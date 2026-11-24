@@ -425,7 +425,7 @@ async def test_p1_16_killswitch_sqlite_persistence_and_replay(tmp_path):
 
     # Verify SQLite config table has killswitch = '1'
     with sqlite3.connect(str(db_file)) as conn:
-        cur = conn.execute("SELECT val FROM config WHERE key = 'killswitch';")
+        cur = conn.execute("SELECT v FROM config WHERE k = 'killswitch';")
         row = cur.fetchone()
         assert row is not None
         assert row[0] == "1"

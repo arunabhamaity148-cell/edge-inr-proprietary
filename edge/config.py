@@ -49,8 +49,9 @@ class DatabaseConfig:
     path: str = "/var/lib/edge/edge.db"
     wal_mode: bool = True
     busy_timeout_ms: int = 5000
-    mmap_size_bytes: int = 134217728  # 128 MB (Blueprint §1.7)
-    cache_size: int = -8000  # 8 MB negative page cache (Blueprint §1.7)
+    mmap_size_bytes: int = 0  # Disable mmap so shared pages don't trip MemoryBreaker
+    cache_size: int = -16000  # 16 MB negative page cache cap
+    journal_size_limit: int = 33554432  # 32 MB WAL cap  # 8 MB negative page cache (Blueprint §1.7)
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,7 @@ class CoinDCXConfig:
 @dataclass(frozen=True)
 class RiskLimitsConfig:
     equity_inr: float = 0.0  # Must be set > 0 in production
-    default_risk_pct: float = 0.01  # 1% equity default per trade (Blueprint §4.1)
+    default_risk_pct: float = 0.005  # 0.50% equity default per trade (Phase 1 scaling)
     max_risk_pct: float = 0.02  # 2% hard equity cap (Blueprint §4.1)
     quarter_kelly: bool = True  # Enforce 0.25 * Kelly cap
     tax_drag_rate: float = 0.312  # 30% VDA tax + 4% cess (Blueprint §4.1)
@@ -86,7 +87,22 @@ class RiskLimitsConfig:
     consecutive_loss_limit: int = 8  # 8 consecutive losses trigger killswitch
     max_concurrent_positions: int = 2  # Max concurrent open positions
     max_signals_per_week: int = 8  # Manual execution ceiling (Blueprint §0 A2)
-    min_expected_move_pct: float = 0.015  # 1.5% cost floor minimum move
+    hurdle_mode: str = "hybrid_atr"  # "hybrid_atr" | "static"
+    k_15m: float = 1.8
+    k_1h: float = 1.2
+    hurdle_tier_floors_bps: dict[str, float] = field(
+        default_factory=lambda: {
+            "BTC": 65.0,
+            "ETH": 75.0,
+            "SOL": 100.0,
+            "XRP": 100.0,
+            "DOGE": 100.0,
+            "LINK": 120.0,
+            "ADA": 120.0,
+        }
+    )
+    hurdle_fallback_pct: float = 0.010  # 100 bps fallback for unknown tier
+    min_expected_move_pct: float = 0.015  # 1.5% legacy static fallback
     max_adv_fraction: float = 0.05  # 5% of 20d median volume (Blueprint §4.1)
     adv_20d_inr: float = 500_000_000.0  # 50 Cr INR (~$5.5M USD) 20d median institutional volume
     default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
@@ -96,18 +112,22 @@ class RiskLimitsConfig:
 @dataclass(frozen=True)
 class VetoConfig:
     news_guard_enabled: bool = True  # A/B test toggle for News Guard (Blueprint §3.5)
-    min_confidence_fire: float = 0.85  # Full size firing threshold (Blueprint §3.6)
-    min_confidence_half_size: float = 0.80  # Half size manual /confirm threshold
-    min_confidence_watchlist: float = 0.75  # Watchlist-only threshold
+    min_confidence_fire: float = 0.78  # T1 (1.00x base risk) firing threshold
+    min_confidence_half_size: float = 0.70  # T2 (0.65x base risk) firing threshold
+    min_confidence_watchlist: float = 0.65  # Watchlist/telemetry-only threshold
+    min_combined_multiplier: float = 0.25  # Reject micro-sized trades below 0.25x
     clock_skew_max_s: float = 1.5  # Skew threshold before G0 halt (Blueprint §1.5)
     feed_stale_max_s: float = 60.0  # Feed staleness threshold before G0 halt
     heartbeat_timeout_s: float = 90.0  # Max gap without heartbeat before halt
     max_spread_bps: float = 35.0  # Max book spread in bps (Blueprint §3.2)
     min_depth_mult: float = 6.0  # Minimum 6x target notional within 0.5% depth
-    funding_abs_z_hard: float = 2.5  # Crowding hard veto (Blueprint §3.2)
-    funding_abs_z_penalty: float = 2.0  # Crowding score penalty
-    oi_spike_z_hard: float = 3.0  # OI spike hard veto
-    rvol_pctl_hard: float = 0.95  # Volatility percentile hard veto
+    funding_abs_z_hard: float = 3.0  # Directional crowding hard veto when trading WITH crowded side
+    funding_abs_z_penalty: float = 2.0  # Directional crowding 0.60x soft scaler threshold
+    oi_spike_z_hard: float = 4.5  # Extreme OI spike hard veto (> 3.0 is soft 0.75x)
+    rvol_pctl_hard: float = 0.95  # Volatility percentile soft 0.75x threshold
+    oi_drop_15m_hard_pct: float = 0.12  # Catastrophic 15m OI flush (>12% drop)
+    oi_drop_1h_hard_pct: float = 0.20  # Catastrophic 1h OI flush (>20% drop)
+    oi_drop_soft_pct: float = 0.04  # Moderate 15m OI collapse soft degrader threshold (4%+)
     btc_dd_4h_hard: float = 0.10  # 10% drawdown from 20d high hard veto
     premium_z_stress: float = 3.2  # Basis stress veto (rail breakdown)
     usdt_inr_prem_stress: float = 0.02  # 2% USDT/INR premium stress
@@ -223,6 +243,17 @@ def _coerce_field(target_type: Any, val: Any, field_name: str) -> Any:
             return [_coerce_field(elem_type, item, f"{field_name}[]") for item in val]
         raise ConfigValidationError(f"Field '{field_name}' expects list, got {type(val).__name__}")
 
+    if origin is dict:
+        if not isinstance(val, dict):
+            raise ConfigValidationError(f"Field '{field_name}' expects dict, got {type(val).__name__}")
+        key_type, val_type = (*get_args(target_type), Any, Any)[:2]
+        out_dict: dict[Any, Any] = {}
+        for dk, dv in val.items():
+            ck = _coerce_field(key_type, dk, f"{field_name}.key") if key_type is not Any else dk
+            cv = _coerce_field(val_type, dv, f"{field_name}[{dk}]") if val_type is not Any else dv
+            out_dict[ck] = cv
+        return out_dict
+
     return val
 
 
@@ -284,6 +315,12 @@ def validate_config(config: EdgeConfig) -> None:
         raise ConfigValidationError("max_concurrent_positions must be >= 1")
     if risk.max_signals_per_week < 1:
         raise ConfigValidationError("max_signals_per_week must be >= 1")
+    if risk.hurdle_mode not in {"hybrid_atr", "static"}:
+        raise ConfigValidationError(f"Invalid hurdle_mode '{risk.hurdle_mode}'. Must be 'hybrid_atr' or 'static'")
+    if risk.k_15m <= 0 or risk.k_1h <= 0:
+        raise ConfigValidationError("k_15m and k_1h must be > 0")
+    if risk.hurdle_fallback_pct <= 0:
+        raise ConfigValidationError("hurdle_fallback_pct must be > 0")
     if risk.min_expected_move_pct <= 0:
         raise ConfigValidationError("min_expected_move_pct must be > 0")
     if not (0.0 <= risk.tax_drag_rate < 1.0):
@@ -308,10 +345,21 @@ def validate_config(config: EdgeConfig) -> None:
         raise ConfigValidationError("max_spread_bps must be > 0")
     if veto.min_depth_mult <= 0:
         raise ConfigValidationError("min_depth_mult must be > 0")
+    if not (0.0 < veto.min_combined_multiplier <= 1.0):
+        raise ConfigValidationError(
+            f"min_combined_multiplier ({veto.min_combined_multiplier}) must be in (0, 1.0]"
+        )
     if veto.funding_abs_z_penalty > veto.funding_abs_z_hard:
         raise ConfigValidationError(
             f"funding_abs_z_penalty ({veto.funding_abs_z_penalty}) cannot exceed hard ({veto.funding_abs_z_hard})"
         )
+    if not (0.0 < veto.oi_drop_soft_pct < veto.oi_drop_15m_hard_pct <= 1.0):
+        raise ConfigValidationError(
+            f"OI drop thresholds invalid: require 0 < soft ({veto.oi_drop_soft_pct}) "
+            f"< 15m hard ({veto.oi_drop_15m_hard_pct}) <= 1.0"
+        )
+    if not (0.0 < veto.oi_drop_1h_hard_pct <= 1.0):
+        raise ConfigValidationError(f"oi_drop_1h_hard_pct ({veto.oi_drop_1h_hard_pct}) must be in (0, 1.0]")
 
     # Resource validation
     res = config.resources

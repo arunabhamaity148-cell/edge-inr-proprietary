@@ -302,11 +302,18 @@ def test_hard_veto_gates_restored():
         is_futures=True,
     )
 
-    # 1. G14 Dead Zone (1.0 hard veto)
-    ctx_dead = GateContext.create_valid(is_dead_zone=True)
+    # 1. G14 Dead Zone: S1 weekday soft 0.65x; S3 weekend UTC 1.0 hard veto
+    ctx_dead = GateContext.create_valid(is_dead_zone=True, is_weekend_utc=False)
     dec_dead = engine.evaluate(cand, ctx_dead)
-    assert dec_dead.passed is False
-    assert dec_dead.penalties["G14_DEAD_ZONE"] == 1.0
+    assert dec_dead.passed is True
+    assert dec_dead.size_multiplier == 0.65
+
+    import msgspec.structs
+    cand_s3 = msgspec.structs.replace(cand, strat="S3-COIL")
+    ctx_wknd = GateContext.create_valid(is_weekend_utc=True)
+    dec_wknd = engine.evaluate(cand_s3, ctx_wknd)
+    assert dec_wknd.passed is False
+    assert dec_wknd.penalties["G14_DEAD_ZONE"] == 1.0
 
     # 2. G16 ADL Top Band (1.0 hard veto)
     ctx_adl = GateContext.create_valid(adl_top_band_active=True)
@@ -353,11 +360,16 @@ def test_four_hard_gates_evaluated():
         is_futures=True,
     )
 
-    # 1. RVOL Spike Extreme >= 0.95
+    # 1. RVOL > 0.95 soft 0.75x scaler; extreme OI spike > 4.5z hard veto
     ctx_rvol = GateContext.create_valid(rvol_pctl=0.96)
     dec_rvol = engine.evaluate(cand, ctx_rvol)
-    assert dec_rvol.passed is False
-    assert dec_rvol.penalties["G05_RVOL_P95_EXTREME"] == 1.0
+    assert dec_rvol.passed is True
+    assert dec_rvol.size_multiplier == 0.75
+
+    ctx_oispike = GateContext.create_valid(oi_delta_15m_z=4.6)
+    dec_oispike = engine.evaluate(cand, ctx_oispike)
+    assert dec_oispike.passed is False
+    assert dec_oispike.penalties["G05_OI_SPIKE_EXTREME"] == 1.0
 
     # 2. BTC 4h Drawdown >= 10%
     ctx_btc = GateContext.create_valid(btc_4h_drawdown=0.12)
@@ -413,10 +425,11 @@ def test_soft_degrader_s5_consecutive_losses_derate():
     ctx_loss = GateContext.create_valid(consecutive_losses=3)
     dec_loss = engine.evaluate(cand, ctx_loss)
     assert dec_loss.penalties["S5_CONSECUTIVE_LOSS_DERATE"] == 0.20
-    # Final Score: 0.98 - 0.20 = 0.78 -> FIRE_T2 (nominal 0.75x) * 0.50 (S5 scaler) = 0.375
+    # Final Score: 0.98 - 0.20 = 0.78 -> FIRE_T1 (1.00x) * 0.50 (S5 scaler) = 0.50
     assert dec_loss.passed is True
-    assert dec_loss.size_multiplier == 0.375
-    assert dec_loss.approved_notional == 3750.0
+    assert dec_loss.action == "FIRE_T1"
+    assert dec_loss.size_multiplier == 0.50
+    assert dec_loss.approved_notional == 5000.0
 
 
 # ==============================================================================

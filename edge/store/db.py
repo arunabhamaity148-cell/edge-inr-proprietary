@@ -27,8 +27,9 @@ logger = logging.getLogger("edge.store.db")
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
-PRAGMA cache_size=-8000;
-PRAGMA mmap_size=134217728;
+PRAGMA cache_size=-16000;
+PRAGMA journal_size_limit=33554432;
+PRAGMA mmap_size=0;
 PRAGMA busy_timeout=5000;
 PRAGMA foreign_keys=ON;
 
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS signals (
     news_clearance_id TEXT,
     ttl_s INTEGER,
     state TEXT DEFAULT 'PENDING',
+    cohort TEXT DEFAULT '',
     created_at INTEGER
 );
 
@@ -81,7 +83,8 @@ CREATE TABLE IF NOT EXISTS veto_log (
     detail TEXT NOT NULL,
     blocked_sig TEXT NOT NULL,
     conf_final REAL,
-    veto_hash TEXT
+    veto_hash TEXT,
+    cohort TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS news_events (
@@ -173,6 +176,15 @@ CREATE TABLE IF NOT EXISTS tg_broadcasts (
     chat_id TEXT NOT NULL,
     status TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS kill_funnel (
+    date_utc TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    gate_or_stage TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (date_utc, strategy, gate_or_stage)
+);
 """
 
 
@@ -180,8 +192,8 @@ CREATE TABLE IF NOT EXISTS tg_broadcasts (
 async def get_db_connection(db_path: str | Path) -> AsyncIterator[aiosqlite.Connection]:
     """Centralized async SQLite connection factory (R20, P1-40).
 
-    Applies WAL mode, busy_timeout=5000ms, synchronous=NORMAL, and foreign_keys=ON on EVERY connection.
-    Eliminates SQLITE_BUSY across processes and ensures low-latency async operation.
+    Applies WAL mode, busy_timeout=5000ms, synchronous=NORMAL, foreign_keys=ON,
+    16MB cache cap, 32MB journal cap, and mmap_size=0 on EVERY connection.
     """
     path = Path(db_path)
     async with aiosqlite.connect(path) as conn:
@@ -189,6 +201,9 @@ async def get_db_connection(db_path: str | Path) -> AsyncIterator[aiosqlite.Conn
         await conn.execute("PRAGMA synchronous=NORMAL;")
         await conn.execute("PRAGMA busy_timeout=5000;")
         await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.execute("PRAGMA cache_size=-16000;")
+        await conn.execute("PRAGMA journal_size_limit=33554432;")
+        await conn.execute("PRAGMA mmap_size=0;")
         yield conn
 
 
@@ -221,6 +236,8 @@ class Database:
                 "ALTER TABLE signals ADD COLUMN entry_price REAL;",
                 "ALTER TABLE signals ADD COLUMN approved_notional REAL;",
                 "ALTER TABLE signals ADD COLUMN approved_risk_pct REAL;",
+                "ALTER TABLE signals ADD COLUMN cohort TEXT DEFAULT '';",
+                "ALTER TABLE veto_log ADD COLUMN cohort TEXT DEFAULT '';",
             ]
             for mig in migrations:
                 try:
@@ -246,12 +263,12 @@ class Database:
             sig_id, ts_utc, venue, pair, dir, strat_id, entry_lo, entry_hi, sl,
             initial_sl, entry_price, tp1, tp2, tp3, r_multiple, size_pct,
             approved_notional, approved_risk_pct, conf_raw, conf_cal, conf_final,
-            sub_scores, veto_hash, news_clearance_id, ttl_s, state, created_at
+            sub_scores, veto_hash, news_clearance_id, ttl_s, state, cohort, created_at
         ) VALUES (
             :sig_id, :ts_utc, :venue, :pair, :dir, :strat_id, :entry_lo, :entry_hi, :sl,
             :initial_sl, :entry_price, :tp1, :tp2, :tp3, :r_multiple, :size_pct,
             :approved_notional, :approved_risk_pct, :conf_raw, :conf_cal, :conf_final,
-            :sub_scores, :veto_hash, :news_clearance_id, :ttl_s, :state, :created_at
+            :sub_scores, :veto_hash, :news_clearance_id, :ttl_s, :state, :cohort, :created_at
         )
         ON CONFLICT(sig_id) DO NOTHING;
         """
@@ -274,6 +291,7 @@ class Database:
         params.setdefault("news_clearance_id", "")
         params.setdefault("ttl_s", 180)
         params.setdefault("state", "PENDING")
+        params.setdefault("cohort", "")
         params.setdefault("created_at", int(time.time() * 1000))
 
         async with self.connect() as db:
@@ -404,6 +422,60 @@ class Database:
             await db.execute(sql, (key, value, now_ms))
             await db.commit()
 
+    async def flush_kill_funnel(self, counts: dict[tuple[str, str, str], int]) -> int:
+        """Upsert in-memory kill-funnel counts into SQLite."""
+        if not counts:
+            return 0
+        now_ms = int(time.time() * 1000)
+        rows = [(d, s, g, int(c), now_ms) for (d, s, g), c in counts.items() if c > 0]
+        if not rows:
+            return 0
+        sql = """
+        INSERT INTO kill_funnel (date_utc, strategy, gate_or_stage, count, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(date_utc, strategy, gate_or_stage) DO UPDATE SET
+            count = count + excluded.count,
+            updated_at = excluded.updated_at;
+        """
+        async with self.connect() as db:
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kill_funnel (
+                    date_utc TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    gate_or_stage TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (date_utc, strategy, gate_or_stage)
+                );
+                """
+            )
+            await db.executemany(sql, rows)
+            await db.commit()
+        return len(rows)
+
+    async def get_kill_funnel(self, date_utc: str | None = None) -> list[dict[str, Any]]:
+        """Query kill-funnel aggregates ordered by count descending."""
+        async with self.connect() as db:
+            db.row_factory = aiosqlite.Row
+            if date_utc:
+                sql = """
+                SELECT date_utc, strategy, gate_or_stage, count, updated_at
+                FROM kill_funnel WHERE date_utc = ?
+                ORDER BY count DESC, strategy ASC, gate_or_stage ASC;
+                """
+                params: tuple[Any, ...] = (date_utc,)
+            else:
+                sql = """
+                SELECT date_utc, strategy, gate_or_stage, count, updated_at
+                FROM kill_funnel
+                ORDER BY date_utc DESC, count DESC, strategy ASC, gate_or_stage ASC;
+                """
+                params = ()
+            async with db.execute(sql, params) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
+
     async def insert_transition(
         self,
         sig_id: str,
@@ -523,6 +595,46 @@ class Database:
             # 4. VACUUM
             await (await db.execute("VACUUM;")).close()
         return report
+
+class KillFunnelTracker:
+    """Bounded in-memory kill-funnel counter dict flushed periodically to SQLite (Phase 1)."""
+
+    def __init__(self, max_keys: int = 2000) -> None:
+        self._counts: dict[tuple[str, str, str], int] = {}
+        self._max_keys = max_keys
+
+    def record(self, strategy: str, gate_or_stage: str, date_utc: str | None = None) -> None:
+        """Increment in-memory counter for (date_utc, strategy, gate_or_stage)."""
+        if date_utc is None:
+            date_utc = time.strftime("%Y-%m-%d", time.gmtime())
+        strat = (strategy or "UNKNOWN").strip() or "UNKNOWN"
+        stage = (gate_or_stage or "UNKNOWN").strip() or "UNKNOWN"
+        key = (date_utc, strat, stage)
+        if key not in self._counts and len(self._counts) >= self._max_keys:
+            # Evict oldest date entries to keep memory strictly bounded
+            oldest_date = min(k[0] for k in self._counts)
+            self._counts = {k: v for k, v in self._counts.items() if k[0] != oldest_date}
+        self._counts[key] = self._counts.get(key, 0) + 1
+
+    def snapshot(self) -> dict[tuple[str, str, str], int]:
+        """Return a shallow copy of pending counts without clearing."""
+        return dict(self._counts)
+
+    async def flush(self, db_path: str | Path) -> int:
+        """Persist accumulated counts to SQLite kill_funnel table and clear buffer."""
+        if not self._counts:
+            return 0
+        pending = self._counts
+        self._counts = {}
+        try:
+            db = Database(db_path)
+            return await db.flush_kill_funnel(pending)
+        except Exception as exc:
+            # Restore counts so no telemetry is silently dropped
+            for k, v in pending.items():
+                self._counts[k] = self._counts.get(k, 0) + v
+            logger.error(f"[DB] Kill-funnel flush failed for {db_path}: {exc}", exc_info=True)
+            raise
 
 
 async def init_db(db_path: str | Path = "/var/lib/edge/edge.db") -> Database:

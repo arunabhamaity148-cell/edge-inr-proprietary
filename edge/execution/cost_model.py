@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,105 @@ class FuturesEVResult:
     carry_to_edge_ratio: float
     approved: bool
     rejection_reason: str = ""
+
+
+DEFAULT_TIER_FLOORS_BPS: dict[str, float] = {
+    "BTC": 65.0,
+    "ETH": 75.0,
+    "SOL": 100.0,
+    "XRP": 100.0,
+    "DOGE": 100.0,
+    "LINK": 120.0,
+    "ADA": 120.0,
+    "T1_ALT": 100.0,
+    "T2_ALT": 120.0,
+}
+
+_T1_ALTS: frozenset[str] = frozenset({"SOL", "XRP", "DOGE"})
+_T2_ALTS: frozenset[str] = frozenset({"LINK", "ADA"})
+
+
+def resolve_tier_floor_pct(
+    symbol: str,
+    tier_floors_bps: dict[str, float] | None = None,
+    fallback_pct: float = 0.010,
+) -> float:
+    """Resolve cost-floored minimum expected move fraction for a symbol."""
+    floors = tier_floors_bps if tier_floors_bps else DEFAULT_TIER_FLOORS_BPS
+    raw = (symbol or "").upper().strip()
+    if raw.startswith(("B-", "B_")):
+        raw = raw[2:]
+    if ":" in raw:
+        raw = raw.split(":", 1)[0]
+    for sep in ("/", "-", "_"):
+        if sep in raw:
+            raw = raw.split(sep, 1)[0]
+    for quote in ("USDT", "INR", "USD"):
+        if raw.endswith(quote) and len(raw) > len(quote):
+            raw = raw[: -len(quote)]
+            break
+
+    bps: float | None = None
+    if raw in floors:
+        bps = floors[raw]
+    elif raw in _T1_ALTS and "T1_ALT" in floors:
+        bps = floors["T1_ALT"]
+    elif raw in _T2_ALTS and "T2_ALT" in floors:
+        bps = floors["T2_ALT"]
+    elif raw == "BTC":
+        bps = DEFAULT_TIER_FLOORS_BPS["BTC"]
+    elif raw == "ETH":
+        bps = DEFAULT_TIER_FLOORS_BPS["ETH"]
+    elif raw in _T1_ALTS:
+        bps = DEFAULT_TIER_FLOORS_BPS["T1_ALT"]
+    elif raw in _T2_ALTS:
+        bps = DEFAULT_TIER_FLOORS_BPS["T2_ALT"]
+
+    if bps is not None and math.isfinite(bps) and bps > 0.0:
+        return float(bps) / 10000.0
+    return float(fallback_pct) if (math.isfinite(fallback_pct) and fallback_pct > 0.0) else 0.010
+
+
+def compute_hybrid_atr_hurdle(
+    symbol: str,
+    timeframe: str,
+    atr_val: float | None,
+    entry_price: float | None,
+    risk_cfg: Any = None,
+) -> float:
+    """Compute Hybrid Cost-Floored ATR Expected-Move Hurdle: max(k_tf * atr_pct, tier_floor_pct).
+
+    Falls back gracefully to tier_floor_pct when ATR or entry_price is missing/zero/non-finite.
+    """
+    hurdle_mode = str(getattr(risk_cfg, "hurdle_mode", "hybrid_atr") or "hybrid_atr").lower()
+    if hurdle_mode == "static":
+        static_min = float(getattr(risk_cfg, "min_expected_move_pct", 0.015) or 0.015)
+        return static_min if (math.isfinite(static_min) and static_min > 0.0) else 0.015
+
+    tier_floors = getattr(risk_cfg, "hurdle_tier_floors_bps", None)
+    fallback_pct = float(getattr(risk_cfg, "hurdle_fallback_pct", 0.010) or 0.010)
+    tier_floor_pct = resolve_tier_floor_pct(symbol, tier_floors_bps=tier_floors, fallback_pct=fallback_pct)
+
+    tf = (timeframe or "1h").strip().lower()
+    k_15m = float(getattr(risk_cfg, "k_15m", 1.8) or 1.8)
+    k_1h = float(getattr(risk_cfg, "k_1h", 1.2) or 1.2)
+    k_tf = k_15m if tf in ("5m", "15m") else k_1h
+
+    if (
+        atr_val is None
+        or entry_price is None
+        or not math.isfinite(atr_val)
+        or not math.isfinite(entry_price)
+        or atr_val <= 0.0
+        or entry_price <= 0.0
+    ):
+        return tier_floor_pct
+
+    atr_pct = atr_val / entry_price
+    if not math.isfinite(atr_pct) or atr_pct <= 0.0:
+        return tier_floor_pct
+
+    return max(k_tf * atr_pct, tier_floor_pct)
 
 
 class CostModeler:
@@ -75,6 +175,7 @@ class CostModeler:
         spread_bps: float,
         adv_1h_inr: float = 5000000.0,
         is_maker: bool = False,
+        hurdle_pct_override: float | None = None,
     ) -> CostBreakdown:
         """Spot/Legacy cost evaluation with TDS and VDA tax drag."""
         if notional_inr <= 0 or entry_price <= 0:
@@ -114,13 +215,18 @@ class CostModeler:
         tax_drag = gross_profit_inr * self.vda_tax_rate_pct if gross_profit_inr > 0 else 0.0
         net_profit = gross_profit_inr - total_friction - tax_drag
 
+        eff_min_move = (
+            hurdle_pct_override
+            if (hurdle_pct_override is not None and math.isfinite(hurdle_pct_override) and hurdle_pct_override > 0.0)
+            else self.min_expected_move_pct
+        )
         is_viable = True
         rejection_reason = ""
-        if gross_target_pct < self.min_expected_move_pct:
+        if gross_target_pct < eff_min_move:
             is_viable = False
             rejection_reason = (
                 f"Gross target move {gross_target_pct*100:.2f}% below min threshold "
-                f"{self.min_expected_move_pct*100:.2f}%"
+                f"{eff_min_move*100:.2f}%"
             )
         elif net_profit <= 0:
             is_viable = False

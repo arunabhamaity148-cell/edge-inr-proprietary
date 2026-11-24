@@ -227,20 +227,21 @@ class VetoDecision(msgspec.Struct, frozen=True):
 
     sig_id: str  # Associated candidate sig_id
     ts: int  # UTC ms timestamp of evaluation
-    passed: bool  # True if all hard gates clear and conf_final >= 0.80
-    action: str  # "FIRE_FULL" (>=0.85), "FIRE_HALF" (0.80-0.85), "WATCHLIST" (0.75-0.80), "VETO" (<0.75 or hard gate)
+    passed: bool  # True if all hard gates clear and conf_final >= min_confidence_half_size
+    action: str  # "FIRE_T1" (>=0.78), "FIRE_T2" (0.70-0.78), "WATCHLIST" (0.65-0.70), "VETO"
     conf_raw: float  # Uncalibrated composite score
     conf_cal: float  # Calibrated probability via isotonic regression
-    conf_final: float  # C_final = C_cal * product(1 - penalty_i)
+    conf_final: float  # C_final = C_cal - sum(penalty_i)
     sub_scores: SubScores  # Final evaluated sub-scores
-    penalties: dict[str, float] = msgspec.field(default_factory=dict)  # Gate penalties (G3..G6)
+    penalties: dict[str, float] = msgspec.field(default_factory=dict)  # Gate penalties
     veto_reasons: list[str] = msgspec.field(default_factory=list)  # Triggered gate rule IDs
     veto_hash: str = ""  # Merkle hash of all gate states for auditability
     news_clearance_id: str = ""  # News clearance reference or "BLOCKED"
     candidate: Candidate | None = None  # Candidate payload if passed or evaluated
-    size_multiplier: float = 0.0  # 1.0 (full), 0.5 (half), 0.0 (vetoed)
+    size_multiplier: float = 0.0  # Combined tier * soft-degrader multiplier
     approved_notional: float = 0.0  # Approved notional in quote/settle currency applying size_multiplier
     approved_risk_pct: float = 0.0  # Approved risk % of equity applying size_multiplier
+    cohort: str = ""  # Phase 1 A/B cohort tag ("A" legacy-eligible, "B" unlocked by Phase 1)
     version: str = SCHEMA_VERSION
 
 

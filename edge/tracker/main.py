@@ -143,6 +143,7 @@ class TrackerService:
                 "news_clearance_id": getattr(decision, "news_clearance_id", ""),
                 "ttl_s": int(c.ttl_s),
                 "state": "PENDING",  # Strictly PENDING until verified fill (P0-08)
+                "cohort": getattr(decision, "cohort", "") or "",
                 "created_at": int(time.time() * 1000),
             }
 

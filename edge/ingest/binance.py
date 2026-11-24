@@ -1,7 +1,7 @@
 """EDGE/INR Binance Futures Ingestion Engine.
 
 Blueprint §1.5 & Institutional Forensic Upgrade:
-- Split WS streams: /public (depth20@100ms) and /market (klines, markPrice@1s, !forceOrder@arr).
+- Split WS streams: /public (depth20@500ms) and /market (klines, markPrice@1s, !forceOrder@arr).
 - Multi-symbol ingestion for institutional portfolio coverage.
 - Sequence gap detection on update IDs (u / lastUpdateId / pu) with 60s cooldown lock.
 - Axiom A3: Stale mask on any sequence break (never forward-fill or interpolate).
@@ -104,8 +104,8 @@ class BinanceFeed:
         self._depth_stale_until.clear()
 
     def build_public_stream_url(self) -> str:
-        """Streams for /public: depth20@100ms for each symbol."""
-        streams = [f"{sym}@depth20@100ms" for sym in self.symbols]
+        """Streams for /public: depth20@500ms for each symbol."""
+        streams = [f"{sym}@depth20@500ms" for sym in self.symbols]
         return f"{self.BASE_PUBLIC_WS_URL}?streams={'/'.join(streams)}"
 
     def build_market_stream_url(self) -> str:

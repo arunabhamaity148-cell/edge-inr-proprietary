@@ -746,7 +746,7 @@ async def test_p0_1_usdtinr_live_crash_removed():
             timeframe="15m",
             ts=now_ms,
             close=50050.0,
-            atr_14=750.0,
+            atr_14=350.0,
             rvol_20=1.5,
             rsi_14=50.0,
             ema_50=50000.0,

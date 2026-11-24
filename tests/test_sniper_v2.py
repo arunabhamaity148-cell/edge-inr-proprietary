@@ -1387,8 +1387,8 @@ def test_soft_veto_firing_with_minor_spread_penalty():
     assert "G11_WIDE_SPREAD" in dec.penalties
     assert dec.penalties["G11_WIDE_SPREAD"] < 0.30
     assert dec.passed is True
-    assert dec.action == "FIRE_T3"
-    assert dec.conf_final >= 0.75
+    assert dec.action == "FIRE_T2"
+    assert dec.conf_final >= 0.70
 
 
 def test_soft_veto_firing_threshold_and_tiers():

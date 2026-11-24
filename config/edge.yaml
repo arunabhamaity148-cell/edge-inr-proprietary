@@ -14,8 +14,9 @@ db:
   path: "/var/lib/edge/edge.db"
   wal_mode: true
   busy_timeout_ms: 5000
-  mmap_size_bytes: 134217728 # 128 MB
-  cache_size: -8000 # 8 MB
+  mmap_size_bytes: 0 # Disable mmap so shared pages don't trip 256MB MemoryBreaker
+  cache_size: -16000 # 16 MB page cache cap
+  journal_size_limit: 33554432 # 32 MB WAL cap
 
 binance:
   ws_url: "wss://fstream.binance.com/ws"
@@ -50,7 +51,7 @@ coindcx:
 
 risk:
   equity_inr: 500000.0 # Paper starting capital
-  default_risk_pct: 0.01 # 1%
+  default_risk_pct: 0.005 # 0.50% base risk per trade (Phase 1 frequency scaling)
   max_risk_pct: 0.02 # 2% hard cap
   quarter_kelly: true
   tax_drag_rate: 0.312 # 30% VDA + 4% cess
@@ -61,7 +62,19 @@ risk:
   consecutive_loss_limit: 8
   max_concurrent_positions: 5
   max_signals_per_week: 100
-  min_expected_move_pct: 0.015 # 1.5%
+  hurdle_mode: "hybrid_atr"
+  k_15m: 1.8
+  k_1h: 1.2
+  hurdle_tier_floors_bps:
+    BTC: 65.0
+    ETH: 75.0
+    SOL: 100.0
+    XRP: 100.0
+    DOGE: 100.0
+    LINK: 120.0
+    ADA: 120.0
+  hurdle_fallback_pct: 0.010
+  min_expected_move_pct: 0.015 # Legacy static fallback
   max_adv_fraction: 0.05
   adv_20d_inr: 500000000.0 # 50 Cr INR (~$5.5M USD) 20d median institutional volume
   default_usdt_inr: 90.0 # Live fallback USDT/INR FX rate (P1-13)
@@ -69,18 +82,22 @@ risk:
 
 veto:
   news_guard_enabled: true
-  min_confidence_fire: 0.85
-  min_confidence_half_size: 0.80
-  min_confidence_watchlist: 0.75
+  min_confidence_fire: 0.78
+  min_confidence_half_size: 0.70
+  min_confidence_watchlist: 0.65
+  min_combined_multiplier: 0.25
   clock_skew_max_s: 1.5
   feed_stale_max_s: 60.0
   heartbeat_timeout_s: 90.0
   max_spread_bps: 35.0
   min_depth_mult: 6.0
-  funding_abs_z_hard: 2.5
+  funding_abs_z_hard: 3.0
   funding_abs_z_penalty: 2.0
-  oi_spike_z_hard: 3.0
+  oi_spike_z_hard: 4.5
   rvol_pctl_hard: 0.95
+  oi_drop_15m_hard_pct: 0.12
+  oi_drop_1h_hard_pct: 0.20
+  oi_drop_soft_pct: 0.04
   btc_dd_4h_hard: 0.10
   premium_z_stress: 3.2
   usdt_inr_prem_stress: 0.02

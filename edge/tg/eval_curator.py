@@ -145,7 +145,8 @@ class EvalCurator:
         elif decision.action == "FIRE_T3":
             tier_badge = "🛡️ TIER-3 | FIRE T3 (50% Defensive Size)"
         elif decision.action == "FIRE_T2":
-            tier_badge = "⚡ TIER-2 | FIRE T2 (75% Size)"
+            t2_pct = round(decision.size_multiplier * 100) if decision.size_multiplier > 0 else 65
+            tier_badge = f"⚡ TIER-2 | FIRE T2 ({t2_pct}% Size)"
         else:
             tier_badge = "⚡ TIER-2"
 

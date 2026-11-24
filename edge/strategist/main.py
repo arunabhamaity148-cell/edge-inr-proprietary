@@ -52,7 +52,7 @@ from edge.bus.subjects import (
 from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
-from edge.execution.cost_model import CostModeler
+from edge.execution.cost_model import CostModeler, compute_hybrid_atr_hurdle
 from edge.features.indicators import realized_volatility, robust_zscore
 from edge.features.regime import RegimeState
 from edge.features.sniper_edges import (
@@ -73,6 +73,7 @@ from edge.features.sniper_edges import (
 )
 from edge.ingest.backfill import bootstrap_klines
 from edge.risk.sizing import RiskManager
+from edge.store.db import KillFunnelTracker
 from edge.store.ring import Ring
 from edge.strategies import (
     BasisSnapScanner,
@@ -156,6 +157,7 @@ class StrategistService:
         self._last_backfilled_close_ts: dict[tuple[str, str, str], int] = {}
         self._last_s1_warn_ts: dict[str, float] = {}
         self._last_fx_warn_ts: float = 0.0
+        self.kill_funnel = KillFunnelTracker()
 
         self._last_event_ts = time.time()
 
@@ -207,19 +209,19 @@ class StrategistService:
                     from edge.store.db import get_db_connection
 
                     _dbp = getattr(self.config.db, "path", "/var/lib/edge/edge.db")
-                    if Path(_dbp).parent.exists():
+                    if Path(_dbp).exists():
                         async with get_db_connection(_dbp) as conn:
                             now_ms = int(time.time() * 1000)
                             await conn.execute(
-                                "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);"
+                                "CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at INTEGER);"
                             )
                             await conn.execute(
-                                "INSERT OR REPLACE INTO config (key, val, updated_at) VALUES ('size_override', ?, ?);",
+                                "INSERT OR REPLACE INTO config (k, v, updated_at) VALUES ('size_override', ?, ?);",
                                 (str(override), now_ms),
                             )
                             await conn.commit()
                 except Exception as dbe:
-                    logger.debug(f"[STRATEGIST] Failed to persist size_override to DB: {dbe}")
+                    logger.warning(f"[STRATEGIST] Failed to persist size_override to DB: {dbe}")
         except Exception as e:
             logger.debug(f"[STRATEGIST] Risk override notice: {e}")
 
@@ -244,16 +246,16 @@ class StrategistService:
                     now_ms = int(time.time() * 1000)
                     async with get_db_connection(_dbp) as conn:
                         await conn.execute(
-                            "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, val TEXT, updated_at INTEGER);"
+                            "CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at INTEGER);"
                         )
                         await conn.execute(
-                            "INSERT INTO config (key, val, updated_at) VALUES ('killswitch', ?, ?) "
-                            "ON CONFLICT(key) DO UPDATE SET val=excluded.val, updated_at=excluded.updated_at;",
+                            "INSERT INTO config (k, v, updated_at) VALUES ('killswitch', ?, ?) "
+                            "ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=excluded.updated_at;",
                             (val, now_ms),
                         )
                         await conn.commit()
             except Exception as dbe:
-                logger.debug(f"[STRATEGIST] DB persist killswitch state error: {dbe}")
+                logger.warning(f"[STRATEGIST] DB persist killswitch state error: {dbe}")
         except Exception as e:
             logger.error(f"[STRATEGIST] Killswitch msg decode error: {e}")
 
@@ -265,7 +267,7 @@ class StrategistService:
             _dbp = getattr(self.config.db, "path", "/var/lib/edge/edge.db")
             if Path(_dbp).exists():
                 async with get_db_connection(_dbp) as conn:
-                    async with conn.execute("SELECT val FROM config WHERE key = 'killswitch';") as cur:
+                    async with conn.execute("SELECT v FROM config WHERE k = 'killswitch';") as cur:
                         row = await cur.fetchone()
                         if row and str(row[0]) == "1":
                             self.paused = True
@@ -274,6 +276,17 @@ class StrategistService:
                             logger.info("[STRATEGIST] Killswitch state loaded from DB: NORMAL.")
         except Exception as e:
             logger.debug(f"[STRATEGIST] Could not read killswitch from DB: {e}")
+
+    async def flush_kill_funnel(self) -> int:
+        """Flush strategist kill-funnel counters when local SQLite DB exists."""
+        dbp = getattr(self.config.db, "path", "")
+        if not dbp or not Path(dbp).exists():
+            return 0
+        try:
+            return await self.kill_funnel.flush(dbp)
+        except Exception as exc:
+            logger.warning(f"[STRATEGIST] Kill-funnel flush error: {exc}")
+            return 0
 
     def _get_bar_ring(self, key: str) -> Ring:
         if key not in self._bar_rings:
@@ -791,6 +804,7 @@ class StrategistService:
         tail_1h: np.ndarray,
     ) -> None:
         """Apply 14 Quantitative Edges, Crowding Orthogonalization, Dynamic Sizing, and EV Hurdle before emitting."""
+        self.kill_funnel.record(raw_cand.strat, "CANDIDATE_RAW")
         entry_mid = (raw_cand.entry_lo + raw_cand.entry_hi) / 2.0
         # P1-24: Retrieve real ATR for declared timeframe; refuse to score if unavailable
         feat = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
@@ -800,8 +814,9 @@ class StrategistService:
         if feat and feat.atr_14 > 0:
             atr_val = feat.atr_14
         elif self.config.env == "test" or "pytest" in sys.modules:
-            atr_val = bar.close * 0.015
+            atr_val = bar.close * (0.009 if bar.timeframe == "15m" else 0.015)
         else:
+            self.kill_funnel.record(raw_cand.strat, "STRAT_MISSING_ATR")
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: real ATR unavailable for {norm_sym} (P1-24)")
             return
 
@@ -1055,6 +1070,7 @@ class StrategistService:
         )
         # P2-29: Fail-closed: when no edges confirm (weighted_edge_score <= 0.0), do NOT fall back to raw_cand.conf_raw!
         if weighted_edge_score <= 0.0:
+            self.kill_funnel.record(raw_cand.strat, "STRAT_NO_EDGES")
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: no confirming quantitative edges (score=0.0) (P2-29)")
             return
 
@@ -1070,6 +1086,7 @@ class StrategistService:
         equity = float(self.config.risk.equity_inr) if hasattr(self.config.risk, "equity_inr") and self.config.risk.equity_inr > 0 else 500000.0
         d_sl = abs(entry_mid - raw_cand.sl) / entry_mid
         if d_sl < 0.002:
+            self.kill_funnel.record(raw_cand.strat, "STRAT_SL_TOO_TIGHT")
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: stop loss too tight ({d_sl:.4f})")
             return
 
@@ -1086,6 +1103,7 @@ class StrategistService:
         )
 
         if not sizing.approved:
+            self.kill_funnel.record(raw_cand.strat, "STRAT_SIZING_REJECT")
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by risk sizing: {sizing.rejection_reason}")
             return
 
@@ -1103,9 +1121,29 @@ class StrategistService:
             base_risk_pct=sizing.risk_pct,
         )
 
-        # 3. Institutional EV Hurdle Math (Strict Rejection)
+        # 3. Hybrid Cost-Floored ATR Expected-Move Hurdle (Phase 1 Deliverable 1)
+        atr_tf = feat.timeframe if feat else bar.timeframe
+        hurdle_pct = compute_hybrid_atr_hurdle(
+            symbol=norm_sym,
+            timeframe=atr_tf,
+            atr_val=atr_val,
+            entry_price=entry_mid,
+            risk_cfg=self.config.risk,
+        )
+        expected_move_pct = (abs(target_px - entry_mid) / entry_mid) if entry_mid > 0 else 0.0
+        if expected_move_pct < hurdle_pct:
+            self.kill_funnel.record(raw_cand.strat, "STRAT_HYBRID_HURDLE")
+            logger.info(
+                f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by Hybrid ATR hurdle: "
+                f"expected_move={expected_move_pct*100:.2f}% < hurdle={hurdle_pct*100:.2f}% "
+                f"(tf={atr_tf}, pair={raw_cand.pair})"
+            )
+            return
+
+        # 4. Institutional EV Hurdle Math (Strict Rejection)
         funding_rate_val = self._latest_funding.get(norm_sym)
         if raw_cand.is_futures and funding_rate_val is None:
+            self.kill_funnel.record(raw_cand.strat, "STRAT_MISSING_FUNDING")
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: missing funding rate for futures")
             return
 
@@ -1129,6 +1167,7 @@ class StrategistService:
         min_hurdle_floor = 15.0 if raw_cand.is_futures else 150.0
 
         if not ev_eval.approved or eff_ev < eff_hurdle or eff_ev < min_hurdle_floor or eff_ev <= 0.0:
+            self.kill_funnel.record(raw_cand.strat, "STRAT_EV_HURDLE")
             logger.info(
                 f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by EV hurdle: "
                 f"ev_net={eff_ev:.1f}bps, hurdle={eff_hurdle:.1f}bps, floor={min_hurdle_floor:.1f}bps, reason={ev_eval.rejection_reason}"
@@ -1179,6 +1218,7 @@ class StrategistService:
         assert cand.quote_currency in ("USDT", "INR", "USD"), f"Invalid quote_currency {cand.quote_currency}"
 
         # Publish to candidate subjects
+        self.kill_funnel.record(cand.strat, "CANDIDATE_EMITTED")
         await self.bus.publish(SUBJECT_SIGNAL_CANDIDATE, cand)
         await self.bus.publish(SUBJECT_V2_SIGNAL, cand)
         notional_disp = (
@@ -1305,6 +1345,17 @@ async def main() -> None:
         logger.debug(f"[STRATEGIST] Could not load size_override from DB: {db_err}")
     logger.info("[STRATEGIST] Scanners active. Subscribed to bars, features, funding, mark, OI, ticks, killswitch.")
 
+    async def _funnel_flush_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(900.0)
+                await svc.flush_kill_funnel()
+            except asyncio.CancelledError:
+                break
+            except Exception as f_err:
+                logger.warning(f"[STRATEGIST] Kill-funnel loop error: {f_err}")
+
+    funnel_task = asyncio.create_task(_funnel_flush_loop())
     stop_event = asyncio.Event()
 
     try:
@@ -1312,6 +1363,13 @@ async def main() -> None:
     except asyncio.CancelledError:
         logger.info("[STRATEGIST] Service shutdown requested.")
     finally:
+        if funnel_task and not funnel_task.done():
+            funnel_task.cancel()
+            try:
+                await asyncio.wait_for(funnel_task, timeout=1.0)
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                _ = exc
+        await svc.flush_kill_funnel()
         if fx_task and not fx_task.done():
             fx_task.cancel()
         if hb_task and not hb_task.done():

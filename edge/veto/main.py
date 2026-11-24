@@ -17,7 +17,7 @@ import hashlib
 import sqlite3
 import time
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +59,7 @@ from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.features.indicators import robust_zscore
 from edge.risk.pnl_ledger import PnLLedger
+from edge.store.db import KillFunnelTracker
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
 
@@ -97,6 +98,10 @@ class VetoService:
         self._last_tick_ts: dict[Any, float] = {}
         self._latest_price: dict[Any, float] = {}
         self._latest_funding_ann: dict[Any, float] = {}
+        self._latest_funding_rate: dict[Any, float] = {}
+        self._funding_history: dict[str, deque[float]] = {}
+        self._last_funding_sample_ts: dict[str, float] = {}
+        self.kill_funnel = KillFunnelTracker()
         self._latest_basis_bps: dict[Any, float] = {}
         self._latest_spread_bps: dict[Any, float] = {}
         self._latest_depth_mult: dict[Any, float] = {}
@@ -127,6 +132,20 @@ class VetoService:
         else:
             logger.info("[VETO] News Guard is ENABLED.")
 
+    async def flush_kill_funnel(self) -> int:
+        """Flush buffered kill-funnel counts to SQLite kill_funnel table."""
+        db_path = getattr(self.ledger, "db_path", None)
+        if not isinstance(db_path, (str, Path)):
+            return 0
+        p = Path(db_path)
+        if not p.parent.exists():
+            return 0
+        try:
+            return await self.kill_funnel.flush(p)
+        except Exception as exc:
+            logger.warning(f"[VETO] Kill-funnel flush error: {exc}")
+            return 0
+
     def _query_db_risk_metrics(self, pair: str, cand_dir: str) -> tuple[int, int, bool, float]:
         """Query live SQLite database for active positions and risk limits (P1-4)."""
         db_path = getattr(self.ledger, "db_path", None)
@@ -146,6 +165,8 @@ class VetoService:
         conn = None
         try:
             conn = sqlite3.connect(str(p), timeout=1.0)
+            conn.execute("PRAGMA cache_size=-16000;")
+            conn.execute("PRAGMA mmap_size=0;")
             # 1. Open positions (ACTIVE / PENDING)
             cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING');")
             row = cur.fetchone()
@@ -335,9 +356,18 @@ class VetoService:
             fund = decode(raw_bytes, FundingEvent)
             venue = fund.venue.lower()
             norm = _norm_sym(fund.symbol, venue=venue)
+            now = time.time()
             self._latest_funding_ann[(venue, norm)] = fund.funding_rate_ann
             self._latest_funding_ann[norm] = fund.funding_rate_ann
-            self._last_event_ts = time.time()
+            self._latest_funding_rate[(venue, norm)] = float(fund.funding_rate)
+            self._latest_funding_rate[norm] = float(fund.funding_rate)
+            if norm not in self._funding_history:
+                self._funding_history[norm] = deque(maxlen=500)
+            last_sample = self._last_funding_sample_ts.get(norm, 0.0)
+            if (now - last_sample >= 60.0) or len(self._funding_history[norm]) == 0:
+                self._funding_history[norm].append(float(fund.funding_rate))
+                self._last_funding_sample_ts[norm] = now
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[VETO] Funding decode error: {e}")
 
@@ -442,10 +472,11 @@ class VetoService:
         norm = _norm_sym(candidate.pair, venue=exec_venue)
         base = _extract_base_asset(candidate.pair)
 
-        # 1. IST Dead Zone check (23:00 - 04:00 IST)
+        # 1. IST Dead Zone (23:00 - 04:00 IST) & Weekend UTC trough (Sat-Sun)
         IST = timezone(timedelta(hours=5, minutes=30))
         now_ist = datetime.now(IST)
         is_dead_zone = (now_ist.hour >= 23 or now_ist.hour < 4)
+        is_weekend_utc = datetime.now(UTC).weekday() >= 5
 
         # 2. Macro blackout check & Asset-scoped News Guard (P1-12)
         news_guard_enabled = getattr(self.engine.config.veto, "news_guard_enabled", True)
@@ -468,8 +499,10 @@ class VetoService:
                     dead_agents.append(p)
         agent_heartbeat_dead = len(dead_agents) > 0
 
-        # 4. Open Interest 15m delta Z-score calculation (0.65% std floor per P1-11)
+        # 4. Open Interest 15m delta Z-score + 15m / 1h percentage change
         oi_delta_15m_z = 0.0
+        oi_delta_15m_pct = 0.0
+        oi_delta_1h_pct = 0.0
         hist = self._oi_history.get(norm, [])
         if len(hist) >= 2 and (hist[-1][0] - hist[0][0]) >= 300.0:
             cur_oi = hist[-1][1]
@@ -477,7 +510,8 @@ class VetoService:
             past_samples = [oi for ts, oi in hist if ts <= cutoff_15m]
             ref_oi = past_samples[-1] if past_samples else hist[0][1]
             if ref_oi > 0:
-                pct_15m = ((cur_oi - ref_oi) / ref_oi) * 100.0
+                oi_delta_15m_pct = round((cur_oi - ref_oi) / ref_oi, 6)
+                pct_15m = oi_delta_15m_pct * 100.0
                 pct_15m_hist: list[float] = []
                 j = 0
                 for i in range(len(hist) - 1):
@@ -488,6 +522,23 @@ class VetoService:
                         pct_15m_hist.append(((oi_i - hist[j][1]) / hist[j][1]) * 100.0)
                 rolling_std = float(np.std(pct_15m_hist)) if len(pct_15m_hist) >= 4 else 0.0
                 oi_delta_15m_z = round(pct_15m / max(0.65, rolling_std), 2)
+            if (hist[-1][0] - hist[0][0]) >= 1800.0:
+                cutoff_1h = now - 3600.0
+                past_1h = [oi for ts, oi in hist if ts <= cutoff_1h]
+                ref_1h = past_1h[-1] if past_1h else hist[0][1]
+                if ref_1h > 0:
+                    oi_delta_1h_pct = round((cur_oi - ref_1h) / ref_1h, 6)
+
+        fr_raw = self._latest_funding_rate.get(
+            (exec_venue, norm),
+            self._latest_funding_rate.get(("binance", norm), self._latest_funding_rate.get(norm)),
+        )
+        f_hist = self._funding_history.get(norm)
+        funding_z = (
+            round(float(robust_zscore(fr_raw, np.array(f_hist, dtype=np.float64), eps=1e-5)), 3)
+            if (fr_raw is not None and f_hist is not None and len(f_hist) >= 5)
+            else 0.0
+        )
 
         # 5. Live SQLite context queries (open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk_pct) (P1-4)
         open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk = self._query_db_risk_metrics(candidate.pair, candidate.dir)
@@ -532,12 +583,16 @@ class VetoService:
                 spread_bps=None,
                 depth_mult_05pct=None,
                 ev_net_bps=0.0,
+                funding_z=funding_z,
                 is_dead_zone=is_dead_zone,
+                is_weekend_utc=is_weekend_utc,
                 is_macro_blackout=is_macro_blackout,
                 agent_heartbeat_dead=agent_heartbeat_dead,
                 dead_agents=dead_agents,
                 kill_switch_active=self._kill_switch_active,
                 oi_delta_15m_z=oi_delta_15m_z,
+                oi_delta_15m_pct=oi_delta_15m_pct,
+                oi_delta_1h_pct=oi_delta_1h_pct,
                 open_positions=open_positions,
                 signals_this_week=signals_this_week,
                 opposite_position_exists=opposite_position_exists,
@@ -628,12 +683,16 @@ class VetoService:
                 min_ev_hurdle_bps=candidate.hurdle if candidate.hurdle > 0 else 15.0,
                 mark_index_dislocation_bps=abs(basis_bps) if basis_bps is not None else 0.0,
                 has_structural_adverse_news=adverse_news_active,
+                funding_z=funding_z,
                 is_dead_zone=is_dead_zone,
+                is_weekend_utc=is_weekend_utc,
                 is_macro_blackout=is_macro_blackout,
                 agent_heartbeat_dead=agent_heartbeat_dead,
                 dead_agents=dead_agents,
                 kill_switch_active=self._kill_switch_active,
                 oi_delta_15m_z=oi_delta_15m_z,
+                oi_delta_15m_pct=oi_delta_15m_pct,
+                oi_delta_1h_pct=oi_delta_1h_pct,
                 liq_distance_sl_mult=round(liq_distance_sl_mult, 2),
                 effective_leverage=effective_leverage,
                 adv_participation_ratio=round(adv_ratio, 4),
@@ -669,12 +728,16 @@ class VetoService:
                 min_ev_hurdle_bps=candidate.hurdle if candidate.hurdle > 0 else 15.0,
                 mark_index_dislocation_bps=abs(basis_bps) if basis_bps is not None else 0.0,
                 has_structural_adverse_news=adverse_news_active,
+                funding_z=funding_z,
                 is_dead_zone=is_dead_zone,
+                is_weekend_utc=is_weekend_utc,
                 is_macro_blackout=is_macro_blackout,
                 agent_heartbeat_dead=agent_heartbeat_dead,
                 dead_agents=dead_agents,
                 kill_switch_active=self._kill_switch_active,
                 oi_delta_15m_z=oi_delta_15m_z,
+                oi_delta_15m_pct=oi_delta_15m_pct,
+                oi_delta_1h_pct=oi_delta_1h_pct,
                 liq_distance_sl_mult=round(liq_distance_sl_mult, 2),
                 effective_leverage=effective_leverage,
                 adv_participation_ratio=round(adv_ratio, 4),
@@ -743,11 +806,15 @@ class VetoService:
             min_ev_hurdle_bps=candidate.hurdle if candidate.hurdle > 0 else 15.0,
             mark_index_dislocation_bps=abs(basis_bps) if basis_bps is not None else 0.0,
             has_structural_adverse_news=adverse_news_active,
+            funding_z=funding_z,
             is_dead_zone=is_dead_zone,
+            is_weekend_utc=is_weekend_utc,
             is_macro_blackout=is_macro_blackout,
             agent_heartbeat_dead=agent_heartbeat_dead,
             dead_agents=dead_agents,
             oi_delta_15m_z=oi_delta_15m_z,
+            oi_delta_15m_pct=oi_delta_15m_pct,
+            oi_delta_1h_pct=oi_delta_1h_pct,
             cascade_intensity=cascade_intensity,
             liq_distance_sl_mult=round(liq_distance_sl_mult, 2),
             effective_leverage=effective_leverage,
@@ -778,14 +845,15 @@ class VetoService:
             if len(self._processed_sig_ids) == self._processed_sig_ids.maxlen:
                 self._processed_sig_set = set(self._processed_sig_ids)
 
-            # Normalize seconds-based timestamps to ms (H5 & TTL Wiring)
             if 1_000_000_000 <= cand.ts <= 1_000_000_000_000:
                 import msgspec.structs
                 cand = msgspec.structs.replace(cand, ts=cand.ts * 1000)
 
+            self.kill_funnel.record(cand.strat, "CANDIDATE_RECEIVED")
             logger.info(f"[DEBUG] Veto received candidate: {cand.pair} #{cand.sig_id} ({cand.strat})")
             if self.paused or self._kill_switch_active:
                 logger.warning(f"[VETO] 🛑 Vetoing candidate #{cand.sig_id}: Killswitch active / Service paused.")
+                self.kill_funnel.record(cand.strat, "G18_LOSS_LIMIT_OR_KILLSWITCH_ACTIVE")
                 decision = VetoDecision(
                     sig_id=cand.sig_id,
                     ts=int(time.time() * 1000),
@@ -798,6 +866,7 @@ class VetoService:
                     candidate=cand,
                     veto_reasons=["G18_LOSS_LIMIT_OR_KILLSWITCH_ACTIVE"],
                     veto_hash=hashlib.sha256(f"{cand.sig_id}:KILLSWITCH".encode()).hexdigest(),
+                    cohort="B",
                 )
                 if hasattr(self.ledger, "arecord"):
                     await self.ledger.arecord(decision)
@@ -812,32 +881,41 @@ class VetoService:
             ctx = self._build_context(cand)
             decision = self.engine.evaluate(cand, ctx)
 
-            # Record in SQLite audit ledger via arecord / record
+            if decision.passed:
+                self.kill_funnel.record(cand.strat, decision.action)
+            elif decision.action == "WATCHLIST":
+                self.kill_funnel.record(cand.strat, "WATCHLIST")
+            else:
+                non_score_reasons = [r for r in decision.veto_reasons if "FINAL_SCORE_BELOW_THRESHOLD" not in r]
+                stage_key = non_score_reasons[0] if non_score_reasons else "LOW_SCORE_REJECT"
+                self.kill_funnel.record(cand.strat, stage_key)
+
             if hasattr(self.ledger, "arecord"):
                 await self.ledger.arecord(decision)
             else:
                 self.ledger.record(decision)
 
-            # Publish to JetStream subjects
             await self.bus.publish(SUBJECT_VETO_DECISION, decision)
             await self.bus.publish(SUBJECT_V2_VETO, decision)
 
-            if not decision.passed and decision.conf_final < 0.75:
+            half_thresh = getattr(self.engine.config.veto, "min_confidence_half_size", 0.70)
+            if not decision.passed and decision.conf_final < half_thresh:
                 logger.info(
-                    f"[DEBUG] Soft reject: Candidate #{cand.sig_id} score {decision.conf_final:.2f} < 0.75 threshold (LOW_SCORE_REJECT). "
+                    f"[DEBUG] Soft reject: Candidate #{cand.sig_id} score {decision.conf_final:.2f} < {half_thresh:.2f} threshold. "
                     f"Penalties: {decision.penalties}"
                 )
 
             log_fn = logger.info if decision.passed else logger.warning
             log_fn(
                 f"[VETO] Evaluated {cand.sig_id} ({cand.strat}): "
-                f"action={decision.action} passed={decision.passed} "
-                f"conf={decision.conf_final:.2f} reasons={decision.veto_reasons}"
+                f"action={decision.action} passed={decision.passed} cohort={decision.cohort} "
+                f"conf={decision.conf_final:.2f} mult={decision.size_multiplier} reasons={decision.veto_reasons}"
             )
         except Exception as e:
             logger.error(f"[VETO] Error processing candidate: {e}", exc_info=True)
             if cand is not None:
                 try:
+                    self.kill_funnel.record(cand.strat, f"VETO_EXCEPTION_{type(e).__name__}")
                     now_ms = int(time.time() * 1000)
                     fail_decision = VetoDecision(
                         sig_id=cand.sig_id,
@@ -851,6 +929,7 @@ class VetoService:
                         candidate=cand,
                         veto_reasons=[f"VETO_UNEXPECTED_EVAL_EXCEPTION_{type(e).__name__}"],
                         veto_hash=hashlib.sha256(f"{cand.sig_id}:EXCEPTION:{e}".encode()).hexdigest()[:16],
+                        cohort="B",
                     )
                     if hasattr(self.ledger, "arecord"):
                         res = self.ledger.arecord(fail_decision)
@@ -923,6 +1002,18 @@ async def main() -> None:
 
     hb_task = asyncio.create_task(heartbeat_loop())
 
+    async def kill_funnel_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(900.0)
+                await svc.flush_kill_funnel()
+            except asyncio.CancelledError:
+                break
+            except Exception as f_err:
+                logger.warning(f"[VETO] Kill-funnel flush loop error: {f_err}")
+
+    funnel_task = asyncio.create_task(kill_funnel_loop())
+
     # Subscribe to candidate signal streams
     await bus.subscribe(SUBJECT_SIGNAL_CANDIDATE, svc.on_candidate_msg)
     await bus.subscribe(SUBJECT_V2_SIGNAL, svc.on_candidate_msg)
@@ -946,6 +1037,12 @@ async def main() -> None:
     except asyncio.CancelledError:
         logger.info("[VETO] Service shutdown requested.")
     finally:
+        funnel_task.cancel()
+        try:
+            await asyncio.wait_for(funnel_task, timeout=1.0)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            _ = exc
+        await svc.flush_kill_funnel()
         hb_task.cancel()
         await bus.close()
 

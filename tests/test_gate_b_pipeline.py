@@ -112,16 +112,16 @@ def test_gate_b_t3_halving_and_curator_card():
     decision = engine.evaluate(cand, ctx)
 
     assert decision.passed is True
-    assert decision.action == "FIRE_T3"
-    assert decision.size_multiplier == 0.50
-    assert decision.approved_notional == 10000.0
-    assert decision.approved_risk_pct == 0.005
+    assert decision.action == "FIRE_T2"
+    assert decision.size_multiplier == 0.65
+    assert decision.approved_notional == 13000.0
+    assert decision.approved_risk_pct == 0.0065
 
     curated = curator.curate(decision)
     assert curated.is_valid is True
-    assert "FIRE T3 (50% Defensive Size" in curated.formatted_text
-    assert "10,000.00 USDT notional" in curated.formatted_text
-    assert "0.50%" in curated.formatted_text
+    assert "FIRE T2 (65% Size" in curated.formatted_text
+    assert "13,000.00 USDT notional" in curated.formatted_text
+    assert "0.65%" in curated.formatted_text
     assert "equity" in curated.formatted_text
 
 
