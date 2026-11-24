@@ -498,6 +498,7 @@ async def test_skip_and_close_commands_state_updates(tmp_path):
     assert msg.reply.called
     assert "skipped/cancelled" in msg.reply.call_args[0][0]
     sig_row = await db.get_signal("SIG-ACT-001")
+    assert sig_row is not None
     assert sig_row["state"] == "CANCELLED"
     assert any(a.action == "CANCEL" and a.sig_id == "SIG-ACT-001" for a in published_acks)
 
@@ -507,5 +508,6 @@ async def test_skip_and_close_commands_state_updates(tmp_path):
     assert msg.reply.called
     assert "Emergency Close Executed" in msg.reply.call_args[0][0]
     sig_row_closed = await db.get_signal("SIG-ACT-001")
+    assert sig_row_closed is not None
     assert sig_row_closed["state"] == "CLOSED"
     assert any(a.action == "CLOSE" and a.sig_id == "SIG-ACT-001" for a in published_acks)

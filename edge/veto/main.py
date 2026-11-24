@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import hashlib
+import math
 import sqlite3
 import time
 from collections import deque
@@ -169,8 +170,8 @@ class VetoService:
             conn = sqlite3.connect(str(p), timeout=1.0)
             conn.execute("PRAGMA cache_size=-16000;")
             conn.execute("PRAGMA mmap_size=0;")
-            # 1. Open positions (ACTIVE / PENDING)
-            cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING');")
+            # 1. Open positions (ACTIVE / PENDING / TP1_HIT / TP2_HIT)
+            cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');")
             row = cur.fetchone()
             if row:
                 open_positions = int(row[0])
@@ -188,7 +189,7 @@ class VetoService:
             norm = _norm_sym(pair)
             cur = conn.execute(
                 "SELECT count(*) FROM signals WHERE (pair = ? OR replace(replace(replace(pair, '/', ''), ':', '_'), '-', '_') = ?) "
-                "AND dir = ? AND state IN ('ACTIVE', 'PENDING');",
+                "AND dir = ? AND state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');",
                 (pair, norm, opp_dir),
             )
             row = cur.fetchone()
@@ -197,7 +198,7 @@ class VetoService:
 
             # 4. Cluster aggregate risk pct
             cur = conn.execute(
-                "SELECT coalesce(sum(approved_risk_pct), 0.0) FROM signals WHERE state IN ('ACTIVE', 'PENDING');"
+                "SELECT coalesce(sum(approved_risk_pct), 0.0) FROM signals WHERE state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');"
             )
             row = cur.fetchone()
             if row:
@@ -226,7 +227,7 @@ class VetoService:
             risk_cfg = getattr(self.engine.config, "risk", None)
             base_r = float(getattr(risk_cfg, "base_risk_pct", None) or getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005)
             cur = conn.execute(
-                "SELECT pair, dir, coalesce(approved_risk_pct, ?) FROM signals WHERE state IN ('ACTIVE', 'PENDING');",
+                "SELECT pair, dir, coalesce(approved_risk_pct, ?) FROM signals WHERE state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');",
                 (base_r,),
             )
             return [
@@ -242,7 +243,7 @@ class VetoService:
 
     def _record_btc_price(self, ts: float, price: float) -> None:
         """Sample BTC price at most once per minute into a 240-entry (4h) deque (H5)."""
-        if price <= 0:
+        if not (math.isfinite(price) and price > 0.0):
             return
         if not self._btc_prices or (ts - self._last_btc_sample_ts) >= 60.0:
             self._btc_prices.append((ts, price))
@@ -283,6 +284,8 @@ class VetoService:
     async def on_tick_msg(self, raw_bytes: bytes) -> None:
         try:
             tick = decode(raw_bytes, Tick)
+            if not (math.isfinite(tick.price) and tick.price > 0.0):
+                return
             venue = tick.venue.lower()
             norm = _norm_sym(tick.symbol, venue=venue)
             now = time.time()
@@ -347,11 +350,9 @@ class VetoService:
                     self._latest_depth_mult[(venue, norm)] = dn
                     self._latest_depth_mult[norm] = dn
                 elif "depth_mult_05pct" in data:
-                    dn = float(data["depth_mult_05pct"])
-                    self._latest_depth_notional[(venue, norm)] = dn
-                    self._latest_depth_notional[norm] = dn
-                    self._latest_depth_mult[(venue, norm)] = dn
-                    self._latest_depth_mult[norm] = dn
+                    dm = float(data["depth_mult_05pct"])
+                    self._latest_depth_mult[(venue, norm)] = dm
+                    self._latest_depth_mult[norm] = dm
                 elif "depth_mult" in data:
                     dm = float(data["depth_mult"])
                     self._latest_depth_mult[(venue, norm)] = dm
@@ -666,17 +667,21 @@ class VetoService:
             cand_notional_inr = candidate.notional_inr if candidate.notional_inr > 0 else (1000.0 * usdt_rate)
             cand_notional_usd = cand_notional_inr / usdt_rate
 
-        raw_depth = self._latest_depth_notional.get(
+        notional_depth = self._latest_depth_notional.get(
             (exec_venue, norm),
-            self._latest_depth_notional.get(norm, self._latest_depth_mult.get((exec_venue, norm), self._latest_depth_mult.get(norm)))
+            self._latest_depth_notional.get(norm),
         )
-        if raw_depth is not None:
-            if raw_depth > 100.0:
-                depth_mult = raw_depth / max(1.0, cand_notional_usd)
-            else:
-                depth_mult = raw_depth
+        if notional_depth is not None:
+            depth_mult = notional_depth / max(1.0, cand_notional_usd)
         else:
-            depth_mult = None
+            raw_depth = self._latest_depth_mult.get((exec_venue, norm), self._latest_depth_mult.get(norm))
+            if raw_depth is not None:
+                if raw_depth > 100.0:
+                    depth_mult = raw_depth / max(1.0, cand_notional_usd)
+                else:
+                    depth_mult = raw_depth
+            else:
+                depth_mult = None
 
         # Calculate real candidate geometry metrics with maintenance margin mm=0.005 (P2-16, R39)
         entry_mid = (candidate.entry_lo + candidate.entry_hi) / 2.0

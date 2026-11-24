@@ -159,7 +159,7 @@ async def test_p1_4_market_context_calculations(base_candidate):
 
     ctx = svc._build_context(base_candidate)
     assert ctx.btc_4h_drawdown == pytest.approx(0.10, rel=1e-2)
-    assert ctx.basis_ann_z > 2.0
+    assert ctx.basis_ann_z is not None and ctx.basis_ann_z > 2.0
     assert ctx.is_counter_trend is True  # Candidate is LONG but trend is TREND_DOWN
 
 
@@ -251,7 +251,7 @@ async def test_p1_10_stale_binance_feed_triggers_veto_on_futures(base_candidate)
     svc._last_tick_ts[("binance", norm)] = now - 75.0
 
     ctx = svc._build_context(base_candidate)
-    assert ctx.feed_age_s >= 75.0
+    assert ctx.feed_age_s is not None and ctx.feed_age_s >= 75.0
     decision = engine.evaluate(base_candidate, ctx)
     assert decision.passed is False
     assert any("G19_FEED_STALE" in r for r in decision.veto_reasons)
@@ -310,6 +310,7 @@ async def test_p1_11_oi_delta_std_floor_065():
 
     ctx = svc._build_context(base_cand)
     # 0.20% drift / 0.65 floor = 0.31 z-score (far below 3.0 hard spike)
+    assert ctx.oi_delta_15m_z is not None
     assert ctx.oi_delta_15m_z < 1.0
     assert ctx.oi_delta_15m_z > 0.0
 

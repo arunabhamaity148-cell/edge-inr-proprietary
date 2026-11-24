@@ -290,6 +290,7 @@ class CoinDCXFeed:
                    sum(p * q for p, q in asks if p <= ask_boundary)
 
         now_ms = int(time.time() * 1000)
+        mid_prec = 2 if mid >= 100.0 else (4 if mid >= 1.0 else 6)
         evt = DepthEvent(
             ts=now_ms,
             venue="coindcx",
@@ -298,7 +299,7 @@ class CoinDCXFeed:
             depth_05pct_notional=round(depth_05, 2),
             best_bid=best_bid,
             best_ask=best_ask,
-            mid=round(mid, 2),
+            mid=round(mid, mid_prec),
         )
         if self.on_depth_cb:
             await self.on_depth_cb(evt)
@@ -314,6 +315,11 @@ class CoinDCXFeed:
         params = {"pair": pair}
         try:
             async with session.get(url, params=params) as resp:
+                if resp.status == 429:
+                    retry_after = float(resp.headers.get("Retry-After", 15.0))
+                    self._rate_limited_until = time.time() + retry_after
+                    logger.warning(f"[COINDCX_FEED] REST orderbook rate limited (429). Cooldown: {retry_after:.1f}s.")
+                    return
                 if resp.status == 200:
                     data = await resp.json()
                     if isinstance(data, dict):

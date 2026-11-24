@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from edge.store.db import Database
+    from edge.store.parquet_writer import ParquetDailyWriter
+    from edge.store.ring import Ring
+
 __all__ = ["Database", "ParquetDailyWriter", "Ring"]
 
 

@@ -812,10 +812,11 @@ class StrategistService:
             or self._latest_price.get("usdtinr")
         )
         if not usdt_rate or usdt_rate <= 0:
-            fallback_fx = float(
+            raw_fb = (
                 getattr(getattr(self.config, "risk", None), "default_usdt_inr", None)
                 or getattr(self.config, "default_usdt_inr", 90.0)
             )
+            fallback_fx = float(raw_fb) if (raw_fb and float(raw_fb) > 0.0) else 90.0
             now_ts = time.time()
             if now_ts - self._last_fx_warn_ts > 60.0:
                 logger.warning(
@@ -969,7 +970,11 @@ class StrategistService:
         )
         usdt_rate = self.get_usdt_inr_rate()
 
-        binance_px = self._latest_price.get(f"binance:{norm_sym}", self._latest_price.get("btcusdt", bar.close / usdt_rate))
+        default_binance_fb = bar.close if raw_cand.is_futures else (bar.close / max(1.0, usdt_rate))
+        binance_px = self._latest_price.get(
+            f"binance:{norm_sym}",
+            self._latest_price.get(norm_sym, default_binance_fb),
+        )
         i5_res = evaluate_i5_fiat_premium(
             coindcx_btc_inr=inr_px,
             binance_btc_usdt=binance_px,

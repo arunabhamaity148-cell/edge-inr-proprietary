@@ -178,7 +178,17 @@ class S6ORBScanner:
         risk_cfg: object = None,
     ) -> Candidate | None:
         """Update session OR state on closed 15m bar and emit Limit-Zone Retest Candidate."""
-        if bar.close <= 0.0 or not math.isfinite(bar.close):
+        if (
+            not (
+                math.isfinite(bar.high)
+                and math.isfinite(bar.low)
+                and math.isfinite(bar.close)
+                and math.isfinite(bar.volume)
+            )
+            or bar.close <= 0.0
+            or bar.high < bar.low
+            or bar.volume < 0.0
+        ):
             return None
 
         # Use bar open timestamp so a 08:00-08:15 bar falls inside 08:00-08:30 OR

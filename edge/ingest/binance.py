@@ -143,22 +143,46 @@ class BinanceFeed:
             k = data.get("k", {})
             symbol = str(data.get("s", "BTCUSDT")).upper()
             tf = str(k.get("i", "1m"))
+            k_o = float(k.get("o", 0.0))
+            k_h = float(k.get("h", 0.0))
+            k_l = float(k.get("l", 0.0))
+            k_c = float(k.get("c", 0.0))
+            k_v = float(k.get("v", 0.0))
+            k_q = float(k.get("q", 0.0))
+            k_tbv = float(k.get("V", 0.0) or 0.0)
+            if not (
+                math.isfinite(k_o)
+                and math.isfinite(k_h)
+                and math.isfinite(k_l)
+                and math.isfinite(k_c)
+                and math.isfinite(k_v)
+                and math.isfinite(k_q)
+                and math.isfinite(k_tbv)
+                and k_c > 0.0
+                and k_h >= k_l
+                and k_v >= 0.0
+            ):
+                self._log_rate_limited_warning(
+                    f"kline_nan_{symbol}",
+                    f"[BINANCE_KLINE] Skipping invalid/non-finite kline frame for {symbol} {tf}",
+                )
+                return
             bar = Bar(
                 venue="binance",
                 symbol=symbol,
                 timeframe=tf,
                 open_ts=int(k.get("t", 0)),
                 close_ts=int(k.get("T", 0)),
-                open=float(k.get("o", 0.0)),
-                high=float(k.get("h", 0.0)),
-                low=float(k.get("l", 0.0)),
-                close=float(k.get("c", 0.0)),
-                volume=float(k.get("v", 0.0)),
-                quote_volume=float(k.get("q", 0.0)),
+                open=k_o,
+                high=k_h,
+                low=k_l,
+                close=k_c,
+                volume=k_v,
+                quote_volume=k_q,
                 trades=int(k.get("n", 0)),
                 is_closed=bool(k.get("x", False)),
                 stale=False,  # P1-8: Decoupled from depth sequence gaps
-                taker_buy_vol=float(k.get("V", 0.0) or 0.0),
+                taker_buy_vol=k_tbv,
             )
             if self.on_bar_cb:
                 await self.on_bar_cb(bar)
@@ -187,7 +211,7 @@ class BinanceFeed:
                 try:
                     best_bid = float(bids[0][0])
                     best_ask = float(asks[0][0])
-                    if best_bid > 0 and best_ask > 0:
+                    if math.isfinite(best_bid) and math.isfinite(best_ask) and best_bid > 0 and best_ask >= best_bid:
                         mid = (best_bid + best_ask) / 2.0
                         spread_bps = ((best_ask - best_bid) / mid) * 10000.0
                         bid_boundary = mid * 0.995
@@ -195,6 +219,7 @@ class BinanceFeed:
                         depth_05 = sum(float(p) * float(q) for p, q in bids if float(p) >= bid_boundary) + (
                             sum(float(p) * float(q) for p, q in asks if float(p) <= ask_boundary)
                         )
+                        mid_prec = 2 if mid >= 100.0 else (4 if mid >= 1.0 else 6)
                         depth_evt = DepthEvent(
                             ts=ts,
                             venue="binance",
@@ -203,7 +228,7 @@ class BinanceFeed:
                             depth_05pct_notional=round(depth_05, 2),
                             best_bid=best_bid,
                             best_ask=best_ask,
-                            mid=round(mid, 2),
+                            mid=round(mid, mid_prec),
                         )
                         await self.on_depth_cb(depth_evt)
                 except Exception as depth_err:

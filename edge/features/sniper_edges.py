@@ -24,7 +24,10 @@ Zero pandas. Pure NumPy & float32. Strict zero-division safety.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+logger = logging.getLogger("edge.features.sniper_edges")
 
 # =====================================================================
 # Phase 3: Alpha Wave 1 (Core Edges)
@@ -268,13 +271,14 @@ def construct_i13_targets(
         try:
             from edge.common.instruments import InstrumentRegistry
 
-            inst = InstrumentRegistry.get(symbol)
+            inst = InstrumentRegistry.resolve(symbol)
             if inst and inst.tick_size > 0:
                 tick_sz = inst.tick_size
-                if inst.price_precision > 0:
-                    _px_prec = max(_px_prec, inst.price_precision)
-        except Exception:
-            pass
+                tick_str = f"{inst.tick_size:.10f}".rstrip("0")
+                if "." in tick_str:
+                    _px_prec = max(_px_prec, len(tick_str.split(".", 1)[1]))
+        except Exception as exc:
+            logger.warning("construct_i13_targets tick_size resolve failed for %s: %s", symbol, exc)
 
     def _round_px(px: float) -> float:
         if tick_sz is not None and tick_sz > 0:

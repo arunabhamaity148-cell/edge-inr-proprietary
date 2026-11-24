@@ -45,18 +45,26 @@ class FuturesEVResult:
 
 DEFAULT_TIER_FLOORS_BPS: dict[str, float] = {
     "BTC": 65.0,
+    "XAU": 65.0,
     "ETH": 75.0,
+    "BNB": 75.0,
     "SOL": 100.0,
     "XRP": 100.0,
     "DOGE": 100.0,
+    "LTC": 100.0,
+    "BCH": 100.0,
+    "AVAX": 100.0,
+    "NEAR": 100.0,
     "LINK": 120.0,
     "ADA": 120.0,
+    "UNI": 120.0,
+    "AAVE": 120.0,
     "T1_ALT": 100.0,
     "T2_ALT": 120.0,
 }
 
-_T1_ALTS: frozenset[str] = frozenset({"SOL", "XRP", "DOGE"})
-_T2_ALTS: frozenset[str] = frozenset({"LINK", "ADA"})
+_T1_ALTS: frozenset[str] = frozenset({"SOL", "XRP", "DOGE", "LTC", "BCH", "AVAX", "NEAR"})
+_T2_ALTS: frozenset[str] = frozenset({"LINK", "ADA", "UNI", "AAVE"})
 
 
 def resolve_tier_floor_pct(

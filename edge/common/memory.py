@@ -152,8 +152,8 @@ class MemoryManager:
             kb = get_rss_kb()
             if kb > 0:
                 return round(kb / 1024.0, 2)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("get_rss_kb_fallback", error=str(exc))
 
         try:
             if sys.platform == "win32":

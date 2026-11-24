@@ -1013,6 +1013,8 @@ class TelegramBridge:
                     target_num = "1"
                     px = float(parts[0].replace(",", ""))
 
+                if not math.isfinite(px) or px <= 0:
+                    raise ValueError("non-finite or non-positive price")
                 now_ms = int(time.time() * 1000)
                 direction, _pair, _venue = await _resolve_sig_info(sig_id)
                 exit_side = "BUY" if direction == "SHORT" else "SELL"
@@ -1320,8 +1322,8 @@ class TelegramBridge:
                 for a in aliases:
                     ua = a.upper()
                     if ua in combined:
-                        if ua in ("ETH", "SOL", "ADA"):
-                            if re.search(rf'(^|[^A-Z]){ua}([^A-Z]|$)', combined):
+                        if ua.isalpha() and len(ua) <= 6:
+                            if re.search(rf'(^|[^A-Z]){re.escape(ua)}([^A-Z]|$)', combined):
                                 return True
                         else:
                             return True
@@ -1437,6 +1439,9 @@ class TelegramBridge:
                     px_f = float(px.replace(",", ""))
                 except ValueError:
                     px_f = 0.0
+                if not math.isfinite(px_f) or px_f <= 0.0:
+                    await call.answer("⚠️ Invalid fill price.", show_alert=True)
+                    return
 
                 fill_qty, _sig_exists = await _resolve_sig_qty(sig_id, px_f)
                 direction, pair, venue = await _resolve_sig_info(sig_id)

@@ -152,6 +152,14 @@ def compute_adx_pure(
         prev_hi = float(highs[i - 1])
         prev_lo = float(lows[i - 1])
         prev_c = float(closes[i - 1])
+        if not (
+            math.isfinite(hi)
+            and math.isfinite(lo)
+            and math.isfinite(prev_hi)
+            and math.isfinite(prev_lo)
+            and math.isfinite(prev_c)
+        ):
+            return 20.0
 
         tr = max(hi - lo, abs(hi - prev_c), abs(lo - prev_c))
         up_move = hi - prev_hi
