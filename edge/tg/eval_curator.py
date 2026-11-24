@@ -87,7 +87,13 @@ class EvalCurator:
 
         return True, "Valid"
 
-    def build_inline_keyboard(self, sig_id: str, entry_price: float) -> InlineKeyboardMarkup:
+    def build_inline_keyboard(
+        self,
+        sig_id: str,
+        entry_price: float,
+        *,
+        limit_zone_mode: bool = False,
+    ) -> InlineKeyboardMarkup:
         """Create interactive Telegram action buttons for human operator (callback_data < 64 bytes)."""
         formatted_px = format_price(entry_price, include_commas=False)
         cb_fill = f"act:fill:{sig_id}:{formatted_px}"
@@ -100,9 +106,10 @@ class EvalCurator:
         if len(cb_close.encode("utf-8")) > 64:
             cb_close = f"act:close:{sig_id[:16]}"
 
+        fill_label = "✅ ACK / FILL" if limit_zone_mode else "✅ Fill @ Mid"
         buttons = [
             [
-                InlineKeyboardButton(text="✅ Fill @ Mid", callback_data=cb_fill),
+                InlineKeyboardButton(text=fill_label, callback_data=cb_fill),
                 InlineKeyboardButton(text="❌ Skip", callback_data=cb_skip),
             ],
             [
@@ -160,6 +167,10 @@ class EvalCurator:
             strat_badge = "🎯 S3-COIL"
         elif "S4" in strat_upper:
             strat_badge = "🎯 S4-POSN"
+        elif "S5" in strat_upper:
+            strat_badge = "🎯 S5-VWAP"
+        elif "S6" in strat_upper:
+            strat_badge = "🎯 S6-ORB"
         else:
             strat_badge = f"🎯 {html.escape(c.strat)}"
 
@@ -263,6 +274,14 @@ class EvalCurator:
         entry_lo_str = format_price(c.entry_lo)
         entry_hi_str = format_price(c.entry_hi)
         entry_mid_str = format_price(entry_mid)
+        atr_15_val = float(getattr(c, "atr_15", 0.0) or 0.0)
+        max_chase_val = float(getattr(c, "max_chase_px", 0.0) or 0.0)
+        if max_chase_val <= 0.0 and entry_mid > 0.0:
+            if atr_15_val > 0.0:
+                max_chase_val = (entry_mid + 0.25 * atr_15_val) if is_long else max(1e-8, entry_mid - 0.25 * atr_15_val)
+            else:
+                max_chase_val = (c.entry_hi * 1.0025) if is_long else max(1e-8, c.entry_lo * 0.9975)
+        max_chase_str = format_price(max_chase_val)
         sl_str = format_price(c.sl)
         tp1_str = format_price(tp1)
         tp2_str = format_price(tp2)
@@ -288,7 +307,8 @@ class EvalCurator:
             f"━━━━━━━━━━━━━━━━━━━━━\n"
             f"{dir_emoji} · {tier_badge} | <b>{safe_pair}</b> | <code>{strat_badge}</code> | <b>{venue_str}</b> | <code>#{safe_sig_id}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📍 <b>Entry:</b> <code>${entry_lo_str}</code> – <code>${entry_hi_str}</code> (Mid: <code>${entry_mid_str}</code>)\n"
+            f"📍 <b>Entry:</b> <code>${entry_lo_str}</code> – <code>${entry_hi_str}</code> (Post-Only Limit Zone · Mid: <code>${entry_mid_str}</code>)\n"
+            f"🚫 <b>Max Chase Ceiling:</b> <code>${max_chase_str}</code> (&lt;= 0.25 ATR15 · Card TTL: <code>{c.ttl_s}s</code>)\n"
             f"🛑 <b>SL:</b> <code>${sl_str}</code> (<code>{sl_pct:+.2f}% / -1.0R</code>)\n"
             f"{tp_block}\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
@@ -301,11 +321,15 @@ class EvalCurator:
             f"⚠️ <b>Invalidation:</b> <i>{safe_inval}</i>\n"
             f"⏳ <b>Signal Expiry:</b> <code>{ttl_min}m (Auto-stale)</code> | 🧠 <b>Edge:</b> <i>{safe_reason}</i> | {regime_badge}\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💡 <b>Action:</b> Tap button below or type <code>/fill {safe_sig_id} {entry_mid_plain}</code>\n"
+            f"💡 <b>Action:</b> Tap [ACK / FILL] or type <code>/fill {safe_sig_id} {entry_mid_plain}</code>\n"
             f"✍️ <i>Arun — The Crypto Researcher</i>"
         )
 
-        keyboard = self.build_inline_keyboard(c.sig_id, entry_mid)
+        keyboard = self.build_inline_keyboard(
+            c.sig_id,
+            entry_mid,
+            limit_zone_mode=(float(getattr(c, "max_chase_px", 0.0) or 0.0) > 0.0),
+        )
         return CuratedSignal(
             is_valid=True,
             validation_error="",

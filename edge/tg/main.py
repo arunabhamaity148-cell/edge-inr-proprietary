@@ -13,7 +13,7 @@ except (ImportError, RuntimeError, AttributeError) as exc:
 import time
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import PASSING_VETO_ACTIONS, Heartbeat, TrackerEvent, VetoDecision, decode
+from edge.bus.schemas import PASSING_VETO_ACTIONS, Heartbeat, MarkPriceEvent, Tick, TrackerEvent, VetoDecision, decode
 from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_TRACKER_EVENT, SUBJECT_VETO_DECISION
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
@@ -104,9 +104,25 @@ async def main() -> None:
         except Exception as e:
             logger.error(f"[TG_BRIDGE] Error handling tracker event: {e}", exc_info=True)
 
+    async def on_tick_msg(raw_bytes: bytes) -> None:
+        try:
+            tick = decode(raw_bytes, Tick)
+            bridge.record_market_price(tick.symbol, tick.price, venue=tick.venue)
+        except Exception as exc:
+            logger.debug(f"[TG_BRIDGE] Tick decode error: {exc}")
+
+    async def on_mark_msg(raw_bytes: bytes) -> None:
+        try:
+            mark = decode(raw_bytes, MarkPriceEvent)
+            bridge.record_market_price(mark.symbol, mark.mark_price, venue=mark.venue)
+        except Exception as exc:
+            logger.debug(f"[TG_BRIDGE] Mark decode error: {exc}")
+
     await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
     await bus.subscribe(SUBJECT_TRACKER_EVENT, on_tracker_event_msg)
     await bus.subscribe(SUBJECT_HEALTH_BEAT, bridge.on_heartbeat_msg)
+    await bus.subscribe("v2.tick.>", on_tick_msg)
+    await bus.subscribe("v2.mark.>", on_mark_msg)
 
     # Shutdown coordination event
     stop_event = asyncio.Event()

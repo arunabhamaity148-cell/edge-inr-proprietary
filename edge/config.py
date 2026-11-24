@@ -99,6 +99,14 @@ class RiskLimitsConfig:
             "DOGE": 100.0,
             "LINK": 120.0,
             "ADA": 120.0,
+            "XAU": 65.0,
+            "BNB": 75.0,
+            "LTC": 100.0,
+            "BCH": 100.0,
+            "AVAX": 100.0,
+            "NEAR": 100.0,
+            "UNI": 120.0,
+            "AAVE": 120.0,
         }
     )
     hurdle_fallback_pct: float = 0.010  # 100 bps fallback for unknown tier
@@ -129,6 +137,10 @@ class VetoConfig:
     oi_drop_1h_hard_pct: float = 0.20  # Catastrophic 1h OI flush (>20% drop)
     oi_drop_soft_pct: float = 0.04  # Moderate 15m OI collapse soft degrader threshold (4%+)
     btc_dd_4h_hard: float = 0.10  # 10% drawdown from 20d high hard veto
+    max_cluster_positions: int = 2
+    max_c2_same_dir: int = 1
+    max_same_dir_crypto: int = 3
+    max_net_btc_beta_mult: float = 2.5
     premium_z_stress: float = 3.2  # Basis stress veto (rail breakdown)
     usdt_inr_prem_stress: float = 0.02  # 2% USDT/INR premium stress
     macro_blackout_min: int = 20  # +/- 20 min around Tier-1 prints
@@ -142,6 +154,7 @@ class TelegramConfig:
     bot_token: str = ""
     chat_id: str = ""
     admin_chat_ids: list[str] = field(default_factory=list)
+    post_close_delay_sec: int = 15
 
 
 @dataclass(frozen=True)
@@ -149,6 +162,14 @@ class SystemResourceConfig:
     memory_high_mb: int = 240  # Soft limit (Blueprint §5.2)
     memory_max_mb: int = 320  # Hard cgroup limit (Blueprint §5.2)
     memory_kill_ratio: float = 0.85  # Restart at 85% of MemoryMax (Blueprint §1.4)
+
+@dataclass(frozen=True)
+class ConfluenceConfig:
+    ewma_window: int = 100
+    anchor_t1_z: float = 1.2
+    anchor_t2_z: float = 1.0
+    logistic_k: float = 1.8
+    logistic_mid: float = 0.35
 
 
 @dataclass(frozen=True)
@@ -162,6 +183,7 @@ class EdgeConfig:
     coindcx: CoinDCXConfig = field(default_factory=CoinDCXConfig)
     risk: RiskLimitsConfig = field(default_factory=RiskLimitsConfig)
     veto: VetoConfig = field(default_factory=VetoConfig)
+    confluence: ConfluenceConfig = field(default_factory=ConfluenceConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     resources: SystemResourceConfig = field(default_factory=SystemResourceConfig)
     default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
@@ -360,6 +382,14 @@ def validate_config(config: EdgeConfig) -> None:
         )
     if not (0.0 < veto.oi_drop_1h_hard_pct <= 1.0):
         raise ConfigValidationError(f"oi_drop_1h_hard_pct ({veto.oi_drop_1h_hard_pct}) must be in (0, 1.0]")
+    if veto.max_cluster_positions < 1 or veto.max_c2_same_dir < 1 or veto.max_same_dir_crypto < 1:
+        raise ConfigValidationError("Cluster and directional position caps must be >= 1")
+    if veto.max_net_btc_beta_mult <= 0.0:
+        raise ConfigValidationError("max_net_btc_beta_mult must be > 0")
+    if config.telegram.post_close_delay_sec < 0:
+        raise ConfigValidationError("telegram.post_close_delay_sec must be >= 0")
+    if config.confluence.ewma_window < 10 or not (0.0 < config.confluence.anchor_t2_z <= config.confluence.anchor_t1_z):
+        raise ConfigValidationError("confluence config invalid")
 
     # Resource validation
     res = config.resources

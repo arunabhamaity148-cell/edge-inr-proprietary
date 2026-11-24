@@ -29,6 +29,14 @@ binance:
     - "DOGE/USDT:USDT"
     - "LINK/USDT:USDT"
     - "ADA/USDT:USDT"
+    - "XAU/USDT:USDT"
+    - "BNB/USDT:USDT"
+    - "UNI/USDT:USDT"
+    - "AAVE/USDT:USDT"
+    - "LTC/USDT:USDT"
+    - "BCH/USDT:USDT"
+    - "AVAX/USDT:USDT"
+    - "NEAR/USDT:USDT"
   timeframes:
     - "1m"
     - "5m"
@@ -68,11 +76,19 @@ risk:
   hurdle_tier_floors_bps:
     BTC: 65.0
     ETH: 75.0
+    XAU: 65.0
+    BNB: 75.0
     SOL: 100.0
     XRP: 100.0
     DOGE: 100.0
+    LTC: 100.0
+    BCH: 100.0
+    AVAX: 100.0
+    NEAR: 100.0
     LINK: 120.0
     ADA: 120.0
+    UNI: 120.0
+    AAVE: 120.0
   hurdle_fallback_pct: 0.010
   min_expected_move_pct: 0.015 # Legacy static fallback
   max_adv_fraction: 0.05
@@ -99,17 +115,29 @@ veto:
   oi_drop_1h_hard_pct: 0.20
   oi_drop_soft_pct: 0.04
   btc_dd_4h_hard: 0.10
+  max_cluster_positions: 2
+  max_c2_same_dir: 1
+  max_same_dir_crypto: 3
+  max_net_btc_beta_mult: 2.5
   premium_z_stress: 3.2
   usdt_inr_prem_stress: 0.02
   macro_blackout_min: 20
   dead_zone_start_ist: "23:00"
   dead_zone_end_ist: "04:00"
 
+confluence:
+  ewma_window: 100
+  anchor_t1_z: 1.2
+  anchor_t2_z: 1.0
+  logistic_k: 1.8
+  logistic_mid: 0.35
+
 telegram:
   enabled: true
   bot_token: ""
   chat_id: ""
   admin_chat_ids: []
+  post_close_delay_sec: 15
 
 resources:
   memory_high_mb: 240

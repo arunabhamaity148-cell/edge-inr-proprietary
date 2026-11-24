@@ -52,6 +52,7 @@ class Bar(msgspec.Struct, frozen=True):
     is_closed: bool = True
     stale: bool = False  # Stale data mask (Blueprint §1.5, never interpolate)
     version: str = SCHEMA_VERSION
+    taker_buy_vol: float = 0.0  # Taker buy base asset volume for imbalance
 
 
 class FundingEvent(msgspec.Struct, frozen=True):
@@ -192,18 +193,18 @@ class Candidate(msgspec.Struct, frozen=True):
     venue: str  # "coindcx"
     pair: str  # "BTC/INR", "ETH/INR"
     dir: str  # "LONG" | "SHORT"
-    strat: str  # "S1-BASIS" | "S2-SWEEP" | "S3-COIL" | "S4-POSN"
+    strat: str  # "S1-BASIS" | "S2-SWEEP" | "S3-COIL" | "S4-POSN" | "S5-VWAP" | "S6-ORB"
     ver: str  # Strategy version, e.g. "3.1"
     entry_lo: float  # Limit entry zone lower bound
     entry_hi: float  # Limit entry zone upper bound
     sl: float  # Initial hard stop loss
     tp: list[float]  # [tp1, tp2, tp3] target prices
     tp_pct: list[float]  # [0.5, 0.3, 0.2] size allocation per target
-    risk_pct: float  # Proposed risk % of equity (e.g. 0.01)
-    notional_inr: float  # Proposed INR notional size
+    risk_pct: float  # Proposed risk % of equity (e.g. 0.005)
+    notional_inr: float  # Proposed INR/USDT notional size
     conf_raw: float  # C_raw composite score before isotonic calibration
     sub_scores: SubScores  # Individual component sub-scores
-    ttl_s: int  # Signal time-to-live seconds (300s @15m, 900s @1h)
+    ttl_s: int  # Signal time-to-live seconds
     max_hold_h: int  # Maximum holding time before time-stop exit
     reason: str  # Rationale summary
     is_futures: bool  # Required: True for perpetual/futures, False for spot
@@ -217,6 +218,8 @@ class Candidate(msgspec.Struct, frozen=True):
     settle_currency: str = "USDT"
     contract_type: str = "perpetual"
     version: str = SCHEMA_VERSION
+    atr_15: float = 0.0  # 15m ATR for max-chase ceiling calculation
+    max_chase_px: float = 0.0  # Hard max-chase ceiling price
 
 
 class VetoDecision(msgspec.Struct, frozen=True):

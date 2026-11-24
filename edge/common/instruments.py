@@ -229,6 +229,23 @@ _INSTRUMENTS: Final[list[Instrument]] = [
         funding_interval_h=8,
         is_futures=True,
     ),
+    # Phase 2 Expansion: Binance & CoinDCX 8 Additional Perpetuals (XAU, BNB, UNI, AAVE, LTC, BCH, AVAX, NEAR)
+    Instrument("XAU_USDT", "binance", "XAUUSDT", "XAU/USDT:USDT", "XAU", "USDT", "USDT", "perpetual", 0.01, 0.001, 8, True),
+    Instrument("BNB_USDT", "binance", "BNBUSDT", "BNB/USDT:USDT", "BNB", "USDT", "USDT", "perpetual", 0.01, 0.01, 8, True),
+    Instrument("UNI_USDT", "binance", "UNIUSDT", "UNI/USDT:USDT", "UNI", "USDT", "USDT", "perpetual", 0.001, 0.1, 8, True),
+    Instrument("AAVE_USDT", "binance", "AAVEUSDT", "AAVE/USDT:USDT", "AAVE", "USDT", "USDT", "perpetual", 0.01, 0.01, 8, True),
+    Instrument("LTC_USDT", "binance", "LTCUSDT", "LTC/USDT:USDT", "LTC", "USDT", "USDT", "perpetual", 0.01, 0.001, 8, True),
+    Instrument("BCH_USDT", "binance", "BCHUSDT", "BCH/USDT:USDT", "BCH", "USDT", "USDT", "perpetual", 0.01, 0.001, 8, True),
+    Instrument("AVAX_USDT", "binance", "AVAXUSDT", "AVAX/USDT:USDT", "AVAX", "USDT", "USDT", "perpetual", 0.001, 0.1, 8, True),
+    Instrument("NEAR_USDT", "binance", "NEARUSDT", "NEAR/USDT:USDT", "NEAR", "USDT", "USDT", "perpetual", 0.001, 1.0, 8, True),
+    Instrument("XAU_USDT", "coindcx", "B-XAU_USDT", "XAU/USDT:USDT", "XAU", "USDT", "USDT", "perpetual", 0.01, 0.001, 8, True),
+    Instrument("BNB_USDT", "coindcx", "B-BNB_USDT", "BNB/USDT:USDT", "BNB", "USDT", "USDT", "perpetual", 0.01, 0.01, 8, True),
+    Instrument("UNI_USDT", "coindcx", "B-UNI_USDT", "UNI/USDT:USDT", "UNI", "USDT", "USDT", "perpetual", 0.001, 0.1, 8, True),
+    Instrument("AAVE_USDT", "coindcx", "B-AAVE_USDT", "AAVE/USDT:USDT", "AAVE", "USDT", "USDT", "perpetual", 0.01, 0.01, 8, True),
+    Instrument("LTC_USDT", "coindcx", "B-LTC_USDT", "LTC/USDT:USDT", "LTC", "USDT", "USDT", "perpetual", 0.01, 0.001, 8, True),
+    Instrument("BCH_USDT", "coindcx", "B-BCH_USDT", "BCH/USDT:USDT", "BCH", "USDT", "USDT", "perpetual", 0.01, 0.001, 8, True),
+    Instrument("AVAX_USDT", "coindcx", "B-AVAX_USDT", "AVAX/USDT:USDT", "AVAX", "USDT", "USDT", "perpetual", 0.001, 0.1, 8, True),
+    Instrument("NEAR_USDT", "coindcx", "B-NEAR_USDT", "NEAR/USDT:USDT", "NEAR", "USDT", "USDT", "perpetual", 0.001, 1.0, 8, True),
     # CoinDCX INR Spot & FX Reference
     Instrument(
         canonical_id="USDT_INR",

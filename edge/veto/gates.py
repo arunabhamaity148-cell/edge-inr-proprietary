@@ -44,6 +44,7 @@ from typing import Any
 from edge.bus.schemas import Candidate, VetoDecision
 from edge.config import EdgeConfig
 from edge.scoring.calibration import CompositeScorer
+from edge.veto.risk_caps import evaluate_portfolio_caps
 
 logger = logging.getLogger("edge.veto.gates")
 
@@ -119,6 +120,10 @@ class GateContext:
     calibration_drift_pct: float = 0.0  # If > 10% triggers S4
     consecutive_losses: int = 0  # If >= 3 triggers S5
     is_probationary_instrument: bool = False  # Triggers S6
+
+    # Phase 2 Portfolio Cluster & Net BTC-Beta Risk Caps
+    open_position_risks: list[Any] = field(default_factory=list)
+    beta_tracker: Any = None
 
     @classmethod
     def create_valid(cls, **kwargs: Any) -> GateContext:
@@ -526,11 +531,32 @@ class VetoEngine:
             penalties["G04_BTC_DRAWDOWN_EXTREME"] = 1.0
             reasons.append(f"G04_BTC_4H_DRAWDOWN_{ctx.btc_4h_drawdown*100:.1f}PCT_GE_10PCT")
 
-        # Max concurrent positions
+        # Max concurrent positions & Phase 2 Cluster / Net BTC-Beta Risk Caps
         max_positions = getattr(getattr(self.config, "risk", None), "max_concurrent_positions", 2) or 2
         if ctx.open_positions is not None and ctx.open_positions >= max_positions:
             penalties["G08_MAX_POSITIONS_REACHED"] = 1.0
             reasons.append(f"G08_MAX_{max_positions}_CONCURRENT_POSITIONS_{ctx.open_positions}")
+
+        if ctx.open_position_risks or ctx.beta_tracker is not None:
+            base_r = float(getattr(getattr(self.config, "risk", None), "base_risk_pct", 0.005) or 0.005)
+            cand_risk = float(candidate.risk_pct or base_r)
+            veto_cfg = getattr(self.config, "veto", None)
+            cap_breaches = evaluate_portfolio_caps(
+                cand_pair=candidate.pair,
+                cand_dir=direction,
+                cand_risk_pct=cand_risk,
+                open_positions=ctx.open_position_risks,
+                beta_tracker=ctx.beta_tracker,
+                base_risk_pct=base_r,
+                max_total_positions=max_positions,
+                max_cluster_positions=int(getattr(veto_cfg, "max_cluster_positions", 2) or 2),
+                max_c2_same_dir=int(getattr(veto_cfg, "max_c2_same_dir", 1) or 1),
+                max_same_dir_crypto=int(getattr(veto_cfg, "max_same_dir_crypto", 3) or 3),
+                max_net_btc_beta_mult=float(getattr(veto_cfg, "max_net_btc_beta_mult", 2.5) or 2.5),
+            )
+            for code, msg in cap_breaches:
+                penalties[code] = 1.0
+                reasons.append(msg)
 
         # Weekly signal quota
         max_signals = getattr(getattr(self.config, "risk", None), "max_signals_per_week", 8) or 8

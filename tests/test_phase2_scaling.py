@@ -1,0 +1,730 @@
+"""Phase 2 Verification Suite: Soft-Confluence S1-S4, 15-Pair Expansion, Cluster/Beta Caps, S5/S6 & Audit."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import numpy as np
+import pytest
+
+from edge.bus.schemas import Bar, Candidate, SubScores, VetoDecision
+from edge.config import EdgeConfig, TelegramConfig, load_config
+from edge.features.regime import RegimeState
+from edge.ingest.binance import BinanceFeed
+from edge.store.db import Database, init_db
+from edge.strategies.confluence import CoreAnchoredConfluence, EWMAStandardizer, compute_adx_pure
+from edge.strategies.s1_basis import BasisSnapScanner
+from edge.strategies.s2_sweep import SweepFailScanner
+from edge.strategies.s3_coil import CoilReleaseScanner
+from edge.strategies.s4_positioning import PositioningFadeScanner
+from edge.strategies.s5_vwap import S5VWAPScanner
+from edge.strategies.s6_orb import S6ORBScanner
+from edge.tg.bot import TelegramBridge
+from edge.tg.eval_curator import EvalCurator
+from edge.veto.gates import GateContext, VetoEngine
+from edge.veto.risk_caps import EWMABetaTracker, OpenPositionRisk, evaluate_portfolio_caps, get_cluster_id
+
+
+def _make_bar(
+    *,
+    open_ts_ms: int,
+    close_ts_ms: int,
+    open_px: float,
+    high_px: float,
+    low_px: float,
+    close_px: float,
+    volume: float = 100.0,
+    taker_buy_vol: float = 50.0,
+    sym: str = "BTCUSDT",
+    tf: str = "15m",
+) -> Bar:
+    return Bar(
+        venue="binance",
+        symbol=sym,
+        timeframe=tf,
+        open_ts=open_ts_ms,
+        close_ts=close_ts_ms,
+        open=open_px,
+        high=high_px,
+        low=low_px,
+        close=close_px,
+        volume=volume,
+        trades=100,
+        taker_buy_vol=taker_buy_vol,
+    )
+
+
+# ---------------------------------------------------------------------------
+# DELIVERABLE 1: Core-Anchored Soft-Confluence & MTF Alignment
+# ---------------------------------------------------------------------------
+
+
+def test_ewma_standardizer_and_core_anchored_confluence() -> None:
+    stdzr = EWMAStandardizer(window=20, sigma_min=1e-4)
+    for idx in range(30):
+        z = stdzr.update(100.0 + (idx % 3))
+        assert -1.0 <= z <= 3.0
+
+    # Extreme outlier clipped strictly to +3.0, non-finite safe
+    assert stdzr.zscore(1e6, directional_sign=1.0) == 3.0
+    assert stdzr.zscore(1e6, directional_sign=-1.0) == -1.0
+    assert stdzr.update(float("nan")) == 0.0
+
+    scorer = CoreAnchoredConfluence(anchor_t1_z=1.2, anchor_t2_z=1.0, logistic_k=1.8, logistic_mid=0.35)
+    # Missing Core Anchor -> REJECT regardless of supporting features
+    ok_rej, conf_rej, tier_rej = scorer.evaluate(0.95, [(0.6, 3.0), (0.4, 3.0)])
+    assert not ok_rej and conf_rej == 0.0 and tier_rej == "REJECT"
+
+    # T2 Core Anchor (>= 1.0, < 1.2)
+    ok_t2, conf_t2, tier_t2 = scorer.evaluate(1.05, [(0.5, 1.05), (0.5, 0.8)])
+    assert ok_t2 and tier_t2 == "T2" and 0.5 < conf_t2 <= 0.95
+
+    # T1 Core Anchor (>= 1.2)
+    ok_t1, conf_t1, tier_t1 = scorer.evaluate(1.8, [(0.5, 1.8), (0.5, 1.5)])
+    assert ok_t1 and tier_t1 == "T1" and conf_t1 > conf_t2
+
+
+def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
+    # S1: Basis Snap (1h trigger, CoinDCX discount relative to Binance fair value)
+    s1 = BasisSnapScanner()
+    prem_hist = np.array([0.0022, -0.0022, 0.0010, -0.0010, 0.0018, -0.0018, 0.0005] * 4, dtype=np.float64)
+    h_1h = np.array([60500.0] * 20, dtype=np.float64)
+    l_1h = np.array([59500.0] * 20, dtype=np.float64)
+    c_1h = np.array([60000.0] * 20, dtype=np.float64)
+    reg_chop = RegimeState("CHOP", "VOL_MED", 60000.0, 60000.0, 0.0, 0.5)
+    cand_s1 = s1.evaluate(
+        pair="B-BTC_USDT",
+        coindcx_mid=59750.0,  # ~ -41.7 bps discount (~ -2.1 sigma) -> LONG snap
+        binance_mid=60000.0,
+        usdt_inr_mid=1.0,
+        premium_history=prem_hist,
+        highs_1h=h_1h,
+        lows_1h=l_1h,
+        closes_1h=c_1h,
+        regime=reg_chop,
+    )
+    assert cand_s1 is not None
+    assert cand_s1.dir == "LONG"
+    assert cand_s1.tier in ("T1", "T2")
+
+    # S2: Sweep Fail (15m liquidity sweep rejection + displacement FVG + 1h MTF context)
+    s2 = SweepFailScanner()
+    base = np.full(32, 100.0, dtype=np.float64)
+    opens_15 = base.copy()
+    closes_15 = base + 0.1
+    highs_15 = base + 0.5
+    lows_15 = base - 0.5
+    vols_15 = np.full(32, 100.0, dtype=np.float64)
+    # Bar [-3]: prior swing reference; Bar [-2]: sharp long lower wick sweep; Bar [-1]: bullish displacement leaving FVG
+    lows_15[-10] = 98.5
+    highs_15[-3] = 99.6
+    lows_15[-3] = 98.8
+    opens_15[-2] = 99.1
+    closes_15[-2] = 99.5
+    highs_15[-2] = 99.6
+    lows_15[-2] = 96.0  # Deep sweep wick (< swing_low) closing back inside body
+    opens_15[-1] = 99.6
+    closes_15[-1] = 101.6  # Strong displacement close > sweep_high
+    highs_15[-1] = 101.7
+    lows_15[-1] = 99.9  # Gap vs highs_15[-3] (99.6 < 99.9 -> bullish FVG!)
+    vols_15[-2] = 180.0
+    vols_15[-1] = 260.0
+    reg_up = RegimeState("TREND_UP", "VOL_MED", 100.5, 99.0, 0.002, 0.55)
+    cand_s2 = s2.evaluate(
+        pair="SOL_USDT",
+        highs_15m=highs_15,
+        lows_15m=lows_15,
+        opens_15m=opens_15,
+        closes_15m=closes_15,
+        volumes_15m=vols_15,
+        regime=reg_up,
+        funding_z=-1.0,
+        regime_1h=reg_up,
+    )
+    assert cand_s2 is not None
+    assert cand_s2.dir == "LONG"
+
+    # S3: Coil Release (15m breakout after tight BB coil with 1h alignment)
+    s3 = CoilReleaseScanner()
+    # Start with wide volatility then compress tightly for the last 22 bars before breakout
+    c_s3 = np.concatenate(
+        [
+            np.array([100.0 + (2.0 if i % 2 == 0 else -2.0) for i in range(30)], dtype=np.float64),
+            np.array([100.0 + (0.08 if i % 2 == 0 else -0.08) for i in range(29)], dtype=np.float64),
+            np.array([102.2], dtype=np.float64),
+        ]
+    )
+    o_s3 = np.concatenate([c_s3[:-1] - 0.04, np.array([100.0], dtype=np.float64)])
+    h_s3 = c_s3 + 0.35
+    l_s3 = c_s3 - 0.35
+    h_s3[-1] = 102.4
+    l_s3[-1] = 99.9
+    v_s3 = np.full(60, 100.0, dtype=np.float64)
+    v_s3[-1] = 240.0
+    cand_s3 = s3.evaluate(
+        pair="ETH_USDT",
+        highs_15m=h_s3,
+        lows_15m=l_s3,
+        opens_15m=o_s3,
+        closes_15m=c_s3,
+        volumes_15m=v_s3,
+        regime=RegimeState("TREND_UP", "VOL_LOW", 100.2, 99.5, 0.002, 0.25),
+        funding_rate=0.0001,
+        regime_1h=reg_up,
+    )
+    assert cand_s3 is not None
+    assert cand_s3.dir == "LONG"
+    assert cand_s3.atr_15 > 0.0
+
+    # S4: Positioning Fade (15m primary trigger with crowded funding & OI surge)
+    s4 = PositioningFadeScanner()
+    h_s4 = np.full(30, 0.505, dtype=np.float64)
+    l_s4 = np.full(30, 0.495, dtype=np.float64)
+    c_s4 = np.full(30, 0.500, dtype=np.float64)
+    cand_s4 = s4.evaluate(
+        pair="XRP_USDT",
+        current_px=0.500,
+        funding_z=2.4,
+        delta_oi_4h_pct=0.09,
+        highs_15m=h_s4,
+        lows_15m=l_s4,
+        closes_15m=c_s4,
+        regime=RegimeState("CHOP", "VOL_MED", 0.50, 0.50, 0.0, 0.5),
+        sweep_failure=True,
+        regime_1h=RegimeState("CHOP", "VOL_MED", 0.50, 0.50, 0.0, 0.5),
+    )
+    assert cand_s4 is not None
+    assert cand_s4.dir == "SHORT"
+
+
+# ---------------------------------------------------------------------------
+# DELIVERABLE 2: 15-Pair Expansion, !markPrice@arr@1s, Cluster & BTC-Beta Caps
+# ---------------------------------------------------------------------------
+
+
+def test_config_15_pairs_and_stream_count() -> None:
+    cfg = load_config(Path("config/edge.yaml"))
+    syms = {s.split("/")[0].upper() + "USDT" for s in cfg.binance.symbols}
+    expected_15 = {
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "XRPUSDT",
+        "DOGEUSDT",
+        "LINKUSDT",
+        "ADAUSDT",
+        "XAUUSDT",
+        "BNBUSDT",
+        "UNIUSDT",
+        "AAVEUSDT",
+        "LTCUSDT",
+        "BCHUSDT",
+        "AVAXUSDT",
+        "NEARUSDT",
+    }
+    assert syms == expected_15
+    for banned in ("ARBUSDT", "OPUSDT", "SUIUSDT", "TRXUSDT"):
+        assert banned not in syms
+
+    feed = BinanceFeed(symbols=cfg.binance.symbols, timeframes=["15m", "1h"])
+    pub_url = feed.build_public_stream_url()
+    mkt_url = feed.build_market_stream_url()
+    assert "depth20@500ms" in pub_url
+    assert "!markPrice@arr@1s" in mkt_url
+    assert "@markPrice@1s" not in mkt_url
+    pub_streams = pub_url.split("streams=", 1)[1].split("/")
+    mkt_streams = mkt_url.split("streams=", 1)[1].split("/")
+    assert len(pub_streams) == len(expected_15)
+    assert len(mkt_streams) == (len(expected_15) * 2 + 2)  # 15*2 klines + !markPrice@arr@1s + !forceOrder@arr
+    assert (len(pub_streams) + len(mkt_streams)) < 200
+
+
+@pytest.mark.asyncio
+async def test_mark_price_array_frame_filters_15_symbols_and_xau_safely() -> None:
+    cfg = load_config(Path("config/edge.yaml"))
+    marks: list[str] = []
+
+    async def _on_mark(evt: object) -> None:
+        sym = getattr(evt, "symbol", "")
+        if sym:
+            marks.append(str(sym).upper())
+
+    feed = BinanceFeed(symbols=cfg.binance.symbols, timeframes=["15m"], on_mark_cb=_on_mark)
+
+    array_frame = (
+        '{"stream":"!markPrice@arr@1s","data":['
+        '{"e":"markPriceUpdate","E":1730000000000,"s":"XAUUSDT","p":"2750.5","i":"2750.0","r":"0.0001","T":1730003600000},'
+        '{"e":"markPriceUpdate","E":1730000000000,"s":"ARBUSDT","p":"1.1","i":"1.1","r":"0.0001","T":1730003600000},'
+        '{"e":"markPriceUpdate","E":1730000000000,"s":"BTCUSDT","p":"bad_float","i":"90000.0","r":"0.0001"}'
+        "]}"
+    )
+    await feed.process_message(array_frame)
+
+    assert "XAUUSDT" in marks
+    assert "ARBUSDT" not in marks
+    assert "BTCUSDT" not in marks
+
+
+def test_cluster_and_net_btc_beta_risk_caps() -> None:
+    assert get_cluster_id("BTC_USDT") == "C1"
+    assert get_cluster_id("XAUUSDT") == "C6"
+    assert get_cluster_id("AAVE_USDT") == "C4"
+
+    tracker = EWMABetaTracker(span=20)
+    btc_p, eth_p, xau_p = 90000.0, 3000.0, 2700.0
+    for i in range(1, 20):
+        btc_p *= 1.005 if i % 2 == 0 else 0.996
+        eth_p *= 1.006 if i % 2 == 0 else 0.995
+        tracker.update("BTC", btc_p)
+        tracker.update("ETH", eth_p, btc_price=btc_p)
+        tracker.update("XAU", xau_p, btc_price=btc_p)
+    assert tracker.get_beta("XAU") == pytest.approx(0.02)
+    assert 0.5 < tracker.get_beta("ETH") < 2.0
+
+    base_r = 0.005
+    breaches_c2 = evaluate_portfolio_caps(
+        cand_pair="XRP_USDT",
+        cand_dir="LONG",
+        cand_risk_pct=base_r,
+        open_positions=[OpenPositionRisk("SOL_USDT", "LONG", base_r)],
+        base_risk_pct=base_r,
+    )
+    assert any(code == "G17_C2_SAME_DIR_CAP" for code, _ in breaches_c2)
+
+    breaches_c2_opp = evaluate_portfolio_caps(
+        cand_pair="XRP_USDT",
+        cand_dir="SHORT",
+        cand_risk_pct=base_r,
+        open_positions=[OpenPositionRisk("SOL_USDT", "LONG", base_r)],
+        base_risk_pct=base_r,
+    )
+    assert breaches_c2_opp == []
+
+    three_longs = [
+        OpenPositionRisk("BTC_USDT", "LONG", 0.002),
+        OpenPositionRisk("SOL_USDT", "LONG", 0.002),
+        OpenPositionRisk("LINK_USDT", "LONG", 0.002),
+    ]
+    assert any(
+        code == "G17_SAME_DIR_CRYPTO_CAP"
+        for code, _ in evaluate_portfolio_caps(
+            cand_pair="LTC_USDT", cand_dir="LONG", cand_risk_pct=0.002, open_positions=three_longs, base_risk_pct=base_r
+        )
+    )
+    assert (
+        evaluate_portfolio_caps(
+            cand_pair="XAU_USDT", cand_dir="LONG", cand_risk_pct=0.002, open_positions=three_longs, base_risk_pct=base_r
+        )
+        == []
+    )
+
+    beta_heavy = [
+        OpenPositionRisk("BTC_USDT", "LONG", 0.005),  # +0.005 * 1.00 = 0.0050
+        OpenPositionRisk("SOL_USDT", "LONG", 0.005),  # +0.005 * 1.35 = 0.00675 -> sum 0.01175
+    ]
+    cand_avax = Candidate(
+        sig_id="CAP-TEST-1",
+        ts=1_730_000_000_000,
+        venue="coindcx",
+        pair="AVAX_USDT",
+        dir="LONG",
+        strat="S3-COIL",
+        ver="2.0",
+        entry_lo=30.0,
+        entry_hi=30.2,
+        sl=29.0,
+        tp=[32.0, 34.0, 0.0],
+        tp_pct=[0.5, 0.5, 0.0],
+        risk_pct=0.005,
+        notional_inr=1000.0,
+        conf_raw=0.88,
+        sub_scores=SubScores(0.85, 0.85, 0.85, 0.85, 0.90),
+        ttl_s=600,
+        max_hold_h=12,
+        reason="cap test",
+        is_futures=True,
+        ev_net=35.0,
+        hurdle=20.0,
+        leverage=2.0,
+    )
+    engine = VetoEngine(EdgeConfig())
+    dec = engine.evaluate(cand_avax, GateContext.create_valid(open_position_risks=beta_heavy))
+    assert not dec.passed
+    assert "G17_NET_BTC_BETA_CAP" in dec.penalties
+
+
+# ---------------------------------------------------------------------------
+# DELIVERABLE 3: O(1) Strategies S5 (VWAP) & S6 (DST-Aware ORB-Retest)
+# ---------------------------------------------------------------------------
+
+
+def test_s5_vwap_exhaustion_regime_and_reset() -> None:
+    s5 = S5VWAPScanner()
+    cfg = EdgeConfig()
+    hi_seq = [100.5 + (0.2 if i % 2 == 0 else -0.2) for i in range(40)]
+    lo_seq = [99.5 + (0.2 if i % 2 == 0 else -0.2) for i in range(40)]
+    cl_seq = [100.0 + (0.1 if i % 2 == 0 else -0.1) for i in range(40)]
+    adx_val = compute_adx_pure(hi_seq, lo_seq, cl_seq)
+    assert adx_val < 25.0
+
+    day1_base = int(datetime(2026, 7, 15, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    for i in range(9):
+        px = 100.0 + (0.12 if i % 2 == 0 else -0.12)
+        res = s5.on_bar_15m(
+            pair="BTC_USDT",
+            bar=_make_bar(
+                open_ts_ms=day1_base + i * 900_000,
+                close_ts_ms=day1_base + (i + 1) * 900_000,
+                open_px=px - 0.1,
+                high_px=px + 0.35,
+                low_px=px - 0.35,
+                close_px=px,
+                volume=100.0,
+                taker_buy_vol=50.0,
+            ),
+            adx_1h=adx_val,
+            atr_15=2.0,
+            risk_cfg=cfg.risk,
+        )
+        assert res is None
+
+    blocked_bar = _make_bar(
+        open_ts_ms=day1_base + 9 * 900_000,
+        close_ts_ms=day1_base + 10 * 900_000,
+        open_px=100.2,
+        high_px=104.5,
+        low_px=100.0,
+        close_px=104.0,
+        volume=10.0,
+        taker_buy_vol=9.8,
+    )
+    assert s5.on_bar_15m(pair="BTC_USDT", bar=blocked_bar, adx_1h=28.0, atr_15=2.0, risk_cfg=cfg.risk) is None
+
+    ext_bar = _make_bar(
+        open_ts_ms=day1_base + 10 * 900_000,
+        close_ts_ms=day1_base + 11 * 900_000,
+        open_px=102.0,
+        high_px=105.2,
+        low_px=101.8,
+        close_px=105.0,
+        volume=8.0,
+        taker_buy_vol=7.9,
+    )
+    cand = s5.on_bar_15m(pair="BTC_USDT", bar=ext_bar, adx_1h=18.5, atr_15=2.0, risk_cfg=cfg.risk)
+    assert cand is not None
+    assert cand.strat == "S5-VWAP"
+    assert cand.dir == "SHORT"
+    assert cand.atr_15 == pytest.approx(2.0)
+
+    day2_base = int(datetime(2026, 7, 16, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    res_day2 = s5.on_bar_15m(
+        pair="BTC_USDT",
+        bar=_make_bar(
+            open_ts_ms=day2_base,
+            close_ts_ms=day2_base + 900_000,
+            open_px=105.0,
+            high_px=109.0,
+            low_px=105.0,
+            close_px=109.0,
+            volume=10.0,
+            taker_buy_vol=9.9,
+        ),
+        adx_1h=18.5,
+        atr_15=2.0,
+        risk_cfg=cfg.risk,
+    )
+    assert res_day2 is None
+
+
+def test_s6_orb_dst_london_and_ny_retest() -> None:
+    s6 = S6ORBScanner()
+    cfg = EdgeConfig()
+    lon_bst_open = int(datetime(2026, 7, 15, 7, 0, tzinfo=UTC).timestamp() * 1000)
+    assert (
+        s6.on_bar_15m(
+            pair="ETH_USDT",
+            bar=_make_bar(
+                open_ts_ms=lon_bst_open,
+                close_ts_ms=lon_bst_open + 900_000,
+                open_px=100.0,
+                high_px=100.5,
+                low_px=99.5,
+                close_px=100.2,
+                volume=100.0,
+                taker_buy_vol=65.0,
+            ),
+            atr_15=1.0,
+            slope_4h=0.001,
+            risk_cfg=cfg.risk,
+        )
+        is None
+    )
+    assert (
+        s6.on_bar_15m(
+            pair="ETH_USDT",
+            bar=_make_bar(
+                open_ts_ms=lon_bst_open + 900_000,
+                close_ts_ms=lon_bst_open + 1_800_000,
+                open_px=100.2,
+                high_px=100.8,
+                low_px=99.9,
+                close_px=100.6,
+                volume=100.0,
+                taker_buy_vol=65.0,
+            ),
+            atr_15=1.0,
+            slope_4h=0.001,
+            risk_cfg=cfg.risk,
+        )
+        is None
+    )
+
+    cand_lon = s6.on_bar_15m(
+        pair="ETH_USDT",
+        bar=_make_bar(
+            open_ts_ms=lon_bst_open + 1_800_000,
+            close_ts_ms=lon_bst_open + 2_700_000,
+            open_px=100.6,
+            high_px=101.4,
+            low_px=100.5,
+            close_px=101.3,
+            volume=150.0,
+            taker_buy_vol=110.0,
+        ),
+        atr_15=1.0,
+        slope_4h=0.001,
+        risk_cfg=cfg.risk,
+    )
+    assert cand_lon is not None
+    assert "LONDON-LONG" in cand_lon.sig_id
+    assert cand_lon.sl == pytest.approx((99.5 + 100.8) / 2.0)
+
+    ny_est_open = int(datetime(2026, 1, 15, 14, 30, tzinfo=UTC).timestamp() * 1000)
+    assert (
+        s6.on_bar_15m(
+            pair="SOL_USDT",
+            bar=_make_bar(
+                open_ts_ms=ny_est_open,
+                close_ts_ms=ny_est_open + 900_000,
+                open_px=150.0,
+                high_px=151.0,
+                low_px=149.8,
+                close_px=149.9,
+                volume=100.0,
+                taker_buy_vol=30.0,
+            ),
+            atr_15=1.0,
+            slope_4h=-0.001,
+            risk_cfg=cfg.risk,
+        )
+        is None
+    )
+    cand_ny = s6.on_bar_15m(
+        pair="SOL_USDT",
+        bar=_make_bar(
+            open_ts_ms=ny_est_open + 1_800_000,
+            close_ts_ms=ny_est_open + 2_700_000,
+            open_px=149.9,
+            high_px=150.0,
+            low_px=149.2,
+            close_px=149.4,
+            volume=120.0,
+            taker_buy_vol=30.0,
+        ),
+        atr_15=1.0,
+        slope_4h=-0.001,
+        risk_cfg=cfg.risk,
+    )
+    assert cand_ny is not None
+    assert "NY-SHORT" in cand_ny.sig_id
+
+
+# ---------------------------------------------------------------------------
+# DELIVERABLE 4: Limit-Zone Retest Card, T+15s Delay & Execution Audit
+# ---------------------------------------------------------------------------
+
+
+def test_limit_zone_card_shows_chase_ceiling_and_ttl() -> None:
+    cfg = EdgeConfig()
+    curator = EvalCurator(cfg)
+    cand = Candidate(
+        sig_id="S6-TEST-1",
+        ts=1_730_000_000_000,
+        venue="coindcx",
+        pair="XAU_USDT",
+        dir="LONG",
+        strat="S6-ORB",
+        ver="1.0",
+        entry_lo=2748.0,
+        entry_hi=2752.0,
+        sl=2738.0,
+        tp=[2770.0, 2785.0, 0.0],
+        tp_pct=[0.6, 0.4, 0.0],
+        risk_pct=0.005,
+        notional_inr=1000.0,
+        conf_raw=0.86,
+        sub_scores=SubScores(0.85, 0.85, 0.88, 0.86, 0.95),
+        ttl_s=600,
+        max_hold_h=12,
+        reason="NY ORB retest",
+        is_futures=True,
+        atr_15=8.0,
+        max_chase_px=2752.0,
+    )
+    dec = VetoDecision(
+        sig_id=cand.sig_id,
+        ts=cand.ts,
+        passed=True,
+        action="FIRE_T1",
+        conf_raw=0.86,
+        conf_cal=0.86,
+        conf_final=0.86,
+        sub_scores=cand.sub_scores,
+        candidate=cand,
+        size_multiplier=1.0,
+        approved_notional=1000.0,
+        approved_risk_pct=0.005,
+    )
+    curated = curator.curate(dec)
+    assert curated.is_valid
+    assert "Post-Only Limit Zone" in curated.formatted_text
+    assert "Max Chase Ceiling" in curated.formatted_text
+    assert "Card TTL" in curated.formatted_text
+    assert curated.inline_keyboard is not None
+    btn_texts = [btn.text for row in curated.inline_keyboard.inline_keyboard for btn in row]
+    assert any("ACK / FILL" in t for t in btn_texts)
+
+
+@pytest.mark.asyncio
+async def test_t15s_post_close_delay_and_execution_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_file = tmp_path / "phase2_audit.db"
+    db: Database = await init_db(db_file)
+    cfg = EdgeConfig(
+        telegram=TelegramConfig(
+            enabled=False,
+            chat_id="12345",
+            post_close_delay_sec=15,
+        )
+    )
+
+    bridge = TelegramBridge(cfg, db=db)
+    bridge.bot = AsyncMock()
+    bridge.bot.send_message = AsyncMock()
+    bridge._force_delay_in_test = True
+
+    slept: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        slept.append(secs)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    cand = Candidate(
+        sig_id="S5-AUD-1",
+        ts=1_730_000_000_000,
+        venue="binance",
+        pair="BTC_USDT",
+        dir="LONG",
+        strat="S5-VWAP",
+        ver="1.0",
+        entry_lo=90000.0,
+        entry_hi=90100.0,
+        sl=89500.0,
+        tp=[91200.0, 91800.0, 0.0],
+        tp_pct=[0.7, 0.3, 0.0],
+        risk_pct=0.005,
+        notional_inr=1000.0,
+        conf_raw=0.86,
+        sub_scores=SubScores(0.85, 0.85, 0.88, 0.86, 0.95),
+        ttl_s=600,
+        max_hold_h=12,
+        reason="S5 fade",
+        is_futures=True,
+        atr_15=300.0,
+        max_chase_px=90125.0,
+    )
+    dec = VetoDecision(
+        sig_id=cand.sig_id,
+        ts=cand.ts,
+        passed=True,
+        action="FIRE_T1",
+        conf_raw=0.86,
+        conf_cal=0.86,
+        conf_final=0.86,
+        sub_scores=cand.sub_scores,
+        candidate=cand,
+        size_multiplier=1.0,
+    )
+
+    # Case 1: Live mid breaches SL during delay -> aborted & logged as INVALIDATED_DELAY
+    bridge.record_market_price("BTCUSDT", 89400.0, venue="binance")
+    sent_bad = await bridge.broadcast_signal(dec)
+    assert not sent_bad
+    assert slept == [15]
+    audit_bad = await db.get_execution_audit("S5-AUD-1")
+    assert audit_bad is not None
+    assert audit_bad["status"] == "INVALIDATED_DELAY"
+
+    # Case 2: Valid price -> SENT audit, then record fill computes IS_bps cleanly
+    cand_ok = Candidate(
+        sig_id="S5-AUD-2",
+        ts=cand.ts,
+        venue=cand.venue,
+        pair=cand.pair,
+        dir=cand.dir,
+        strat=cand.strat,
+        ver=cand.ver,
+        entry_lo=cand.entry_lo,
+        entry_hi=cand.entry_hi,
+        sl=cand.sl,
+        tp=cand.tp,
+        tp_pct=cand.tp_pct,
+        risk_pct=cand.risk_pct,
+        notional_inr=cand.notional_inr,
+        conf_raw=cand.conf_raw,
+        sub_scores=cand.sub_scores,
+        ttl_s=cand.ttl_s,
+        max_hold_h=cand.max_hold_h,
+        reason=cand.reason,
+        is_futures=True,
+        atr_15=cand.atr_15,
+        max_chase_px=cand.max_chase_px,
+    )
+    dec_ok = VetoDecision(
+        sig_id="S5-AUD-2",
+        ts=cand_ok.ts,
+        passed=True,
+        action="FIRE_T1",
+        conf_raw=0.86,
+        conf_cal=0.86,
+        conf_final=0.86,
+        sub_scores=cand_ok.sub_scores,
+        candidate=cand_ok,
+        size_multiplier=1.0,
+    )
+    bridge.record_market_price("BTCUSDT", 90060.0, venue="binance")
+    sent_ok = await bridge.broadcast_signal(dec_ok)
+    assert sent_ok
+    audit_ok = await db.get_execution_audit("S5-AUD-2")
+    assert audit_ok is not None
+    assert audit_ok["status"] == "SENT"
+    assert audit_ok["p_signal"] == pytest.approx(90050.0)
+
+    # Fill at 90140.05 -> positive slippage = (90140.05 - 90050.0) / 90050.0 * 10000 = +10.0 bps
+    is_bps = await db.record_execution_fill_audit(
+        signal_id="S5-AUD-2",
+        p_fill=90140.05,
+        t_ack=1_730_000_020_000,
+        t_fill=1_730_000_022_000,
+        direction="LONG",
+        symbol="BTC_USDT",
+        strategy="S5-VWAP",
+    )
+    assert is_bps == pytest.approx(10.0, abs=0.05)
+    audit_filled = await db.get_execution_audit("S5-AUD-2")
+    assert audit_filled is not None
+    assert audit_filled["status"] == "FILLED"
+    assert audit_filled["is_bps"] == pytest.approx(10.0, abs=0.05)

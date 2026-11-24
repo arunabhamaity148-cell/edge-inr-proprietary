@@ -62,6 +62,7 @@ from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import KillFunnelTracker
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
+from edge.veto.risk_caps import EWMABetaTracker, OpenPositionRisk
 
 logger = setup_logger("edge.veto")
 
@@ -125,6 +126,7 @@ class VetoService:
         self._agent_heartbeats: dict[str, float] = {}  # proc -> last_beat_ts_s
         self._kill_switch_active: bool = False
         self.paused: bool = False
+        self._beta_tracker = EWMABetaTracker(span=60)
 
         self._last_event_ts: float = time.time()
         if not getattr(self.engine.config.veto, "news_guard_enabled", True):
@@ -208,6 +210,35 @@ class VetoService:
             if conn:
                 conn.close()
 
+    def _query_open_position_risks(self) -> list[OpenPositionRisk]:
+        """Query open ACTIVE/PENDING positions for Phase 2 cluster & net BTC-beta caps."""
+        db_path = getattr(self.ledger, "db_path", None)
+        if db_path is None or not isinstance(db_path, (str, Path)):
+            return []
+        p = Path(db_path)
+        if not p.exists():
+            return []
+        conn = None
+        try:
+            conn = sqlite3.connect(str(p), timeout=1.0)
+            conn.execute("PRAGMA cache_size=-16000;")
+            conn.execute("PRAGMA mmap_size=0;")
+            base_r = float(getattr(getattr(self.engine.config, "risk", None), "base_risk_pct", 0.005) or 0.005)
+            cur = conn.execute(
+                "SELECT pair, dir, coalesce(approved_risk_pct, ?) FROM signals WHERE state IN ('ACTIVE', 'PENDING');",
+                (base_r,),
+            )
+            return [
+                OpenPositionRisk(pair=str(r[0]), direction=str(r[1]).upper(), risk_pct=float(r[2] or base_r))
+                for r in cur.fetchall()
+            ]
+        except Exception as exc:
+            logger.error(f"[VETO] Open position risks query error: {exc}")
+            return []
+        finally:
+            if conn:
+                conn.close()
+
     def _record_btc_price(self, ts: float, price: float) -> None:
         """Sample BTC price at most once per minute into a 240-entry (4h) deque (H5)."""
         if price <= 0:
@@ -259,6 +290,8 @@ class VetoService:
             self._last_tick_ts[norm] = evt_ts
             self._latest_price[(venue, norm)] = tick.price
             self._latest_price[norm] = tick.price
+            btc_px = self._latest_price.get(("binance", "btc_usdt"), self._latest_price.get("btc_usdt"))
+            self._beta_tracker.update(norm, tick.price, btc_px)
             if "btc" in norm:
                 self._record_btc_price(evt_ts, tick.price)
             self._last_event_ts = now
@@ -381,6 +414,8 @@ class VetoService:
             if (venue, norm) not in self._basis_history:
                 self._basis_history[(venue, norm)] = deque(maxlen=200)
             self._basis_history[(venue, norm)].append(mark.basis_bps)
+            btc_px = self._latest_price.get(("binance", "btc_usdt"), self._latest_price.get("btc_usdt"))
+            self._beta_tracker.update(norm, mark.mark_price, btc_px)
             if "btc" in norm:
                 self._record_btc_price(time.time(), mark.mark_price)
             self._last_event_ts = time.time()
@@ -542,6 +577,7 @@ class VetoService:
 
         # 5. Live SQLite context queries (open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk_pct) (P1-4)
         open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk = self._query_db_risk_metrics(candidate.pair, candidate.dir)
+        open_position_risks = self._query_open_position_risks()
 
         # 6. BTC 4H Drawdown calculation (P1-4)
         btc_4h_drawdown = 0.0
@@ -831,6 +867,8 @@ class VetoService:
             btc_4h_drawdown=btc_4h_drawdown,
             basis_ann_z=basis_ann_z,
             is_counter_trend=is_counter_trend,
+            open_position_risks=open_position_risks,
+            beta_tracker=self._beta_tracker,
         )
 
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:

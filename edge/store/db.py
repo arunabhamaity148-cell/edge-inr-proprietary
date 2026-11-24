@@ -185,6 +185,20 @@ CREATE TABLE IF NOT EXISTS kill_funnel (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (date_utc, strategy, gate_or_stage)
 );
+
+CREATE TABLE IF NOT EXISTS signal_execution_audit (
+    signal_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    t_close INTEGER NOT NULL DEFAULT 0,
+    t_tg INTEGER NOT NULL DEFAULT 0,
+    t_ack INTEGER NOT NULL DEFAULT 0,
+    t_fill INTEGER NOT NULL DEFAULT 0,
+    p_signal REAL NOT NULL DEFAULT 0.0,
+    p_fill REAL NOT NULL DEFAULT 0.0,
+    is_bps REAL NOT NULL DEFAULT 0.0,
+    status TEXT NOT NULL DEFAULT 'PENDING'
+);
 """
 
 
@@ -475,6 +489,145 @@ class Database:
             async with db.execute(sql, params) as cur:
                 rows = await cur.fetchall()
                 return [dict(r) for r in rows]
+
+    async def upsert_execution_audit(
+        self,
+        *,
+        signal_id: str,
+        symbol: str,
+        strategy: str,
+        t_close: int = 0,
+        t_tg: int = 0,
+        p_signal: float = 0.0,
+        status: str = "SENT",
+    ) -> None:
+        """Create or update signal execution latency & slippage audit record."""
+        async with self.connect() as db:
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS signal_execution_audit (
+                    signal_id TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    t_close INTEGER NOT NULL DEFAULT 0,
+                    t_tg INTEGER NOT NULL DEFAULT 0,
+                    t_ack INTEGER NOT NULL DEFAULT 0,
+                    t_fill INTEGER NOT NULL DEFAULT 0,
+                    p_signal REAL NOT NULL DEFAULT 0.0,
+                    p_fill REAL NOT NULL DEFAULT 0.0,
+                    is_bps REAL NOT NULL DEFAULT 0.0,
+                    status TEXT NOT NULL DEFAULT 'PENDING'
+                );
+                """
+            )
+            await db.execute(
+                """
+                INSERT INTO signal_execution_audit (
+                    signal_id, symbol, strategy, t_close, t_tg, p_signal, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(signal_id) DO UPDATE SET
+                    t_close = CASE WHEN excluded.t_close > 0 THEN excluded.t_close ELSE signal_execution_audit.t_close END,
+                    t_tg = CASE WHEN excluded.t_tg > 0 THEN excluded.t_tg ELSE signal_execution_audit.t_tg END,
+                    p_signal = CASE WHEN excluded.p_signal > 0 THEN excluded.p_signal ELSE signal_execution_audit.p_signal END,
+                    status = excluded.status;
+                """,
+                (signal_id, symbol, strategy, int(t_close), int(t_tg), float(p_signal), status),
+            )
+            await db.commit()
+
+    async def record_execution_fill_audit(
+        self,
+        *,
+        signal_id: str,
+        p_fill: float,
+        t_ack: int,
+        t_fill: int,
+        direction: str = "LONG",
+        symbol: str = "",
+        strategy: str = "",
+        p_signal_fallback: float = 0.0,
+    ) -> float:
+        """Record fill timing and compute signed Implementation Shortfall (IS_bps)."""
+        import math
+
+        async with self.connect() as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS signal_execution_audit (
+                    signal_id TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    t_close INTEGER NOT NULL DEFAULT 0,
+                    t_tg INTEGER NOT NULL DEFAULT 0,
+                    t_ack INTEGER NOT NULL DEFAULT 0,
+                    t_fill INTEGER NOT NULL DEFAULT 0,
+                    p_signal REAL NOT NULL DEFAULT 0.0,
+                    p_fill REAL NOT NULL DEFAULT 0.0,
+                    is_bps REAL NOT NULL DEFAULT 0.0,
+                    status TEXT NOT NULL DEFAULT 'PENDING'
+                );
+                """
+            )
+            async with db.execute(
+                "SELECT p_signal FROM signal_execution_audit WHERE signal_id = ?;",
+                (signal_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            p_signal = float(row["p_signal"]) if (row and row["p_signal"]) else float(p_signal_fallback)
+            if p_signal <= 0.0:
+                async with db.execute(
+                    "SELECT entry_price, entry_lo, entry_hi FROM signals WHERE sig_id = ?;",
+                    (signal_id,),
+                ) as scur:
+                    srow = await scur.fetchone()
+                if srow:
+                    ep = float(srow["entry_price"] or 0.0)
+                    if ep > 0.0:
+                        p_signal = ep
+                    else:
+                        p_signal = (float(srow["entry_lo"] or 0.0) + float(srow["entry_hi"] or 0.0)) / 2.0
+
+            is_bps = 0.0
+            if (
+                p_signal > 0.0
+                and p_fill > 0.0
+                and math.isfinite(p_signal)
+                and math.isfinite(p_fill)
+            ):
+                if direction.upper() == "SHORT":
+                    is_bps = round(((p_signal - p_fill) / p_signal) * 10000.0, 2)
+                else:
+                    is_bps = round(((p_fill - p_signal) / p_signal) * 10000.0, 2)
+
+            await db.execute(
+                """
+                INSERT INTO signal_execution_audit (
+                    signal_id, symbol, strategy, t_ack, t_fill, p_signal, p_fill, is_bps, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FILLED')
+                ON CONFLICT(signal_id) DO UPDATE SET
+                    t_ack = excluded.t_ack,
+                    t_fill = excluded.t_fill,
+                    p_signal = CASE WHEN signal_execution_audit.p_signal > 0 THEN signal_execution_audit.p_signal ELSE excluded.p_signal END,
+                    p_fill = excluded.p_fill,
+                    is_bps = excluded.is_bps,
+                    status = 'FILLED';
+                """,
+                (signal_id, symbol or "UNKNOWN", strategy or "UNKNOWN", int(t_ack), int(t_fill), float(p_signal), float(p_fill), is_bps),
+            )
+            await db.commit()
+            return is_bps
+
+    async def get_execution_audit(self, signal_id: str) -> dict[str, Any] | None:
+        """Fetch execution audit row by signal_id."""
+        async with self.connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM signal_execution_audit WHERE signal_id = ?;",
+                (signal_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def insert_transition(
         self,

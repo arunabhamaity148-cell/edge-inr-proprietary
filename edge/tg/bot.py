@@ -38,6 +38,7 @@ from edge.bus.subjects import (
     SUBJECT_EXECUTION_FILL,
     SUBJECT_JOURNAL_ACK,
 )
+from edge.common.instruments import InstrumentRegistry
 from edge.config import EdgeConfig
 from edge.health.watchdog import CANONICAL_PROCESSES, normalize_proc_name
 from edge.store.db import Database
@@ -265,6 +266,8 @@ class TelegramBridge:
         self.dp: Dispatcher | None = None
         self._last_signal_id: str | None = None
         self._agent_heartbeats: dict[str, float] = {}
+        self._latest_mid: dict[str, float] = {}
+        self._force_delay_in_test: bool = False
 
         if config.telegram.enabled and config.telegram.bot_token:
             self.bot = Bot(token=config.telegram.bot_token)
@@ -276,6 +279,21 @@ class TelegramBridge:
         now = time.time()
         self._agent_heartbeats[canon] = now
         self._agent_heartbeats[beat.proc] = now
+
+    def record_market_price(self, symbol: str, price: float, venue: str = "binance") -> None:
+        """Update latest observed live mid/mark price for T+15s invalidation checks."""
+        if not math.isfinite(price) or price <= 0.0:
+            return
+        canon = InstrumentRegistry.to_canonical(symbol, venue=venue).lower()
+        self._latest_mid[canon] = float(price)
+        self._latest_mid[symbol.strip().lower()] = float(price)
+
+    def _get_live_mid(self, pair: str, venue: str = "binance") -> float | None:
+        canon = InstrumentRegistry.to_canonical(pair, venue=venue).lower()
+        px = self._latest_mid.get(canon)
+        if px is not None:
+            return px
+        return self._latest_mid.get(pair.strip().lower())
 
     async def on_heartbeat_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -875,6 +893,26 @@ class TelegramBridge:
                         ts=now_ms,
                     )
                     await self.db.update_signal_state(sig_id, state="ACTIVE")
+                    if hasattr(self.db, "record_execution_fill_audit"):
+                        sig_row = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
+                        p_mid_fb = 0.0
+                        strat_name = ""
+                        if isinstance(sig_row, dict):
+                            strat_name = str(sig_row.get("strat", ""))
+                            elo = float(sig_row.get("entry_lo") or 0.0)
+                            ehi = float(sig_row.get("entry_hi") or 0.0)
+                            if elo > 0 and ehi > 0:
+                                p_mid_fb = (elo + ehi) / 2.0
+                        await self.db.record_execution_fill_audit(
+                            signal_id=sig_id,
+                            p_fill=px,
+                            t_ack=now_ms,
+                            t_fill=now_ms,
+                            direction=direction,
+                            symbol=pair,
+                            strategy=strat_name,
+                            p_signal_fallback=p_mid_fb,
+                        )
                 except Exception as db_err:
                     logger.error(f"[TG_BRIDGE] DB insert_fill error: {db_err}")
 
@@ -1415,6 +1453,26 @@ class TelegramBridge:
                         ts=now_ms,
                     )
                     await self.db.update_signal_state(sig_id, state="ACTIVE")
+                    if hasattr(self.db, "record_execution_fill_audit"):
+                        sig_row = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
+                        p_mid_fb = 0.0
+                        strat_name = ""
+                        if isinstance(sig_row, dict):
+                            strat_name = str(sig_row.get("strat", ""))
+                            elo = float(sig_row.get("entry_lo") or 0.0)
+                            ehi = float(sig_row.get("entry_hi") or 0.0)
+                            if elo > 0 and ehi > 0:
+                                p_mid_fb = (elo + ehi) / 2.0
+                        await self.db.record_execution_fill_audit(
+                            signal_id=sig_id,
+                            p_fill=px_f,
+                            t_ack=now_ms,
+                            t_fill=now_ms,
+                            direction=direction,
+                            symbol=pair,
+                            strategy=strat_name,
+                            p_signal_fallback=p_mid_fb,
+                        )
                 except Exception as db_err:
                     logger.error(f"[TG_BRIDGE] Button fill db error: {db_err}")
 
@@ -1591,6 +1649,42 @@ class TelegramBridge:
         # Track last signal id; Tracker is the sole writer on signals table (P1-39)
         self._last_signal_id = decision.sig_id
 
+        # Phase 2 Deliverable 4: Configurable T+15s post-close confirmation delay for 15m/intraday cards
+        cand = decision.candidate
+        delay_s = int(getattr(self.config.telegram, "post_close_delay_sec", 15) or 0)
+        if cand is not None and delay_s > 0:
+            is_intraday = (cand.ttl_s <= 3600) or any(
+                tag in cand.strat.upper() for tag in ("S2", "S3", "S4", "S5", "S6")
+            )
+            if is_intraday:
+                if self.config.env != "test" or self._force_delay_in_test:
+                    await asyncio.sleep(delay_s)
+                live_mid = self._get_live_mid(cand.pair, cand.venue)
+                if live_mid is not None and live_mid > 0.0:
+                    breached_sl = (
+                        (cand.dir.upper() == "LONG" and live_mid <= cand.sl)
+                        or (cand.dir.upper() == "SHORT" and live_mid >= cand.sl)
+                    )
+                    if breached_sl:
+                        logger.warning(
+                            f"[TG_BRIDGE] Signal #{decision.sig_id} invalidated during T+{delay_s}s check: "
+                            f"live_mid={live_mid} breached SL={cand.sl}"
+                        )
+                        if hasattr(self.db, "upsert_execution_audit"):
+                            try:
+                                await self.db.upsert_execution_audit(
+                                    signal_id=cand.sig_id,
+                                    symbol=cand.pair,
+                                    strategy=cand.strat,
+                                    t_close=cand.ts,
+                                    t_tg=int(time.time() * 1000),
+                                    p_signal=(cand.entry_lo + cand.entry_hi) / 2.0,
+                                    status="INVALIDATED_DELAY",
+                                )
+                            except Exception as exc:
+                                logger.warning(f"[TG_BRIDGE] Failed to record INVALIDATED_DELAY audit: {exc}")
+                        return False
+
         # Curate and validate with Agent A9
         curated = self.curator.curate(decision)
         if not curated.is_valid:
@@ -1604,13 +1698,27 @@ class TelegramBridge:
             print(msg)
             return False
 
-        return await self._send_with_retry(
+        sent_ok = await self._send_with_retry(
             chat_id=self.config.telegram.chat_id,
             text=msg,
             parse_mode=ParseMode.HTML,
             reply_markup=curated.inline_keyboard,
             sig_id=decision.sig_id,
         )
+        if sent_ok and cand is not None and hasattr(self.db, "upsert_execution_audit"):
+            try:
+                await self.db.upsert_execution_audit(
+                    signal_id=cand.sig_id,
+                    symbol=cand.pair,
+                    strategy=cand.strat,
+                    t_close=cand.ts,
+                    t_tg=int(time.time() * 1000),
+                    p_signal=(cand.entry_lo + cand.entry_hi) / 2.0,
+                    status="SENT",
+                )
+            except Exception as exc:
+                logger.warning(f"[TG_BRIDGE] Failed to record SENT execution audit: {exc}")
+        return sent_ok
 
     async def broadcast_tracker_event(self, event: TrackerEvent) -> bool:
         """Broadcast real-time trade updates (TP1, TP2, SL, Breakeven) to Telegram with retry."""

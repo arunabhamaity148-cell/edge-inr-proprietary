@@ -79,8 +79,11 @@ from edge.strategies import (
     BasisSnapScanner,
     CoilReleaseScanner,
     PositioningFadeScanner,
+    S5VWAPScanner,
+    S6ORBScanner,
     SweepFailScanner,
 )
+from edge.strategies.confluence import compute_adx_pure
 
 logger = setup_logger("edge.strategist")
 _S1_COOLDOWN_TS: dict[tuple[int, str], float] = {}
@@ -157,6 +160,8 @@ class StrategistService:
         self._last_backfilled_close_ts: dict[tuple[str, str, str], int] = {}
         self._last_s1_warn_ts: dict[str, float] = {}
         self._last_fx_warn_ts: float = 0.0
+        self.s5_scanner = S5VWAPScanner()
+        self.s6_scanner = S6ORBScanner()
         self.kill_funnel = KillFunnelTracker()
 
         self._last_event_ts = time.time()
@@ -499,7 +504,7 @@ class StrategistService:
         feat_1h = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
         feat = feat_bar or feat_1h or feat_4h
 
-        # 4H is master macro regime: resolve trend and vol from 4h first, then bar/1h, then fallback
+        # 4H master macro regime
         trend = (
             feat_4h.trend_state if feat_4h
             else (feat_bar.trend_state if feat_bar
@@ -520,14 +525,27 @@ class StrategistService:
             else (feat_bar.ema_200 if feat_bar
             else (feat_1h.ema_200 if feat_1h else bar.close))
         )
+        slope_4h = ((ema50 - ema200) / ema200) if ema200 > 0 else 0.0
 
         regime = RegimeState(
             trend=trend,
             vol=vol,
             ema50=ema50,
             ema200=ema200,
-            slope=0.0,
+            slope=slope_4h,
             rvol_percentile=0.5,
+        )
+        regime_1h = (
+            RegimeState(
+                trend=feat_1h.trend_state,
+                vol=feat_1h.vol_state,
+                ema50=feat_1h.ema_50,
+                ema200=feat_1h.ema_200,
+                slope=0.0,
+                rvol_percentile=0.5,
+            )
+            if feat_1h
+            else regime
         )
 
         funding_rate = self._latest_funding.get(norm_sym, 0.0)
@@ -535,19 +553,15 @@ class StrategistService:
         if len(funding_hist) >= 5:
             funding_z = robust_zscore(funding_rate, funding_hist, eps=1e-5)
         else:
-            funding_z = 0.0  # Short sample history (< 5): return 0.0 instead of uncalibrated linear fallback (M-2)
+            funding_z = 0.0
 
         tail_15m = ring_15m.tail(ring_15m.n)
         tail_1h = ring_1h.tail(ring_1h.n)
-
-        logger.debug(
-            f"[DEBUG] Evaluating scanners for {bar.symbol} ({bar.timeframe}): "
-            f"tail_15m={len(tail_15m)}/30, tail_1h={len(tail_1h)}/20"
-        )
+        conf_cfg = getattr(self.config, "confluence", None)
 
         candidates: list[Candidate] = []
 
-        # ---------------- S1: BASIS SNAP (1h) ----------------
+        # ---------------- S1: BASIS SNAP (1h primary trigger) ----------------
         if bar.timeframe == "1h" and len(tail_1h) >= 20:
             _is_test_s1 = self.config.env == "test" or "pytest" in sys.modules
             coindcx_mid = self._latest_price.get(
@@ -582,11 +596,7 @@ class StrategistService:
                 effective_fx = usdt_inr_mid if (usdt_inr_mid and usdt_inr_mid > 0) else 90.0
                 prem_ring = self._get_premium_ring(norm_sym)
                 if coindcx_mid > 0 and binance_mid > 0:
-                    # Direct USDT-M basis comparison between CoinDCX and Binance Futures
-                    if is_inr_quote and effective_fx > 1.0:
-                        fair_val = binance_mid * effective_fx
-                    else:
-                        fair_val = binance_mid
+                    fair_val = (binance_mid * effective_fx) if (is_inr_quote and effective_fx > 1.0) else binance_mid
                     curr_prem = (coindcx_mid / fair_val) - 1.0
                     prem_ring.push(np.array([curr_prem], dtype=np.float32))
 
@@ -603,139 +613,159 @@ class StrategistService:
                     closes_1h=tail_1h[:, 4],
                     regime=regime,
                     is_dead_zone=False,
+                    confluence_cfg=conf_cfg,
                 )
                 if c1:
                     _S1_COOLDOWN_TS[_cd_key] = time.time()
-                    logger.info(f"[DEBUG] Candidate generated: {c1.pair} - {c1.strat}")
                     candidates.append(c1)
 
-        # ---------------- S2: SWEEP FAIL (15m) ----------------
-        if bar.timeframe == "15m" and len(tail_15m) >= 30:
-            c2 = SweepFailScanner.evaluate(
-                pair=bar.symbol,
-                highs_15m=tail_15m[:, 2],
-                lows_15m=tail_15m[:, 3],
-                opens_15m=tail_15m[:, 1],
-                closes_15m=tail_15m[:, 4],
-                volumes_15m=tail_15m[:, 5],
-                regime=regime,
-                funding_z=funding_z,
-            )
-            if c2:
-                logger.info(f"[DEBUG] Candidate generated: {c2.pair} - {c2.strat}")
-                # I6: Liquidity sweep validation confirmation (evaluate sweep candle tail_15m[-2])
-                prior_swing = float(np.min(tail_15m[-20:-2, 3])) if c2.dir.upper() == "LONG" else float(np.max(tail_15m[-20:-2, 2]))
-                sweep_idx = -2 if len(tail_15m) >= 2 else -1
-                i6_trig, i6_score = evaluate_i6_sweep_pattern(
-                    prior_swing=prior_swing,
-                    candle_high=float(tail_15m[sweep_idx, 2]),
-                    candle_low=float(tail_15m[sweep_idx, 3]),
-                    candle_close=float(tail_15m[sweep_idx, 4]),
-                    atr_val=feat.atr_14 if (feat and feat.atr_14 > 0) else bar.close * 0.015,
-                    bar_vol=float(tail_15m[sweep_idx, 5]),
-                    adv_bar_vol=float(np.mean(tail_15m[:, 5])),
-                    is_long_sweep=(c2.dir.upper() == "LONG"),
+        # ---------------- S2, S3, S4, S5, S6 (15m primary triggers + 1H/4H MTF context) ----------------
+        if bar.timeframe == "15m":
+            if len(tail_15m) >= 30:
+                c2 = SweepFailScanner.evaluate(
+                    pair=bar.symbol,
+                    highs_15m=tail_15m[:, 2],
+                    lows_15m=tail_15m[:, 3],
+                    opens_15m=tail_15m[:, 1],
+                    closes_15m=tail_15m[:, 4],
+                    volumes_15m=tail_15m[:, 5],
+                    regime=regime,
+                    funding_z=funding_z,
+                    regime_1h=regime_1h,
+                    confluence_cfg=conf_cfg,
                 )
-                if i6_trig:
-                    # Upgrade candidate confidence and setup score with confirmed I6 geometry
-                    upgraded_scores = SubScores(
-                        setup=round(max(c2.sub_scores.setup, i6_score), 3),
-                        align=c2.sub_scores.align,
-                        regime=c2.sub_scores.regime,
-                        rail=c2.sub_scores.rail,
-                        news=c2.sub_scores.news,
+                if c2:
+                    prior_swing = float(np.min(tail_15m[-20:-2, 3])) if c2.dir.upper() == "LONG" else float(np.max(tail_15m[-20:-2, 2]))
+                    sweep_idx = -2 if len(tail_15m) >= 2 else -1
+                    i6_trig, i6_score = evaluate_i6_sweep_pattern(
+                        prior_swing=prior_swing,
+                        candle_high=float(tail_15m[sweep_idx, 2]),
+                        candle_low=float(tail_15m[sweep_idx, 3]),
+                        candle_close=float(tail_15m[sweep_idx, 4]),
+                        atr_val=feat.atr_14 if (feat and feat.atr_14 > 0) else bar.close * 0.009,
+                        bar_vol=float(tail_15m[sweep_idx, 5]),
+                        adv_bar_vol=float(np.mean(tail_15m[:, 5])),
+                        is_long_sweep=(c2.dir.upper() == "LONG"),
                     )
-                    c2 = Candidate(
-                        sig_id=c2.sig_id,
-                        ts=c2.ts,
-                        venue=c2.venue,
-                        pair=c2.pair,
-                        dir=c2.dir,
-                        strat=c2.strat,
-                        ver=c2.ver,
-                        entry_lo=c2.entry_lo,
-                        entry_hi=c2.entry_hi,
-                        sl=c2.sl,
-                        tp=c2.tp,
-                        tp_pct=c2.tp_pct,
-                        risk_pct=c2.risk_pct,
-                        notional_inr=c2.notional_inr,
-                        conf_raw=round(min(1.0, c2.conf_raw * (1.0 + 0.05 * i6_score)), 3),
-                        sub_scores=upgraded_scores,
-                        ttl_s=c2.ttl_s,
-                        max_hold_h=c2.max_hold_h,
-                        reason=f"{c2.reason} [I6 Validated score={i6_score:.2f}]",
-                        inval=c2.inval,
-                        feature_vector=[*c2.feature_vector, i6_score],
-                        leverage=c2.leverage,
-                        tier=c2.tier,
-                        ev_net=c2.ev_net,
-                        hurdle=c2.hurdle,
-                        is_futures=c2.is_futures,
-                    )
+                    if i6_trig:
+                        upgraded_scores = SubScores(
+                            setup=round(max(c2.sub_scores.setup, i6_score), 3),
+                            align=c2.sub_scores.align,
+                            regime=c2.sub_scores.regime,
+                            rail=c2.sub_scores.rail,
+                            news=c2.sub_scores.news,
+                        )
+                        c2 = Candidate(
+                            sig_id=c2.sig_id,
+                            ts=c2.ts,
+                            venue=c2.venue,
+                            pair=c2.pair,
+                            dir=c2.dir,
+                            strat=c2.strat,
+                            ver=c2.ver,
+                            entry_lo=c2.entry_lo,
+                            entry_hi=c2.entry_hi,
+                            sl=c2.sl,
+                            tp=c2.tp,
+                            tp_pct=c2.tp_pct,
+                            risk_pct=c2.risk_pct,
+                            notional_inr=c2.notional_inr,
+                            conf_raw=round(min(1.0, c2.conf_raw * (1.0 + 0.05 * i6_score)), 3),
+                            sub_scores=upgraded_scores,
+                            ttl_s=c2.ttl_s,
+                            max_hold_h=c2.max_hold_h,
+                            reason=f"{c2.reason} [I6 Validated score={i6_score:.2f}]",
+                            inval=c2.inval,
+                            feature_vector=[*c2.feature_vector, i6_score],
+                            leverage=c2.leverage,
+                            tier=c2.tier,
+                            ev_net=c2.ev_net,
+                            hurdle=c2.hurdle,
+                            is_futures=c2.is_futures,
+                            atr_15=c2.atr_15,
+                            max_chase_px=c2.max_chase_px,
+                        )
                     candidates.append(c2)
-                else:
-                    logger.info(f"[STRATEGIST] S2 candidate {c2.sig_id} sweep geometry unconfirmed; evaluating probabilistically")
-                    candidates.append(c2)
 
-        # ---------------- S3: COIL RELEASE (1h) ----------------
-        if bar.timeframe == "1h" and len(tail_1h) >= 50:
-            c3 = CoilReleaseScanner.evaluate(
-                pair=bar.symbol,
-                highs_1h=tail_1h[:, 2],
-                lows_1h=tail_1h[:, 3],
-                opens_1h=tail_1h[:, 1],
-                closes_1h=tail_1h[:, 4],
-                volumes_1h=tail_1h[:, 5],
-                regime=regime,
-                funding_rate=funding_rate,
+                # S4: Positioning Fade on 15m close with 1H/4H context
+                oi_hist = self._oi_history.get(norm_sym, [])
+                delta_oi_4h = 0.0
+                if len(oi_hist) >= 2:
+                    cur_oi = oi_hist[-1][1]
+                    if (oi_hist[-1][0] - oi_hist[0][0]) >= (3.5 * 3600 * 1000):
+                        target_ts = oi_hist[-1][0] - (4 * 3600 * 1000)
+                        old_oi = oi_hist[0][1]
+                        for ts, val in oi_hist:
+                            if ts <= target_ts:
+                                old_oi = val
+                            else:
+                                break
+                        if old_oi > 0:
+                            delta_oi_4h = (cur_oi - old_oi) / old_oi
+
+                c4 = PositioningFadeScanner.evaluate(
+                    pair=bar.symbol,
+                    current_px=bar.close,
+                    funding_z=funding_z,
+                    delta_oi_4h_pct=delta_oi_4h,
+                    highs_15m=tail_15m[:, 2],
+                    lows_15m=tail_15m[:, 3],
+                    closes_15m=tail_15m[:, 4],
+                    regime=regime,
+                    regime_1h=regime_1h,
+                    confluence_cfg=conf_cfg,
+                )
+                if c4:
+                    candidates.append(c4)
+
+            # S3: Coil Release on 15m close aligned with 1H/4H context
+            if len(tail_15m) >= 50:
+                c3 = CoilReleaseScanner.evaluate(
+                    pair=bar.symbol,
+                    highs_15m=tail_15m[:, 2],
+                    lows_15m=tail_15m[:, 3],
+                    opens_15m=tail_15m[:, 1],
+                    closes_15m=tail_15m[:, 4],
+                    volumes_15m=tail_15m[:, 5],
+                    regime=regime,
+                    funding_rate=funding_rate,
+                    regime_1h=regime_1h,
+                    confluence_cfg=conf_cfg,
+                )
+                if c3:
+                    candidates.append(c3)
+
+            # S5 & S6: O(1) intraday VWAP Exhaustion & Session ORB Retest on 15m close
+            adx_1h = (
+                compute_adx_pure(tail_1h[:, 2].tolist(), tail_1h[:, 3].tolist(), tail_1h[:, 4].tolist(), 14)
+                if len(tail_1h) >= 29
+                else 20.0
             )
-            if c3:
-                logger.info(f"[DEBUG] Candidate generated: {c3.pair} - {c3.strat}")
-                candidates.append(c3)
-
-        # ---------------- S4: POSITIONING FADE (1h) ----------------
-        if bar.timeframe == "1h" and len(tail_1h) >= 30:
-            # Real 4h Open Interest delta calculation (P1-23)
-            oi_hist = self._oi_history.get(norm_sym, [])
-            delta_oi_4h = 0.0
-            if len(oi_hist) >= 2:
-                cur_oi = oi_hist[-1][1]
-                time_span_ms = oi_hist[-1][0] - oi_hist[0][0]
-                # P1-23: Only compute 4h delta if history covers at least 3.5 hours
-                if time_span_ms >= (3.5 * 3600 * 1000):
-                    target_ts = oi_hist[-1][0] - (4 * 3600 * 1000)
-                    old_oi = oi_hist[0][1]
-                    for ts, val in oi_hist:
-                        if ts <= target_ts:
-                            old_oi = val
-                        else:
-                            break
-                    if old_oi > 0:
-                        delta_oi_4h = (cur_oi - old_oi) / old_oi
-
-            # Real 1h sweep failure detection from candle geometry
-            prior_20_high = float(np.max(tail_1h[-20:-2, 2]))
-            prev_high = float(tail_1h[-2, 2])
-            prev_close = float(tail_1h[-2, 4])
-            real_sweep_failure = (prev_high > prior_20_high and prev_close < prior_20_high)
-
-            c4 = PositioningFadeScanner.evaluate(
+            atr_15_val = feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0
+            c5 = self.s5_scanner.on_bar_15m(
                 pair=bar.symbol,
-                current_px=bar.close,
-                funding_z=funding_z,
-                delta_oi_4h_pct=delta_oi_4h,
-                highs_1h=tail_1h[:, 2],
-                lows_1h=tail_1h[:, 3],
-                closes_1h=tail_1h[:, 4],
-                regime=regime,
-                sweep_failure=real_sweep_failure,
+                bar=bar,
+                adx_1h=adx_1h,
+                atr_15=atr_15_val if atr_15_val > 0 else None,
+                risk_cfg=self.config.risk,
             )
-            if c4:
-                logger.info(f"[DEBUG] Candidate generated: {c4.pair} - {c4.strat}")
-                candidates.append(c4)
+            if c5:
+                candidates.append(c5)
 
-        # Process and publish each candidate with dynamic sizing & EV evaluation
+            eff_atr_15 = atr_15_val if atr_15_val > 0 else self.s5_scanner._get_state(
+                bar.symbol.upper().replace("/", "").replace(":", "_").replace("-", "_")
+            ).atr_15
+            if eff_atr_15 > 0:
+                c6 = self.s6_scanner.on_bar_15m(
+                    pair=bar.symbol,
+                    bar=bar,
+                    atr_15=eff_atr_15,
+                    slope_4h=slope_4h,
+                    risk_cfg=self.config.risk,
+                )
+                if c6:
+                    candidates.append(c6)
+
         for raw_cand in candidates:
             await self._process_and_publish_candidate(raw_cand, bar, norm_sym, tail_15m, tail_1h)
 
@@ -1214,6 +1244,16 @@ class StrategistService:
             quote_currency=cand_quote_curr,
             settle_currency="USDT" if cand_quote_curr == "USDT" else "INR",
             contract_type="perpetual" if raw_cand.is_futures else "spot",
+            atr_15=float(raw_cand.atr_15 if raw_cand.atr_15 > 0 else (atr_val if atr_tf == "15m" else 0.0)),
+            max_chase_px=float(
+                raw_cand.max_chase_px
+                if raw_cand.max_chase_px > 0
+                else (
+                    (entry_mid + 0.25 * (raw_cand.atr_15 or atr_val))
+                    if raw_cand.dir.upper() == "LONG"
+                    else (entry_mid - 0.25 * (raw_cand.atr_15 or atr_val))
+                )
+            ),
         )
         assert cand.quote_currency in ("USDT", "INR", "USD"), f"Invalid quote_currency {cand.quote_currency}"
 

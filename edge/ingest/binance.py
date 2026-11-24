@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import time
 from collections.abc import Callable, Coroutine
@@ -54,6 +55,7 @@ class BinanceFeed:
         self.symbols = [self._normalize_symbol(s) for s in raw_symbols if s]
         if not self.symbols:
             self.symbols = ["btcusdt"]
+        self._active_symbols_upper: set[str] = {s.upper() for s in self.symbols}
 
         self.timeframes = timeframes or ["1m", "5m", "15m", "1h", "4h"]
         self.on_bar_cb = on_bar_cb
@@ -109,29 +111,37 @@ class BinanceFeed:
         return f"{self.BASE_PUBLIC_WS_URL}?streams={'/'.join(streams)}"
 
     def build_market_stream_url(self) -> str:
-        """Streams for /market: klines, markPrice@1s, and !forceOrder@arr."""
+        """Streams for /market: klines, combined !markPrice@arr@1s, and !forceOrder@arr."""
         streams: list[str] = []
         for sym in self.symbols:
             for tf in self.timeframes:
                 streams.append(f"{sym}@kline_{tf}")
-            streams.append(f"{sym}@markPrice@1s")
+        streams.append("!markPrice@arr@1s")
         streams.append("!forceOrder@arr")
         return f"{self.BASE_MARKET_WS_URL}?streams={'/'.join(streams)}"
 
     @fail_closed(default_return=None)
     async def process_message(self, raw_msg: str) -> None:
-        """Parse incoming WebSocket message, check sequence IDs, and dispatch events."""
+        """Parse incoming WebSocket message (dict or array frame), check sequence IDs, and dispatch events."""
         envelope = json.loads(raw_msg)
         data = envelope.get("data", envelope) if isinstance(envelope, dict) else envelope
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    await self._process_single_event(item, filter_active_mark=True)
+            return
         if not isinstance(data, dict):
             return
+        await self._process_single_event(data, filter_active_mark=False)
 
+    async def _process_single_event(self, data: dict[str, Any], filter_active_mark: bool = False) -> None:
+        """Process a single Binance event payload safely."""
         event_type = data.get("e")
 
         # 1. Kline Event
         if event_type == "kline":
             k = data.get("k", {})
-            symbol = data.get("s", "BTCUSDT").upper()
+            symbol = str(data.get("s", "BTCUSDT")).upper()
             tf = str(k.get("i", "1m"))
             bar = Bar(
                 venue="binance",
@@ -148,6 +158,7 @@ class BinanceFeed:
                 trades=int(k.get("n", 0)),
                 is_closed=bool(k.get("x", False)),
                 stale=False,  # P1-8: Decoupled from depth sequence gaps
+                taker_buy_vol=float(k.get("V", 0.0) or 0.0),
             )
             if self.on_bar_cb:
                 await self.on_bar_cb(bar)
@@ -156,8 +167,8 @@ class BinanceFeed:
         elif event_type == "depthUpdate":
             sym = str(data.get("s", "")).upper()
             stream_key = f"{sym}_depth"
-            u = int(data.get("u", 0))  # Final update ID in event
-            pu = int(data.get("pu", 0))  # Previous final update ID
+            u = int(data.get("u", 0))
+            pu = int(data.get("pu", 0))
             ts = int(data.get("E", time.time() * 1000))
 
             last_u = self._last_u.get(stream_key)
@@ -179,17 +190,11 @@ class BinanceFeed:
                     if best_bid > 0 and best_ask > 0:
                         mid = (best_bid + best_ask) / 2.0
                         spread_bps = ((best_ask - best_bid) / mid) * 10000.0
-
-                        # Calculate cumulative depth within ±0.5% of mid (P2-7).
-                        # Binance depth20 stream delivers top-20 bid/ask levels. For major perpetuals (BTC, ETH, etc.),
-                        # 20 levels span well within ±0.5% (typically 0.01% - 0.10%). For wider books, boundary filtering
-                        # prevents phantom deep liquidity. If boundary filtering yields zero on valid books, fallback to
-                        # full top-20 cumulative notional to prevent false zero-depth vetoes in Gate G11.
                         bid_boundary = mid * 0.995
                         ask_boundary = mid * 1.005
-                        depth_05 = sum(float(p) * float(q) for p, q in bids if float(p) >= bid_boundary) + \
-                                   sum(float(p) * float(q) for p, q in asks if float(p) <= ask_boundary)
-
+                        depth_05 = sum(float(p) * float(q) for p, q in bids if float(p) >= bid_boundary) + (
+                            sum(float(p) * float(q) for p, q in asks if float(p) <= ask_boundary)
+                        )
                         depth_evt = DepthEvent(
                             ts=ts,
                             venue="binance",
@@ -207,17 +212,43 @@ class BinanceFeed:
                         f"[BINANCE_DEPTH] Calculation error on {sym}: {depth_err}",
                     )
 
-        # 3. Mark Price Event (Extract mark price, index price, funding rate)
+        # 3. Mark Price Event (supports combined !markPrice@arr@1s including TradFi XAUUSDT)
         elif event_type == "markPriceUpdate":
-            sym = str(data.get("s", "BTCUSDT")).upper()
-            ts = int(data.get("E", time.time() * 1000))
-            mark_price = float(data.get("p", 0.0))
-            index_price = float(data.get("i", mark_price))
-            funding_rate = float(data.get("r", 0.0))
-            next_funding_ts = int(data.get("T", ts + 28800000))
+            sym = str(data.get("s", "")).upper()
+            if not sym:
+                return
+            if filter_active_mark and sym not in self._active_symbols_upper:
+                return
+            try:
+                ts = int(data.get("E") or time.time() * 1000)
+                raw_p = data.get("p")
+                if raw_p is None or raw_p == "":
+                    return
+                mark_price = float(raw_p)
+                raw_i = data.get("i")
+                index_price = float(raw_i) if (raw_i not in (None, "")) else mark_price
+                raw_r = data.get("r")
+                funding_rate = float(raw_r) if (raw_r not in (None, "")) else 0.0
+                next_funding_ts = int(data.get("T") or (ts + 28800000))
+                if not (
+                    math.isfinite(mark_price)
+                    and math.isfinite(index_price)
+                    and math.isfinite(funding_rate)
+                    and mark_price > 0.0
+                ):
+                    self._log_rate_limited_warning(
+                        f"mark_nan_{sym}",
+                        f"[BINANCE_MARK] Skipping non-finite mark frame for {sym}",
+                    )
+                    return
+            except (TypeError, ValueError) as mark_err:
+                self._log_rate_limited_warning(
+                    f"mark_parse_{sym}",
+                    f"[BINANCE_MARK] Malformed mark frame for {sym}: {mark_err}",
+                )
+                return
 
-            if mark_price > 0:
-                self._latest_mark_price[sym] = mark_price
+            self._latest_mark_price[sym] = mark_price
 
             if self.on_tick_cb:
                 tick = Tick(
@@ -230,7 +261,7 @@ class BinanceFeed:
                 )
                 await self.on_tick_cb(tick)
 
-            if self.on_mark_cb and index_price > 0:
+            if self.on_mark_cb and index_price > 0.0:
                 basis_bps = ((mark_price - index_price) / index_price) * 10000.0
                 mark_event = MarkPriceEvent(
                     venue="binance",
@@ -242,8 +273,7 @@ class BinanceFeed:
                 )
                 await self.on_mark_cb(mark_event)
 
-            # P1-11: Funding rate CAN be 0.0 (a legitimate market state). Do not drop when 0.0.
-            if self.on_funding_cb and funding_rate is not None:
+            if self.on_funding_cb:
                 ann_rate = funding_rate * 3.0 * 365.0
                 fund_event = FundingEvent(
                     venue="binance",
