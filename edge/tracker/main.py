@@ -266,7 +266,7 @@ async def main() -> None:
     tracker = TradeTracker(db=db, nats_client=bus, poll_interval_s=1.0)
     svc = TrackerService(tracker, db, bus, pnl_ledger=pnl_ledger)
 
-    breaker = MemoryBreaker(memory_max_mb=160, proc_name="A8:tracker")
+    breaker = MemoryBreaker(memory_max_mb=256, proc_name="A8:tracker")
 
     async def heartbeat_loop() -> None:
         logger.info("[TRACKER] Heartbeat loop started (proc=A8:tracker).")
