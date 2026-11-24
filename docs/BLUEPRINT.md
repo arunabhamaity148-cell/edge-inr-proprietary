@@ -1,142 +1,106 @@
-# EDGE | INR Quant — Single Source of Truth (SSOT) Blueprint
-> **Institutional Quantitative Crypto Derivatives Engine**  
+# EDGE | INR Quant — System Blueprint (SSOT) & Quant Math
+
+> **Single Source of Truth: Axioms A1–A8, Capital Protection & Indian VDA Tax Math**  
 > *Author & System Architect: Arun — The Crypto Researcher*  
-> *Target Execution: CoinDCX Futures / Delta Exchange India (INR Capital Tracking) & Binance USDT-M (Market Data Reference)*  
-> *Language: Benglish (Romanized Bengali) with Standard Technical English Terms*
+> *Language: Beginner-Friendly Benglish*
 
 ---
 
-## 1. System Philosophy & Design Axioms (A1–A8)
+## 1. The 8 Non-Negotiable Axioms (`A1`–`A8`)
 
-Ei document ta holo puro **EDGE | INR Quant** platform-er Single Source of Truth (SSOT). Codebase-e kono notun change, feature ba refactor korar aage ei axioms gulo follow kora mandatory. Kono code jodi ei rules gulo violate kore, seta system-e reject kora hobe.
+Ei 8-ta niyom **EDGE | INR Quant**-er foundation. Kono notun feature ba code change jodi ei niyom bhange, seta production-e accept kora hoy na:
 
-### Axiom A1 — Manual Execution Horizon (Signal-Only Model)
-- Amader system holo completely `SIGNAL_ONLY`. System kokhono kono exchange-er API private trading key store kore na ba nijer theke auto-order execute kore na.
-- Code-er moddhe `LiveExecutionEngine.execute_order` strictly `NotImplementedError` raise kore.
-- Karon: Ekjon human operator ba trader Telegram-e signal card dekhe porashona kore exchange-e manual order place korte minimum 60 theke 180 seconds time ney. Tai sub-second high-frequency scalping ekhane worthless. Amader shob strategy 1H theke 24H horizon-er swing ebong position capture korar jonno design kora.
-
-### Axiom A2 — Cost Floor First, Edge Second (VDA Tax & Fee Reality)
-- Indian crypto exchange (CoinDCX / Delta India)-te trade korte gele round-trip taker fee (~0.20% × 2), spread (~0.10%), 1% TDS per leg ebong 30% flat tax (+4% cess = 31.2% gross tax without loss offset) thake.
-- Tai minimum expected move 1.5% theke 2.0%-er niche hole sei trade kora arithmetics-e loss. Tai low-frequency, high-conviction setup (weekly 3 theke 8 signals in production, max 100 signals per day in paper testing) amader feature, kono limitation noy.
-
-### Axiom A3 — Fail-Closed Safety Architecture
-- System-er protiti subsystem-er default behavior holo "no signal", kokhono "force signal" noy.
-- Jodi NATS connection drop kore, market feed 1 second-er beshi stale hoye jay, Veto engine crash kore ba Telegram ack delay hoy—system sathe sathe fail-closed mode-e jabe ebong shob candidate signal reject korbe.
-
-### Axiom A4 — Calibration Before Thresholds (PAVA Calibration)
-- Sudhumatro raw composite score (jemon `confidence > 0.85`) diye real trading hoy na. Raw score ke empirical win probability-te convert korte pure NumPy Pool Adjacent Violators Algorithm (PAVA) isotonic calibrator use kora hoy. Calibrated probability ebong Brier score verify na kore kono live signal Telegram-e pathano hoy na.
-
-### Axiom A5 — Zero Pandas & No Heavy ML in Hot Path
-- Dual 1 GB RAM low-cost VPS-e system run korar jonno production hot-path-e `pandas` ba heavy machine learning library (PyTorch, TensorFlow) completely prohibited.
-- Shob calculation standard library Python, `msgspec`, `numpy`, ebong `aiosqlite`-e deterministic O(1) time complexity-te kora hoy. Heavy ML model sudhu offline research machine-e cholte pare.
-
-### Axiom A6 — Versioned & Frozen Parameters
-- Shob parameters `config/edge.yaml`-e centrally version kora thake. Backtest ba OOS (Out-of-Sample) data dekhe manual cherry-picking ba overfit parameters prottahar kora hoyeche.
-
-### Axiom A7 — Asymmetry of News (News Only Vetoes)
-- Kono bhalo news ba positive headline kokhono buy trigger korte pare na. Positive news fake pump hote pare. News module (`edge/news/`) sudhumatro adverse/bad macro news ele trade VETO korar odhikar rakhe.
-
-### Axiom A8 — Honest Limits & Capital Invariance
-- Realized loss ebong portfolio drawdown limit prottaho monitor kora hoy. Daily limit (-1.5%), Weekly limit (-4.0%), ebong Monthly limit (-8.0%) breach hole system auto killswitch latch kore trade bondho kore dey. Hard maximum risk per trade strictly $\le 2.0\%$ of equity.
+1. **Axiom A1 — Strictly `SIGNAL_ONLY` (Zero Automated Orders):**  
+   System kokhono exchange-e API secret key niye auto-trade kore na (`LiveExecutionEngine.execute_order` strictly `NotImplementedError` raise kore). Human trader Telegram-e signal card dekhe 15–45 second-e manual **Post-Only Limit Order** bosay Delta Exchange India ba CoinDCX-e.
+2. **Axiom A2 — Cost Floor First, Alpha Second (Fee + Slippage + Tax):**  
+   Indian crypto tax (**30% + 4% cess = 31.2%** + **1% TDS**) ebong spread/fee cross na korte parle trade kora mane sure loss. Tai protiti strategy-r target **Hybrid Cost-Floored ATR Hurdle** (`65–120 bps` floor or `k_tf * atr_pct`) clear korte hoy.
+3. **Axiom A3 — Fail-Closed Safety Always:**  
+   Kono data missing thakle, feed `> 60s` stale hole, DB unreadable hole, ba process heartbeat `> 90s` missing thakle system **default "NO TRADE"** (instant VETO) kore — kokhono guess kore signal pathay na.
+4. **Axiom A4 — Calibration Before Thresholds (PAVA + Soft-Confluence):**  
+   Sudhu raw signal score diye fire hoy na. Phase 2-te **Core-Anchored Soft-Confluence** raw setup quality map kore, ebong **PAVA Isotonic Calibrator** historical win probability calculate kore Brier Score diye track rakhe.
+5. **Axiom A5 — Zero `pandas` / Zero Heavy ML in Production:**  
+   Dual 1 GB RAM VPS-e `pandas`, `PyTorch`, ba `TensorFlow` forbidden. Shob Phase 2 alpha/risk modules (`confluence.py`, `s5_vwap.py`, `s6_orb.py`, `risk_caps.py`) pure-Python `__slots__` ebong `O(1)` math diye lekha.
+6. **Axiom A6 — Versioned Config (`config/edge.yaml`) + Cohort A/B Audit:**  
+   Shob parameters ek jaygay versioned thake ebong live adjustments zero hindsight cherry-picking chara track hoy. `signals.cohort` ("A" vs "B") diye legacy baseline ar scaled rules-er performance compare kora hoy.
+7. **Axiom A7 — News Can ONLY Veto (Never Buy):**  
+   Good news dekhe FOMO entry neya prohibited. News Engine (`edge-news`) sudhu structural adverse news ba macro blackout-e trade **stop** korte pare.
+8. **Axiom A8 — Honest Capital & Portfolio Drawdown Invariance:**  
+   Base risk ekhon **`0.50%` per trade** (hard cap **`<= 2.0%`**). Portfolio-te Daily (`-3.0%`), Weekly (`-6.0%`), ebong Monthly (`-10.0%`) realized loss limit breach hole system auto killswitch lock kore.
 
 ---
 
-## 2. Mathematical Axioms & Core Formulas
+## 2. Core Mathematical Formulas (With Simple Examples)
 
-### 2.1 Capital Protection & Position Sizing
-- Equity calculation:
-  $$\text{Risk Amount (INR)} = \text{Equity} \times \text{risk\_pct} \times \text{size\_multiplier}$$
-- Hard Invariant:
-  $$\text{notional} \times d_{\text{sl}} \le 0.02 \times \text{equity} \times (1 + 10^{-9})$$
-- Liquidation distance buffer ($d_{\text{liq}}$) leverage $L$-er jonno:
+### 2.1 Position Risk & Liquidation Buffer
+Protiti trade-e koto taka loss risk hobe ta fix thake:
+$$\text{Risk Amount} = \text{Equity} \times \text{risk\_pct} \times \text{size\_multiplier}$$
+
+*Example:* Apnar paper equity ₹`5,00,000` (`~$5,555.56` USDT @ `90.0` INR/USDT).
+- Base risk = `0.50%` (`0.005`) $\implies$ **Tier-1 (`1.00x`)** risk = ₹`2,500` (`$27.78` USDT).
+- Jodi signal **Tier-2 (`0.65x`)** hoy ebong ekta soft degrader (`0.60x`) thake, tahole `combined_multiplier = 0.65 * 0.60 = 0.39` ($\ge 0.25$ floor pass), tai risk = ₹`2,500 * 0.39 = ₹975`.
+- **Liquidation Distance Safety (`G07`):**
   $$d_{\text{liq}} = \text{entry} \times \max\left(0.005, \frac{1}{L} - 0.005\right)$$
-  Eta ensure kore je stop-loss ($d_{\text{sl}}$) kokhono liquidation price-er kache ba pore na jay.
+  Stop-Loss distance ($d_{\text{sl}}$)-er cheye liquidation distance kompokkhe **`8x`** dure thakte hobe (`d_liq / d_sl >= 8.0`), jate spike-e exchange liquidation na khete hoy.
 
-### 2.2 Rolling Robust Z-Score Calculation
-Outlier-resistant normalization-er jonno rolling median ebong Median Absolute Deviation (MAD) use kora hoy:
-$$z = \frac{x - \text{median}(X)}{1.4826 \times \text{MAD}(X) + \epsilon}$$
-Jekhane $1.4826$ factor normal distribution standard deviation-er shathe consistency ensure kore ebong $\epsilon = 10^{-8}$ zero-division protect kore.
+### 2.2 Core-Anchored Soft-Confluence (`edge/strategies/confluence.py`)
+Ager system-e sob condition `True` hole tobei trade hoto (ebong ekta metric 0.01 kom thaklei 100% setup reject hoye jeto). Ekhon:
+1. **100-Bar EWMA Standardization:** Protiti continuous metric `x_i` rolling EWMA mean/std diye standardize hoy ebong `[-1.0, +3.0]` range-e clip hoy.
+2. **Core Anchor Check:** Protiti strategy-r ekta structural Core Anchor thaktei hobe (`z_core >= 1.2` for **T1**, `z_core >= 1.0` for **T2**; `< 1.0` hole direct **REJECT**).
+3. **Weighted Confluence Logistic Score:**
+   $$S = \frac{\sum w_i z_i}{\sum w_i}, \qquad \text{Confidence} = \min\left(0.95,\; \frac{1}{1 + e^{-k(S - m)}}\right)$$
+   (`k = 1.8`, `m = 0.35`). Ete strong primary edge thakle choto-khato noisy metric-e puro setup nosto hoy na.
 
-### 2.3 PAVA Isotonic Win Probability Calibration
-Raw candidate composite score $S \in [0, 1]$ theke calibrated empirical probability $P(\text{Win}) \in [0, 1]$ calculate kora hoy Pool Adjacent Violators Algorithm (PAVA) monotonic regression-er sahajye:
-$$\min_{\hat{y}} \sum_{i=1}^n w_i (y_i - \hat{y}_i)^2 \quad \text{subject to } \hat{y}_1 \le \hat{y}_2 \le \dots \le \hat{y}_n$$
-Calibrator performance check kora hoy Brier Score diye:
-$$\text{BS} = \frac{1}{N} \sum_{t=1}^N (f_t - o_t)^2$$
-Jekhane $f_t$ holo predicted probability ebong $o_t \in \{0, 1\}$ holo actual binary outcome.
+### 2.3 Hybrid Cost-Floored ATR Expected-Move Hurdle (`edge/execution/cost_model.py`)
+Ager static `1.5%` move requirement quiet market-e BTC/ETH signals block korto. Ekhon dynamic formula holo:
+$$\text{hurdle\_pct} = \max\left(k_{\text{tf}} \times \frac{\text{ATR}_{\text{tf}}}{\text{Entry Price}},\;\; \text{tier\_floor\_pct}\right)$$
+- `k_15m = 1.8`, `k_1h = 1.2`
+- Tier Floors: `BTC/XAU = 65 bps (0.65%)`, `ETH/BNB = 75 bps (0.75%)`, `SOL/XRP/DOGE/LTC/BCH/AVAX/NEAR = 100 bps (1.00%)`, `LINK/ADA/UNI/AAVE = 120 bps (1.20%)`.
+- *Safety Guard:* ATR missing ba `0` hole crash na kore direct `tier_floor_pct`-te fallback kore.
 
-### 2.4 Indian VDA Tax & 1% TDS Accounting
-- Har ekta sell leg ba trade close-e 1% TDS kata hoy exchange theke. System-er P&L ledger-e eta balance-sheet receivable hishabe track hoy.
-- Net trading gains-er upor flat 30% tax + 4% cess = 31.2% deduct kore net real capital growth ledger update kora hoy, jaate operator shobshomoy true post-tax returns dekhte pay.
+### 2.4 Indian VDA Tax (`31.2%`) & `1% TDS` Reality
+- Spot/unregulated rails-e protiti sell-e `1% TDS` track hoy (`tds_rate: 0.01`).
+- Realized trading gains-er upor `31.2%` (`30% VDA + 4% health & education cess`) ledger-e adjust hoy jate `/pnl`-e apni **true post-tax return** dekhen.
+- Futures execution-e (`Delta India / CoinDCX INR-M` USDT perp) round-trip fee (~5 bps taker / ~2 bps maker per leg) + funding carry + expected slippage bad diye `EV_net >= 15.0 bps` thakte hobe.
 
 ---
 
-## 3. End-to-End Pipeline Data Flow
+## 3. End-to-End Pipeline Flow (Phase 2)
 
 ```
-[Binance WS / CoinDCX REST]
-             │
-             ▼
-      (edge-ingest) ──────────► v2.bar.<venue>.<symbol>.<tf> (Closed Bars Only)
-             │
-             ▼
-     (edge-features) ─────────► Feature Vector (ATR, VWAP, RVOL, Donchian, BB)
-             │
-             ▼
-    (edge-strategist) ────────► Candidate Proposal (S1, S2, S3, S4)
-             │                  via NATS `edge.signal.candidate`
-             ▼
-        (edge-veto) ──────────► Evaluates G01–G20 Hard Gates + S1–S6 Degraders
-             │                  Applies PAVA Isotonic Calibration & Merkle Hash
-             ├── [REJECT] ────► `edge.veto.decision` (state=VETO) -> Veto Log
-             │
-             └── [PASSED] ────► `edge.veto.decision` (state=FIRE_T1/T2/T3)
-                                       │
-                                       ▼
-                                  (edge-tg)
-                                       │
-                                       ▼
-                       [Interactive Telegram Signal Card]
-                                       │
-                        (Operator Manual Execution)
-                                       │
-                                       ▼
-                   Telegram Command: `/fill <sig_id> <px> <qty>`
-                                       │
-                                       ▼
-                                 (edge-tracker)
-                                       │
-                        Updates SQLite DB (`signals` & `trades`)
-                        Tracks Trailing SL, TP1, TP2 & PnL Ledger
+[Binance WSS: depth20@500ms + kline + !markPrice@arr@1s]
+                          │
+                          ▼
+               (edge-ingest -> NATS)
+                          │
+                          ▼
+          (edge-features: Closed Bars Only)
+                          │
+                          ▼
+   (edge-strategist: S1 1h · S2–S6 15m + Hybrid ATR Hurdle)
+                          │  `edge.signal.candidate` (+ atr_15, max_chase_px)
+                          ▼
+  (edge-veto: G01–G20 + 6-Cluster/BTC-Beta Caps + PAVA + Cohort)
+        ├── [VETO / WATCHLIST] ──► `veto_log` + `kill_funnel`
+        └── [FIRE_T1 / FIRE_T2] ─► `edge.veto.decision`
+                                         │
+                                         ▼
+              (edge-tg: T+15s Post-Close Check via v2.tick/mark)
+                    ├── [SL Breached] ──► Abort + `INVALIDATED_DELAY`
+                    └── [Intact] ──────► Telegram Limit-Zone Card -> `SENT`
+                                               │
+                                 [Trader places Post-Only Limit & clicks ACK/FILL]
+                                               │
+                                               ▼
+                        (edge-tracker -> SQLite WAL: signals/fills/audit/pnl)
 ```
 
 ---
 
-## 4. Single-Writer SQLite Discipline
+## 4. Sole-Writer SQLite Discipline
 
-Concurrency lock ebong database corruption theke bachte system-e **Sole-Writer SQLite Rule** apply kora hoy:
-- Sudhumatro `edge-tracker` (`edge/tracker/main.py`) holo `signals`, `trades`, ebong `pnl_ledger` table-er official authorized writer.
-- Baki services (`edge-veto`, `edge-tg`, `edge-watchdog`) sudhu read query chalate pare ba specific isolated audit table (jemon `veto_log`, `telemetry`, `config`) update kore.
-- Shob connection-e mandatory SQLite PRAGMAs enforce kora hoy:
-  ```sql
-  PRAGMA journal_mode = WAL;
-  PRAGMA synchronous = NORMAL;
-  PRAGMA busy_timeout = 5000;
-  PRAGMA foreign_keys = ON;
-  ```
+`/var/lib/edge/edge.db`-te concurrent lock ar corruption atkate:
+- **Sole-Writer for `signals` / `pnl_ledger`:** Sudhu **`edge-tracker`** core trade lifecycle tables (`signals`, `fills`, `trade_transitions`, `pnl_ledger`) write kore (TG emergency/manual handlers chara).
+- **Scoped Audit Writers:** `edge-veto` sudhu `veto_log` ebong `kill_funnel`-e write kore; `edge-tg` sudhu `tg_broadcasts` ebong `signal_execution_audit` update kore; `edge-watchdog` sudhu `metrics` ar `config (k, v)` killswitch latch handle kore.
 
 ---
-
-## 5. Summary of System Constraints
-
-| Item | Constraint Specification | Enforced By |
-|---|---|---|
-| **Execution Mode** | `SIGNAL_ONLY` (Strict Manual Execution) | `LiveExecutionEngine` (raises `NotImplementedError`) |
-| **Data Frame Library** | Pure Python Standard Library, `msgspec`, `numpy` (Zero `pandas`) | AST Scanner in `verify.py` & Codebase Lint |
-| **Process RSS Memory** | $<180$ MB per process ($<256$ MB for tracker) | Active `MemoryBreaker` with automatic self-restart |
-| **Max Concurrent Positions** | 5 simultaneous active trades (Paper Trading limit) | `config/edge.yaml` & Gate G13 in `edge/veto/gates.py` |
-| **Max Weekly Signals** | 100 signals (configured for high throughput paper testing) | `config/edge.yaml` & Gate G16 in `edge/veto/gates.py` |
-| **Max Capital Risk** | $\le 2.0\%$ of total equity per trade | Risk clamp in `edge/veto/gates.py` & `edge/risk/` |
-| **Emergency Shutdown** | Fail-closed immediate latch | `/kill` & `/pause` Telegram commands + Watchdog |
-
----
-*Blueprint version 2.0.0 — Verified & Confirmed for Institutional Dual-VPS Production.*
+*Blueprint Version: Phase 2 Production Baseline (`edge-inr-proprietary`).*

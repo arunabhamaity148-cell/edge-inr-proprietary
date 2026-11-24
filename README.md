@@ -1,231 +1,133 @@
-# EDGE | INR Quant — প্রাতিষ্ঠানিক ক্রিপ্টো ডেরিভেটিভস ট্রেডিং সিস্টেম
-> **অটোমেটেড আলফা অ্যানালিসিস এবং নন-কাস্টোডিয়াল সিগন্যাল প্ল্যাটফর্ম**  
-> *নির্মাতা ও ব্রান্ডিং: **Arun — The Crypto Researcher***  
-> *টার্গেট এক্সচেঞ্জ: Binance Futures (USDT-M) মার্কেট ডেটা ও CoinDCX Futures / Delta Exchange India (INR ক্যাপিটাল ট্র্যাকিং)*
+# EDGE | INR Quant — Beginner Master Guide (Benglish)
+
+> **Signal-Only Quantitative Crypto Derivatives Research & Alert Platform**  
+> *Author & System Architect: **Arun — The Crypto Researcher***  
+> *Market Data: Binance Futures (USDT-M WebSocket) · Manual Execution: Delta Exchange India INR / CoinDCX INR-M*  
+> *Current Production Baseline: **Phase 2** (`15 Pairs · Core-Anchored Soft-Confluence · S1–S6 · Cluster & BTC-Beta Caps · Limit-Zone Cards`)*
 
 ---
 
-## ১. সিস্টেম ওভারভিউ (System Overview)
+## 1. Ei System-ta Ki ebong Keno `SIGNAL_ONLY`?
 
-**EDGE | INR Quant** হলো একটি প্রাতিষ্ঠানিক মানের (institutional-grade) হাইব্রিড কোয়ান্ট ট্রেডিং এবং সিগন্যাল জেনারেশন ইঞ্জিন। এই সিস্টেমের মূল লক্ষ্য হলো গ্লোবাল পার্পেচুয়াল মার্কেট (**Binance USDT-M**) এবং ভারতীয় অভ্যন্তরীণ লিকুইডিটির (**CoinDCX / Delta Exchange India**) মধ্যকার মার্কেট অসামঞ্জস্য (inefficiencies), বেসিস ডিসলোকেশন, লিকুইডিটি সুইপ এবং ভোলাটিলিটি ব্রেকআউট নির্ভুল গাণিতিক নিয়মে শনাক্ত করা।
+**EDGE | INR Quant** ekta automated quantitative market scanner ebong risk-filtering engine. Sohoj bhashay bolle: ei software-ta 24 ghonta crypto market (15-ta pair) scan kore, math diye high-probability trade setup khuje bar kore, 20-ta safety check (Veto Gates) pass korle apnar Telegram-e ekta clean **Signal Card** pathay — kintu **nijer theke kono din order place kore na.**
 
-এই প্ল্যাটফর্মটি সম্পূর্ণ **"ক্যাপিটাল-ফার্স্ট" (Capital-First Philosophy)** নীতির ওপর প্রতিষ্ঠিত—অর্থাৎ এখানে লাভের চেয়ে মূলধন সুরক্ষা (capital preservation) সর্বাধিক অগ্রাধিকার পায়। কোনো সিগন্যালে সামান্যতম ঝুঁকি বা ত্রুটি থাকলে তা ২০টি ভেটো গেট (Veto Gates)-এর মাধ্যমে তৎক্ষণাৎ বাতিল (fail-closed) করা হয়।
-
-### প্রধান অলঙ্ঘনীয় নিয়মাবলী (Non-Negotiable Invariants)
-
-1. **`SIGNAL_ONLY` নন-কাস্টোডিয়াল আর্কিটেকচার (Non-Custodial Boundary):**
-   সিস্টেমে কোনো এক্সচেঞ্জ ট্রেডিং এপিআই প্রাইভেট কি (Private Key) লোড করা হয় না। কোডের ভেতরে `LiveExecutionEngine.execute_order` সরাসরি `NotImplementedError` রেইজ করে। সিস্টেমটি মার্কেট স্ক্যান করে টেলিগ্রাম চ্যানেলে বিশদ সিগন্যাল কার্ড পাঠায়। ট্রেডার নিজের হাতে CoinDCX বা Delta Exchange-এ অর্ডার প্লেস করেন এবং টেলিগ্রাম কমান্ডের (`/fill`, `/close`, `/tp`, `/sl`) মাধ্যমে পিঅ্যান্ডএল (P&L) আপডেট করেন।
-2. **জিরো `pandas` ফুটপ্রিন্ট (Zero Pandas Overhead):**
-   সাধারণ ১ জিবি (1 GB RAM) ভিপিএস নোডে যাতে মেমরি ক্র্যাশ বা ল্যাগ না হয়, সেজন্য সম্পূর্ণ সিস্টেমে `pandas` ব্যবহার সম্পূর্ণ নিষিদ্ধ। সব ডেটা প্রসেসিং স্ট্যান্ডার্ড লাইব্রেরি, `msgspec`, `numpy`, এবং অ্যাসিঙ্ক্রোনাস `aiosqlite`-এর মাধ্যমে পরিচালিত হয়।
-3. **ফেল-ক্লোজড সেফটি (Fail-Closed Safety):**
-   যদি নেটওয়ার্ক ডিসকানেক্ট হয়, লাইভ ডেটা ফিড ১ সেকেন্ডের বেশি বাসি (stale) হয়ে যায়, বা কোনো অনাকাঙ্ক্ষিত এরর আসে—সিস্টেম নতুন সিগন্যাল বন্ধ করে দেয় এবং সেফ মোডে চলে যায়।
-4. **স্মার্ট মেমরি সুরক্ষা (MemoryBreakers):**
-   প্রতিটি ব্যাকগ্রাউন্ড প্রসেসে সক্রিয় `MemoryBreaker` যুক্ত রয়েছে যা মেমরি ১৮০ মেগাবাইট (এবং ট্র্যাকার প্রসেসে ২৫৬ মেগাবাইট) অতিক্রম করলেই নিয়ন্ত্রিতভাবে প্রসেস রিসেট করে ক্যাপিটাল ও স্টেট সুরক্ষিত রাখে।
+### Keno Strictly `SIGNAL_ONLY` (No Auto-Trading)?
+1. **Non-Custodial Security (Zero Private Key Risk):**  
+   Amader server-e kono exchange API secret key ba trading permission store kora hoy na. Code-er moddhe `LiveExecutionEngine.execute_order` strictly `NotImplementedError` throw kore. Tai server hack holeo apnar taka churi howar chance zero.
+2. **Indian VDA Tax Reality (31.2% Tax + 1% TDS):**  
+   India-te Crypto/VDA trade korle per profitable trade-e **30% flat tax + 4% cess = 31.2% tax** lagte pare ebong **loss offset allow kore na** (spot/unregulated rails-e) ar **1% TDS** deduct hoy. Tai Delta Exchange India (INR settled futures/options) ba CoinDCX INR-M-e choto choto noise scalp korle fee + slippage + tax-ei account shesh hoye jabe.
+   - Tai amader goal holo **kom kintu high-conviction, cost-cleared signals** — jekhane trader 15–45 second time niye manually **Post-Only Limit Order** bosate pare.
 
 ---
 
-## ২. ডুয়াল-ভিপিএস আর্কিটেকচার (Dual-VPS Architecture)
+## 2. Dual-VPS Architecture (1GB RAM Each)
 
-সিস্টেমটি দুটি কম খরচের উবুন্টু ২২.০৪ (Ubuntu 22.04 LTS, 1 GB RAM) সার্ভারে বিভক্ত হয়ে পরিচালিত হয়। এদের মধ্যে যোগাযোগ সুরক্ষিত রাখতে **AutoSSH এনক্রিপ্টেড লুপব্যাক টানেল** (`127.0.0.1:4222`) ব্যবহার করা হয়:
+Oracle Cloud-er duto sosta **1 GB RAM VPS** (`amd-micro-1` ebong `amd-micro-2`) mile puro system-ta chalay. Duto server-er moddhe public internet diye NATS port khola thake na — ekta encrypted **AutoSSH loopback tunnel (`127.0.0.1:4222`)** diye tara kotha bole.
 
 ```
-                            [ বাহ্যিক মার্কেট ডেটা ফিড ]
-                         Binance USDT-M  ·  CoinDCX INR
-                                        │
-         ┌──────────────────────────────┴──────────────────────────────┐
-         ▼                                                             ▼
- ┌───────────────────────────────────────┐   AutoSSH Tunnel    ┌───────────────────────────────────────┐
- │          VPS-A: কোর আলফা নোড          │  (Encrypted Loopback│           VPS-B: রিস্ক ও গেট নোড      │
- │          মেমরি বাজেট: 1024 MB RAM    │   127.0.0.1:4222)   │          মেমরি বাজেট: 1024 MB RAM    │
- ├───────────────────────────────────────┤                     ├───────────────────────────────────────┤
- │ • edge-nats (NATS 2.10 মেসেজ বাস)     │◄═══════════════════►│ • nats-tunnel (AutoSSH টানেল সার্ভিস)  │
- │ • edge-ingest (মার্কেট ডেটা ইনজেস্ট) │                     │ • edge-news (ম্যাক্রো ও রেগুলেটরি RSS) │
- │ • edge-features (O(1) বার ইঞ্জিন)     │                     │ • edge-veto (২০টি হার্ড ভেটো গেট)     │
- │ • edge-strategist (S1-S4 স্ট্র্যাটেজি)│                     │ • edge-tracker (P&L লেজার ও স্টেট)    │
- │                                       │                     │ • edge-tg (টেলিগ্রাম কন্ট্রোল বট)    │
- │                                       │                     │ • edge-watchdog (সিস্টেম মনিটর)       │
- └───────────────────────────────────────┘                     └───────────────────────────────────────┘
-                                                                               │
-                                                                               ▼
-                                                                   [ অনুমোদিত টেলিগ্রাম চ্যানেল ]
-                                                                     (ম্যানুয়াল এক্সিকিউশন ও কন্ট্রোল)
+                         [ EXTERNAL MARKET DATA ]
+                Binance USDT-M WS (15 Pairs) · CoinDCX Feeds
+                                     │
+         ┌───────────────────────────┴───────────────────────────┐
+         ▼                                                       ▼
+┌─────────────────────────────────────┐  AutoSSH Tunnel  ┌─────────────────────────────────────┐
+│   VPS-A (amd-micro-1): CORE ALPHA   │   (Encrypted     │   VPS-B (amd-micro-2): RISK & GATE  │
+│   RAM Budget: 1024 MB               │  127.0.0.1:4222) │   RAM Budget: 1024 MB               │
+├─────────────────────────────────────┤                  ├─────────────────────────────────────┤
+│ • edge-nats (NATS 2.10 JetStream)   │◄════════════════►│ • nats-tunnel (AutoSSH forwarder)   │
+│ • edge-ingest (depth500ms + !markArr│                  │ • edge-news (RSS macro/news guard)  │
+│ • edge-features (O(1) Ring Buffers) │                  │ • edge-veto (G01-G20 + Beta/Cluster)│
+│ • edge-strategist (S1-S6 Scanners)  │                  │ • edge-tracker (Sole SQLite Writer) │
+│                                     │                  │ • edge-tg (Telegram Bot + T+15s)    │
+│                                     │                  │ • edge-watchdog (SRE + Killswitch)  │
+└─────────────────────────────────────┘                  └─────────────────────────────────────┘
+                                                                         │
+                                                                         ▼
+                                                       [ AUTHORIZED TELEGRAM CHANNEL ]
+                                                  (Limit-Zone Retest Card -> [ACK / FILL])
 ```
 
-### ৯টি আসল সিস্টেমড সার্ভিস (The 9 Canonical Services)
-
-সিস্টেমে কোনো কাল্পনিক অর্কেস্ট্রেটর নেই; নির্ধারিত ৯টি স্বয়ংসম্পূর্ণ সার্ভিস কাজ করে:
-
-| সার্ভিস (Service) | নোড (Node) | ভূমিকা ও বিবরণ (Role & Description) |
-| :--- | :--- | :--- |
-| **`edge-nats`** | VPS-A | কেন্দ্রীয় হাই-স্পিড মেসেজ বাস ও ইভেন্ট ব্রোকার (NATS JetStream)। |
-| **`edge-ingest`** | VPS-A | Binance ও CoinDCX থেকে রিয়েল-টাইম L2 ডেপথ, ট্রেডস, ফান্ডিং ও মার্ক প্রাইস ফিড নেয়। |
-| **`edge-features`** | VPS-A | O(1) রিং বাফারের মাধ্যমে 1m, 5m, 1h, 4h টাইমফ্রেমে ATR, VWAP, Bollinger ব্যান্ড গণনা করে। |
-| **`edge-strategist`** | VPS-A | S1-S4 স্ট্র্যাটেজি ইভ্যালুয়েট করে ক্যান্ডিডেট সিগন্যাল তৈরি করে। |
-| **`nats-tunnel`** | VPS-B | AutoSSH-এর মাধ্যমে VPS-A-এর NATS পোর্ট নিরাপদভাবে VPS-B-এর লুপব্যাকে যুক্ত রাখে। |
-| **`edge-news`** | VPS-B | গ্লোবাল ম্যাক্রো ইভেন্ট ও নিউজ আরএসএস (RSS) ফিল্টার করে ক্ষতিকর খবর এলে ভেটো দেয়। |
-| **`edge-veto`** | VPS-B | ২০টি হার্ড ভেটো গেট ও আইসোটনিক ক্যালিব্রেশন প্রয়োগ করে মূলধন ঝুঁকি নিশ্চিত করে। |
-| **`edge-tracker`** | VPS-B | SQLite PnL লেজার, পজিশন লাইফসাইকেল এবং ট্রেইলিং স্টপ-লস পরিচালনা করে। |
-| **`edge-tg`** | VPS-B | টেলিগ্রাম বট ইন্টারফেস যা সিগন্যাল কার্ড পাঠায় এবং ইউজারের কমান্ড গ্রহণ করে। |
-| **`edge-watchdog`**| VPS-B | মেমরি সীমা (RSS), হার্টবিট ও সিস্টেমের সুস্থতা তদারকি করে ইমার্জেন্সি কিলসুইচ ট্রিগার করে। |
+### Protiti Node-e Ki Hoy? (Simple Example)
+- **VPS-A (Brain / Scanner):** Protiti second-e hajar hajar price tick ebong orderbook update pore, candle close hole indicator calculate kore ebong `S1–S6` strategy diye raw **Candidate** banay.
+- **VPS-B (Bodyguard / Judge + Secretary):** VPS-A theke asha candidate-ke 20-ta risk rule (`edge-veto`) ebong bad news (`edge-news`) diye check kore. Pass korle `edge-tg` T+15s wait kore verified **Limit-Zone Card** apnar Telegram-e pathay ebong SQLite WAL database (`/var/lib/edge/edge.db`)-e shob hisheb rakhe.
 
 ---
 
-## ৩. ট্রেডিং ইউনিভার্স ও পেপার ট্রেডিং সেটিংস (Universe & Paper Limits)
+## 3. At-a-Glance: Phase 2 Live System Snapshot
 
-- **ট্রেডেড পেয়ার (৭টি প্রধান ক্রিপ্টো এসেট):**  
-  `BTC/USDT`, `ETH/USDT`, `SOL/USDT`, `XRP/USDT`, `DOGE/USDT`, `LINK/USDT`, এবং `ADA/USDT`।
-- **লাইভ পেপার ট্রেডিং লিমিট (Active Paper Limits):**  
-  - **সর্বোচ্চ দৈনিক সিগন্যাল বাজেট:** ১০০টি (`max_signals_per_week: 100` কনফিগারেশনে সেট করা হয়েছে যাতে পেপার-ট্রেডিংয়ে পর্যাপ্ত সিগন্যাল টেস্টিং পাওয়া যায়)।
-  - **সর্বোচ্চ সমসাময়িক পজিশন:** ৫টি (`max_concurrent_positions: 5`)।
-  - **সর্বোচ্চ প্রতি ট্রেডে ক্যাপিটাল রিস্ক:** মোট ইকুইটির সর্বোচ্চ ২.০%।
-
-### ৪টি প্রাতিষ্ঠানিক কোয়ান্ট স্ট্র্যাটেজি (S1–S4 Strategies)
-
-1. **S1 Basis Dislocation (`s1_basis`):**  
-   CoinDCX সিন্থেটিক USDT প্রাইস এবং Binance USDT-M পার্প মার্ক প্রাইসের মধ্যে বিচ্যুতি এবং ফান্ডিং রেট সিমেট্রির সুযোগ নিয়ে ট্রেড করে।
-2. **S2 Liquidity Sweep (`s2_sweep`):**  
-   মার্কেটের কি সাপোর্ট বা রেজিস্ট্যান্স লেভেল স্টপ-রান সুইপের পর ফেয়ার ভ্যালু গ্যাপ (FVG) রিটেস্টে দ্রুত রিক্লেইম দেখে ট্রেড নেয়।
-3. **S3 Volatility Coil Release (`s3_coil`):**  
-   বোলিঞ্জার ব্যান্ডের তীব্র সংকোচন (volatility compression) পরবর্তী ডনচিয়ান চ্যানেলের ডিরেকশনাল ব্রেকআউট ক্যাপচার করে।
-4. **S4 Structural Positioning (`s4_positioning`):**  
-   ওপেন ইন্টারেস্ট শিফট, লিকুইডেশন ক্যাসকেড তীব্রতা এবং ফান্ডিং রেট এক্সহশনের ওপর ভিত্তি করে প্রাতিষ্ঠানিক পজিশনিং অনুধাবন করে।
-
-### ২০টি নন-নেগোশিয়েবল ভেটো গেট (G01–G20 Hard Veto Gates)
-
-যেকোনো ট্রেড সিগন্যাল পাস করার আগে এই ২০টি ফিল্টারের সবকটি পাশ করতে হয়:
-- **G01 (Stale Feed):** ডেটা ফিড ১ সেকেন্ডের বেশি পুরনো হলে বাতিল।
-- **G02 (Uncalibrated Model):** PAVA প্রবাবিলিটি স্কোর অসিদ্ধ বা অপর্যাপ্ত হলে বাতিল।
-- **G03 (Margin/Leverage Cap):** লিভারেজ এবং লিকুইডেশন মার্জিন বাফার অপর্যাপ্ত হলে বাতিল।
-- **G04 (Max Drawdown Breach):** পোর্টফোলিও বা ৪ ঘণ্টার রোলিং ড্রডাউন সীমা পেরোলে বাতিল।
-- **G05 (Adverse News/Macro Event):** হাই-ইমপ্যাক্ট খারাপ খবর বা রেগুলেটরি ঝুঁকি থাকলে বাতিল।
-- **G06 (Funding Rate Asymmetry):** ফান্ডিং রেট ট্রেডের বিপরীতে অতিরিক্ত বেশি হলে বাতিল।
-- **G07 (Basis Inversion):** স্পট ও পার্পের বেসিস ভারসাম্যহীন হলে বাতিল।
-- **G08 (Thin Orderbook Depth):** এক্সচেঞ্জের টপ ডেপথ পর্যাপ্ত লিকুইডিটি না দিলে বাতিল।
-- **G09 (Volatility Spill):** অতিরিক্ত স্প্রেড বা অনিয়ন্ত্রিত স্পাইক থাকলে বাতিল।
-- **G10 (Execution Latency):** ইন্টারনাল প্রসেসিং ডিলে সীমা ছাড়ালে বাতিল।
-- **G11 (Liquidation Cascade):** দ্রুত ক্যাসকেড লিকুইডেশন চলাকালীন বাতিল।
-- **G12 (ADL Danger):** অটো-ডিলেভারেজিং রিস্ক টপ ব্যান্ডের কাছাকাছি থাকলে বাতিল।
-- **G13 (Max Concurrent Positions):** এক সাথে ৫টির বেশি পজিশন ওপেন থাকলে বাতিল।
-- **G14 (Dead Zone/Quiet Hours):** ভোলাটিলিটিবিহীন বা অনিরাপদ উইন্ডোতে বাতিল।
-- **G15 (Correlation Concentration):** একই ডিরেকশনে একই গ্রুপের এসেটের ওভারল্যাপ বাতিল।
-- **G16 (Weekly/Daily Budget Exceeded):** সিগন্যাল লিমিট (১০০টি) শেষ হয়ে গেলে বাতিল।
-- **G17 (Fiat Premium Disparity):** INR/USDT প্রিমিয়াম অস্বাভাবিক বিচ্যুতি প্রদর্শন করলে বাতিল।
-- **G18 (Low Win Probability):** ক্যালিব্রেটেড উইন রেট থ্রেশহোল্ডের নিচে থাকলে বাতিল।
-- **G19 (Directional Skew):** একমুখী ঝুঁকিপূর্ণ এক্সপোজার এড়াতে বাতিল।
-- **G20 (Emergency Killswitch):** কিলসুইচ বা পজ ফ্ল্যাগ সক্রিয় থাকলে সরাসরি বাতিল।
+| Component | Live Production Value (`config/edge.yaml`) | Beginner Explanation |
+| :--- | :--- | :--- |
+| **Universe** | **15 Pairs** (`BTC, ETH, SOL, XRP, DOGE, LINK, ADA, XAU, BNB, UNI, AAVE, LTC, BCH, AVAX, NEAR`) | Major crypto + Tokenized Gold (`XAUUSDT`). Weak/unlock-heavy tokens (`ARB, OP, SUI, TRX`) excluded. |
+| **Strategies** | **`S1`–`S6`** (Core-Anchored Soft-Confluence) | `S1` (1h Basis), `S2` (15m Sweep), `S3` (15m Coil), `S4` (15m Posn Fade), `S5` (15m VWAP Fade), `S6` (15m ORB-Retest). |
+| **Expected Move Gate** | **Hybrid Cost-Floored ATR Hurdle** (`k_15m=1.8`, `k_1h=1.2`, floors `65–120 bps`) | Dynamic target requirement — quiet market-e reality-check floor rakhe, high-vol-e boro target chay. |
+| **Confidence Tiers** | **T1 ≥ `0.78`** (`1.00x`) · **T2 `0.70–0.78`** (`0.65x`) · **Watchlist `0.65–0.70`** | Strong setup full risk pay, medium setup 65% risk pay, weak setup signal emit hoy na. |
+| **Base Risk & Limits** | `0.50%` base risk (`max 2.0%`), Weekly `-6%` / Monthly `-10%` / Daily `-3%` halt | Choto risk-e beshi setup test hoy, boro drawdown theke account safe thake. |
+| **Portfolio Caps** | Max `5` open total · `2`/cluster · `1` same-dir in `C2` · `3` same-dir crypto · Net BTC-Beta `<= 2.5x` | Ekshathe shob eki dike pump/dump risk na nite automatic exposure cap. |
+| **Execution Card** | **`T+15s` Delay** + Post-Only Limit Zone + Max Chase `<= 0.25 ATR15` + `[ACK / FILL]` | Candle close-er 15s por SL intact thakle card pathay; live slippage `signal_execution_audit`-e save hoy. |
 
 ---
 
-## ৪. সম্পূর্ণ টেলিগ্রাম কমান্ড গাইড (All 19 Telegram Commands)
+## 4. Daily Operations & Telegram Cheat Sheet
 
-টেলিগ্রাম বটের মাধ্যমে সমস্ত সিগন্যাল রিয়েল-টাইমে দেখা যায় এবং ট্রেডারের একক নির্দেশে সবকিছু নিয়ন্ত্রিত হয়। সমস্ত কমান্ডে কঠোর অ্যাডমিন অথোরাইজেশন (`TELEGRAM_ADMIN_CHAT_IDS`) প্রয়োগ করা রয়েছে।
+### A. Key Telegram Commands (Shob Command Authenticated via `TELEGRAM_ADMIN_CHAT_IDS`)
 
-### ক. রিড-অনলি ও ডায়াগনস্টিক কমান্ডস (Read-Only & Diagnostics)
-
-| কমান্ড | সিনট্যাক্স ও উদাহরণ | কাজ ও বিবরণ |
+| Category | Command | Example / Ki Kaj Kore |
 | :--- | :--- | :--- |
-| **`/status`** | `/status` | পুরো সিস্টেমের স্বাস্থ্য, ৯টি সার্ভিসের স্থিতি, মেমরি ও NATS সংযোগ প্রদর্শন করে। |
-| **`/why`** | `/why` | ৭টি পেয়ারের (`BTC`, `ETH`, `SOL`, `XRP`, `DOGE`, `LINK`, `ADA`) প্রতিটির সর্বশেষ ভেটো/রিজেক্টের কারণ এবং কতক্ষণ আগের রেকর্ড (`5m ago`, `2h ago`) তা দেখায়। |
-| **`/positions`** | `/positions` | বর্তমানে ওপেন থাকা সমস্ত পজিশনের এন্ট্রি, বর্তমান মার্ক প্রাইস এবং আনরিয়ালাইজড P&L দেখায়। |
-| **`/pnl`** | `/pnl` | সর্বমোট অর্জিত লাভ-ক্ষতি (Realized P&L), উইন রেট, এবং ভারতীয় ৩০% ক্রিপ্টো ট্যাক্স ও ১% TDS হিসাব দেখায়। |
-| **`/vetolog`** | `/vetolog` | সাম্প্রতিক ভেটো হওয়া সিগন্যালগুলোর টাইমস্ট্যাম্প, পেয়ার এবং গেট কোড রিপোর্ট করে। |
-| **`/calib`** | `/calib` | PAVA আইসোটনিক ক্যালিব্রেশনের পরিসংখ্যান (Brier Score, স্যাম্পল সাইজ) প্রদর্শন করে। |
-| **`/help`** | `/help` | সমস্ত অনুমোদিত কমান্ডের সুবিন্যস্ত তালিকা ও ব্যবহারবিধি প্রদর্শন করে। |
-| **`/start`** | `/start` | বট সক্রিয়করণ এবং অপারেটর অথেনটিকেশন চেক করে স্বাগতম জানায়। |
-
-### খ. ট্রেড এক্সিকিউশন ও রিস্ক কন্ট্রোল কমান্ডস (Trade & Risk Controls)
-
-| কমান্ড | সিনট্যাক্স ও উদাহরণ | কাজ ও বিবরণ |
-| :--- | :--- | :--- |
-| **`/fill`** | `/fill sig_123 68500 0.05` | এক্সচেঞ্জে ম্যানুয়াল অর্ডার এক্সিকিউট হওয়ার পর সিস্টেমে এন্ট্রি প্রাইস ও সাইজ রেকর্ড করে। |
-| **`/tp`** | `/tp sig_123 71000` | চলমান কোনো পজিশনের টেক-প্রফিট (Take-Profit) টার্গেট প্রাইস আপডেট করে। |
-| **`/sl`** | `/sl sig_123 67200` | ট্রেডটির স্টপ-লস প্রাইস মডিফাই বা ট্রেইলিং স্টপ-লসে সামঞ্জস্য করে। |
-| **`/close`** | `/close sig_123 70500` | এক্সচেঞ্জে পজিশন ক্লোজ করার পর এক্সিট প্রাইস রেকর্ড করে নেট P&L হিসাব সম্পন্ন করে। |
-| **`/skip`** | `/skip sig_123` | কোনো সিগন্যালে ট্রেড না করতে চাইলে তা আনুষ্ঠানিকভাবে বাতিল ও হিস্ট্রিতে সংরক্ষণ করে। |
-| **`/cancel`** | `/cancel sig_123` | কোনো পেন্ডিং বা অপ্রত্যাশিত সিগন্যাল কার্ড বাতিল করে। |
-| **`/confirm`** | `/confirm sig_123` | সিগন্যালটি যাচাই করে ম্যানুয়াল এন্ট্রি নেওয়ার পূর্বে কনফার্ম করে। |
-| **`/size`** | `/size 5000` | নির্দিষ্ট ক্যাপিটাল ও রিস্ক অনুযায়ী সঠিক লট সাইজ হিসাব করে দেয়। |
-| **`/pause`** | `/pause` | অস্থায়ীভাবে সমস্ত নতুন সিগন্যাল জেনারেশন থামিয়ে রাখে (পজ মোড)। |
-| **`/resume`** | `/resume` | পজ থাকা অবস্থা থেকে পুনরায় সাধারণ সিগন্যাল কার্যক্রম শুরু করে। |
-| **`/kill`** | `/kill` | **জরুরি ইমার্জেন্সি কিলসুইচ**—তাত্ক্ষণিকভাবে সম্পূর্ণ ইঞ্জিনকে ফেল-ক্লোজড মোডে লক করে দেয়। |
+| **Health & Logs** | `/status` | 9-ti systemd service alive ache kina, memory (RSS), NATS tunnel ebong killswitch state dekhay. |
+| **Why No Signal?** | `/why` (or `/diagnose`) | Protiti pair-e last candidate keno reject hoyechilo (`[HARD_VETO]` / `[LOW_SCORE_REJECT]`) ebong koto age (`5m ago`) seta dekhay. |
+| **Positions & PnL** | `/positions` · `/pnl` | Active trades, unrealized/realized P&L, Win Rate ebong 31.2% tax / 1% TDS breakdown dekhay. |
+| **Veto & Calib** | `/vetolog` · `/calib` | Recent veto logs ebong PAVA probability calibration Brier score dekhay. |
+| **Manual Fill** | `[ACK / FILL]` button or `/fill` | `/fill <sig_id> <price>` — Delta/CoinDCX-e limit order fill hole eta tap/type korle trade `ACTIVE` hoy ebong `is_bps` (slippage) track hoy. |
+| **Trade Exit** | `/tp` · `/sl` · `/close` | Example: `/sl <sig_id> 68500` ba `/tp <sig_id> 1 71000` ba `/close <sig_id> 70900`. |
+| **Skip / Cancel** | `/skip` · `/cancel` · `/confirm` | Signal miss korle `/skip <sig_id>`, trade na nile `/cancel <sig_id>`. |
+| **Risk / Emergency** | `/size` · `/pause` · `/resume` · `/kill` | `/pause` temporary signal bondho kore; `/kill` (ba `/liquidate`) DB-te fail-closed emergency lock bosay. |
 
 ---
 
-## ৫. ডিপ্লয়মেন্ট ও মেইনটেন্যান্স গাইড (Deployment & Maintenance Guide)
+### B. Safe VPS Deploy Commands (Git Repo vs `/opt/edge`)
 
-### অত্যন্ত গুরুত্বপূর্ণ ধারণা: গিট রিপোজিটরি বনাম লাইভ প্রোডাকশন ফোল্ডার
-সার্ভারে কোড রাখার জন্য দুটি পৃথক ফোল্ডার থাকে:
-1. `~/edge-inr-proprietary`: এটি হলো আপনার গিট রিপোজিটরি (যেখানে GitHub থেকে কোড `pull` বা `push` করা হয়)।
-2. `/opt/edge`: এটি হলো লাইভ প্রোডাকশন ডিরেক্টরি (যেখান থেকে সিস্টেমড সার্ভিসেস আসল কোড চালায় এবং যার মালিকানা `trader:trader` ইউজার)।  
-*কখনোই সরাসরি গিট ফোল্ডার থেকে সার্ভিস চালাবেন না; গিট পুলের পর ফাইলগুলোকে `/opt/edge`-এ সিঙ্ক করতে হয়।*
+> [!IMPORTANT]
+> Server-e **git repo** (`~/edge-inr-proprietary` ba `/root/edge-repo`) ar **live production folder** (`/opt/edge`) alada. Systemd services shobshomoy `/opt/edge` theke `trader` user hoye chole. Tai `git pull` korar por oboshshoi `/opt/edge`-e sync korte hobe!
 
-### ধাপে ধাপে আপডেট ও রিস্টার্ট পদ্ধতি (Step-by-Step Update Runbook)
-
-#### ধাপ ১: GitHub থেকে লোকাল পরিবর্তন সিঙ্ক
-আপনার সার্ভারে লগইন করে গিট রিপোজিটরি আপডেট করুন:
+**VPS-A (`amd-micro-1`) Deploy & Restart:**
 ```bash
-cd ~/edge-inr-proprietary
-git pull --ff-only origin main
-```
-
-#### ধাপ ২: লাইভ ফোল্ডারে ফাইল সিঙ্ক ও পারমিশন নিশ্চিতকরণ
-```bash
-# গিট রিপোজিটরি থেকে প্রোডাকশন ফোল্ডারে কোড কপি
-sudo rsync -av --exclude='.git' --exclude='tests' --exclude='*.pyc' --exclude='__pycache__' ~/edge-inr-proprietary/ /opt/edge/
-
-# trader ইউজারের ওনারশিপ নিশ্চিত করুন
+cd /root/edge-repo && git pull --ff-only origin main
+sudo cp -a /root/edge-repo/config /root/edge-repo/edge /root/edge-repo/deploy /opt/edge/
 sudo chown -R trader:trader /opt/edge
-```
-
-#### ধাপ ৩: সার্ভিস রিস্টার্ট (Node Specific)
-
-**VPS-A (Core Data & Strategy):**
-```bash
 sudo systemctl restart edge-nats edge-ingest edge-features edge-strategist
+journalctl -u edge-strategist -n 50 --no-pager
 ```
 
-**VPS-B (Risk, Gate & Telegram):**
+**VPS-B (`amd-micro-2`) Deploy & Restart:**
 ```bash
+cd /root/edge-repo && git pull --ff-only origin main
+sudo cp -a /root/edge-repo/config /root/edge-repo/edge /root/edge-repo/deploy /opt/edge/
+sudo chown -R trader:trader /opt/edge
 sudo systemctl restart nats-tunnel edge-news edge-veto edge-tracker edge-tg edge-watchdog
+journalctl -u edge-tg -n 50 --no-pager
 ```
+*(Full repository mirror korte `sudo rsync -av --exclude='.git' --exclude='tests' --exclude='__pycache__' /root/edge-repo/ /opt/edge/` use kora jay — details [VPS_DEPLOY_GUIDE.md](docs/VPS_DEPLOY_GUIDE.md)-te ache.)*
 
-#### ধাপ ৪: লাইভ লগ পর্যবেক্ষণ (Monitoring Logs)
-সার্ভিস সঠিকভাবে চালু হয়েছে কিনা দেখতে:
+**Live Logs Dekhar Quick Commands:**
 ```bash
-# যেকোনো সার্ভিসের লাইভ লগ দেখতে:
-journalctl -u edge-tg -f
-journalctl -u edge-veto -f
-journalctl -u edge-strategist -f
+journalctl -u edge-ingest -f -o cat      # Binance 15-pair ticks & !markPrice@arr@1s
+journalctl -u edge-strategist -f -o cat  # S1-S6 signals & confluence scores
+journalctl -u edge-veto -f -o cat        # G01-G20 vetoes & cluster/beta checks
+journalctl -u edge-tg -f -o cat          # T+15s delay & Telegram card dispatch
 ```
 
 ---
 
-## ৬. কোয়ালিটি গেট ও ভেরিফিকেশন (Quality Gate & Testing)
+## 5. Documentation Index (`docs/`)
 
-কোডবেসে কোনো বাগ বা স্ট্যাটিক এরর যাতে লাইভ সিস্টেমে প্রবেশ না করে, তার জন্য স্বয়ংক্রিয় টেস্ট ও লিন্টার সুনির্দিষ্ট করা রয়েছে:
+Protiti topic-er detailed beginner-friendly Benglish guide ekhane dewa holo:
 
-```bash
-# কোড ফরম্যাট ও লিন্ট চেক
-ruff check .
-
-# সম্পূর্ণ টেস্ট স্যুট রান (২১9+ টেস্ট নিশ্চিতকরণ)
-pytest -q
-
-# আয়রন কেজ ভেরিফিকেশন গেট
-python verify.py
-```
+1. **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Dual-VPS architecture, 1GB RAM engineering (`depth20@500ms`, `!markPrice@arr@1s`, `__slots__`, SQLite WAL PRAGMAs `cache_size=-16000` & `mmap_size=0`), NATS subjects, ar 9-ta systemd services + `nats-tunnel`.
+2. **[docs/STRATEGY_AND_GATES.md](docs/STRATEGY_AND_GATES.md)** — 15-pair universe + `XAUUSDT` (why `ARB/OP/SUI/TRX` excluded), 6 clusters + BTC-Beta Cap math, `S1–S6` strategies, Core-Anchored Soft-Confluence, Hybrid ATR Hurdle, ebong Hard vs Soft Veto Gates (`G01–G20`).
+3. **[docs/BLUEPRINT.md](docs/BLUEPRINT.md)** — System axioms (`A1–A8`), Indian 31.2% VDA tax + 1% TDS math, position sizing formulas, PAVA calibration, ebong Sole-Writer SQLite discipline.
+4. **[docs/RUNBOOK.md](docs/RUNBOOK.md)** — Beginner-friendly Limit-Zone Retest Telegram Card walkthrough, `T+15s` protection, shob Telegram commands, emergency `/kill` procedure, ebong **35-Day / 150-Trade Paper → Live INR Validation Checklist**.
+5. **[docs/DATA_DICTIONARY.md](docs/DATA_DICTIONARY.md)** — SQLite tables (`signals`, `fills`, `veto_log`, `config (k, v)`, `kill_funnel`, `signal_execution_audit` with `IS_bps`, `pnl_ledger`, `calib`) ebong `msgspec` NATS structs.
+6. **[docs/VPS_DEPLOY_GUIDE.md](docs/VPS_DEPLOY_GUIDE.md)** — Fresh Ubuntu 22.04/24.04 VPS provisioning, Chrony NTP, AutoSSH tunnel, safe `git pull` + sync + restart workflow, hot DB backup, ar one-command rollback.
 
 ---
-
-## ৭. সম্পূর্ণ ডকুমেন্টেশন ইনডেক্স (Documentation Index)
-
-সিস্টেমের অভ্যন্তরীণ খুঁটিনাটি ও বিস্তারিত তথ্যের জন্য `docs/` ডিরেক্টরির গাইডগুলো পড়ুন:
-- **[docs/BLUEPRINT.md](docs/BLUEPRINT.md)**: সম্পূর্ণ সিস্টেম আর্কিটেকচার, গাণিতিক সূত্র (Axioms A1–A8), এবং কোর স্টেট কন্ট্রাক্ট।
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: ডুয়াল-ভিপিএস ডেটা-ফ্লো, NATS মেসেজ টপোলজি, এবং মেমরি বাফার স্পেসিফিকেশন।
-- **[docs/STRATEGY_AND_GATES.md](docs/STRATEGY_AND_GATES.md)**: S1-S4 স্ট্র্যাটেজির কোয়ান্ট ফর্মুলা এবং G01-G20 ভেটো গেটসের নিখুঁত বিশ্লেষণ।
-- **[docs/RUNBOOK.md](docs/RUNBOOK.md)**: অপারেটরের দৈনিক রুটিন, টেলিগ্রাম কমান্ড কার্যপদ্ধতি এবং ইমার্জেন্সি সমাধান।
-- **[docs/VPS_DEPLOY_GUIDE.md](docs/VPS_DEPLOY_GUIDE.md)**: নতুন উবুন্টু ভিপিএস সেটআপ, AutoSSH টানেলিং এবং নিরাপত্তা কনফিগারেশন।
-- **[docs/DATA_DICTIONARY.md](docs/DATA_DICTIONARY.md)**: SQLite স্কিমা, টেবিল ডেফিনিশন এবং NATS `msgspec` মেসেজ স্ট্রাকচার।
-
----
-*© 2026 Arun — The Crypto Researcher. Proprietary & Confidential. All Rights Reserved.*
+*© 2026 Arun — The Crypto Researcher. Strictly `SIGNAL_ONLY` Non-Custodial Quant System.*

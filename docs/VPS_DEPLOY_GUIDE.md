@@ -1,86 +1,47 @@
-# EDGE | INR Quant — Dual-VPS Deployment & Server Operations Guide
-> **Ubuntu 22.04 LTS (1 GB RAM Nodes) Server Setup, AutoSSH Tunnel & Deployment Runbook**  
+# EDGE | INR Quant — Dual-VPS Deployment & Maintenance Guide
+
+> **Ubuntu 22.04/24.04 LTS (1 GB RAM) Setup, AutoSSH Tunnel, Safe Deploy & Rollback**  
 > *Author: Arun — The Crypto Researcher*  
-> *Target Deployment: VPS-A (Core Data & Strategy) & VPS-B (Risk, Execution & Telegram)*  
-> *Language: Benglish (Romanized Bengali) with Standard Technical English Terms*
+> *Target Nodes: `amd-micro-1` (VPS-A Core) & `amd-micro-2` (VPS-B Gate)*  
+> *Language: Beginner-Friendly Benglish*
 
 ---
 
-## 1. Pre-Deployment Concept & Directory Separation
+## 1. Golden Rule: Git Repo vs `/opt/edge` Live Directory
 
-Ekjon beginner operator-er jonno server-e shobcheye important concept holo: **Git Repository ebong Live Production Directory kokhono eki jinish noy.**
-
-### ক. Git Repo ডিরেক্টরি (`~/edge-inr-proprietary`)
-- Eta holo developer/git working directory.
-- GitHub theke `git pull` ba `git push` sudhu ekhane kora hoy.
-- Ekhane test suite run kora hoy.
-- Kintu systemd services kokhono ei directory theke python code execute kore na.
-
-### খ. Live Production ডিরেক্টরি (`/opt/edge`)
-- Eta holo live production environment.
-- Ekhane shob systemd services run kore.
-- Ei folder-er ownership strictly `trader:trader` user-er thake.
-- Ekhane production `.env` file ebong live SQLite database (`/opt/edge/data/edge.db` ba `/var/lib/edge/edge.db`) thake.
-- Git repo theke `rsync` kore code ekhane copy korte hoy.
+Beginner-ra ekhane shobcheye beshi bhul kore! Server-e **duto alada folder** thake:
+1. **Git Repo (`/root/edge-repo` or `~/edge-inr-proprietary`):**  
+   Sudhu GitHub theke `git pull` korar ebong test check korar jayga. Systemd services kokhono ekhan theke run hoy na.
+2. **Live Production Folder (`/opt/edge`):**  
+   Protiti `edge-*.service` unit file-e `WorkingDirectory=/opt/edge` ebong `User=trader` lekha thake. Live database `/var/lib/edge/edge.db`-te thake ebong secrets `/opt/edge/.env`-e thake.  
+   **Tai protiti `git pull`-er por code `/opt/edge`-te copy (`cp -a` / `rsync`) + `chown trader:trader` korte hobe!**
 
 ---
 
-## 2. Server Resource & Port Topology
+## 2. Node Topology & Firewall Boundary
 
-| Node Identity | RAM Budget | Hosted Systemd Services | Inbound Ports | Outbound Access |
+| Node | Hostname Idea | Hosted Services | Open Firewall Ports | Outbound Connections |
 | :--- | :--- | :--- | :--- | :--- |
-| **VPS-A** (Core Alpha) | 1024 MB RAM | `edge-nats`<br>`edge-ingest`<br>`edge-features`<br>`edge-strategist` | Port 22 (SSH Admin & VPS-B)<br>Loopback 4222 / 8222 | Public HTTPS/WSS (Binance, CoinDCX)<br>NTP (UDP 123) |
-| **VPS-B** (Risk & Gate)| 1024 MB RAM | `nats-tunnel`<br>`edge-news`<br>`edge-veto`<br>`edge-tracker`<br>`edge-tg`<br>`edge-watchdog` | Port 22 (SSH Admin only)<br>Loopback 4222 (Forwarded) | VPS-A:22 (SSH Tunnel)<br>Telegram Bot API (HTTPS)<br>News RSS (HTTPS)<br>NTP (UDP 123) |
-
-> [!IMPORTANT]
-> **Port 4222 kokhono public internet-e open thakbe na.** NATS sudhumatro VPS-A-er local loopback `127.0.0.1:4222`-e bind kore. VPS-B AutoSSH-er maddhome encrypted SSH port-forwarding kore NATS connect kore.
+| **VPS-A** | `amd-micro-1` | `edge-nats`, `edge-ingest`, `edge-features`, `edge-strategist` | Port `22` SSH (Admin + VPS-B IP)<br>Loopback `127.0.0.1:4222` | Binance WSS/HTTPS, CoinDCX HTTPS, Chrony NTP (UDP `123`) |
+| **VPS-B** | `amd-micro-2` | `nats-tunnel`, `edge-news`, `edge-veto`, `edge-tracker`, `edge-tg`, `edge-watchdog` | Port `22` SSH (Admin IP only)<br>Loopback `127.0.0.1:4222` | `VPS-A:22` (AutoSSH), Telegram Bot API, News RSS, NTP (UDP `123`) |
 
 ---
 
-## 3. VPS-A Provisioning Runbook (Step-by-Step)
+## 3. Fresh VPS Provisioning (`install.sh`)
 
-SSH diye VPS-A-te root hishabe login korun:
-```bash
-ssh root@<VPS_A_PUBLIC_IP>
-```
+Duto server-e root hoye login korun ebong `install.sh` run korun (`install.sh` automatically `chrony` NTP `<1.5s` skew, `zram`, `sysctl`, NATS binary `v2.10.22`, Python `.venv`, ebong systemd units install kore).
 
-### Step 3.1: Repository Clone & Automated Install
+### Step 3.1: VPS-A (`amd-micro-1`) Setup
 ```bash
-# System packages update
 apt-get update -y && apt-get install -y git curl ufw rsync
-
-# Git repo clone
 git clone -b main https://github.com/arunabhamaity148-cell/edge-inr-proprietary.git /root/edge-repo
-
-# Automated installer run kora (VPS-A role)
 cd /root/edge-repo
 sudo bash install.sh --role vps-a
 ```
-
-### Step 3.2: Configure `/etc/edge/nats.conf`
-NATS config file verify korun:
-```conf
-listen: 127.0.0.1:4222
-http: 127.0.0.1:8222
-
-jetstream {
-  store_dir: /var/lib/edge/jetstream
-  max_mem_store: 64MB
-  max_file_store: 64MB
-}
-```
-NATS service start ও verify korun:
-```bash
-systemctl daemon-reload
-systemctl enable --now edge-nats
-systemctl status edge-nats --no-pager
-ss -tulpn | grep 4222
-```
-
-### Step 3.3: Production Environment File (`/opt/edge/.env`) on VPS-A
+`/opt/edge/.env` verify korun on VPS-A:
 ```bash
 cat << 'EOF' > /opt/edge/.env
-EDGE_ENV=production
+EDGE_ENV=paper
 EDGE_NODE_ID=VPS-A
 EDGE_CONFIG_PATH=/opt/edge/config/edge.yaml
 NATS_URL=nats://127.0.0.1:4222
@@ -88,162 +49,110 @@ EDGE_EQUITY_INR=500000.0
 EDGE_MAX_RISK_PCT=0.02
 EDGE_DB_PATH=/var/lib/edge/edge.db
 EOF
-
-chmod 600 /opt/edge/.env
-chown trader:trader /opt/edge/.env
+sudo chmod 600 /opt/edge/.env && sudo chown trader:trader /opt/edge/.env
 ```
+*(Live money trading start korle `EDGE_ENV=production` ebong `config/edge.yaml`-e `env` review korun, kintu 35-day/150-trade validation complete na howa porjonto `paper` mode-ei rakhun!)*
 
-### Step 3.4: VPS-B Tunnel-er Jonno SSH Access Setup
+Start VPS-A services:
 ```bash
-mkdir -p /opt/edge/.ssh
-chmod 700 /opt/edge/.ssh
-touch /opt/edge/.ssh/authorized_keys
-chmod 600 /opt/edge/.ssh/authorized_keys
-chown -R trader:trader /opt/edge/.ssh
+sudo systemctl daemon-reload
+sudo systemctl enable --now edge-nats edge-ingest edge-features edge-strategist
+sudo systemctl status edge-nats edge-ingest edge-features edge-strategist --no-pager
 ```
 
-### Step 3.5: VPS-A Services Start
-```bash
-sudo systemctl enable edge-ingest edge-features edge-strategist
-sudo systemctl start edge-ingest edge-features edge-strategist
-sudo systemctl status edge-ingest edge-features edge-strategist --no-pager
-```
-
----
-
-## 4. VPS-B Provisioning Runbook (Step-by-Step)
-
-SSH diye VPS-B-te root hishabe login korun:
-```bash
-ssh root@<VPS_B_PUBLIC_IP>
-```
-
-### Step 4.1: Repository Clone & Automated Install
+### Step 3.2: VPS-B (`amd-micro-2`) Setup & AutoSSH Key Pinning
 ```bash
 apt-get update -y && apt-get install -y git curl autossh ufw rsync
-
 git clone -b main https://github.com/arunabhamaity148-cell/edge-inr-proprietary.git /root/edge-repo
 cd /root/edge-repo
 sudo bash install.sh --role vps-b
-```
 
-### Step 4.2: SSH Keypair Generate & Pin VPS-A Host Key
-```bash
-# Trader user-er jonno ed25519 keypair create
+# Tunnel-er jonno ed25519 SSH key generate & host key pin
 sudo -u trader ssh-keygen -t ed25519 -f /opt/edge/.ssh/id_rsa -N "" -C "trader@vps-b"
-
-# Public key display kora (eta copy kore VPS-A-er authorized_keys-e paste korte hobe)
-cat /opt/edge/.ssh/id_rsa.pub
-
-# MITM attack prevent korte VPS-A host key strictly scan ও save kora
+cat /opt/edge/.ssh/id_rsa.pub   # Ei public key VPS-A /opt/edge/.ssh/authorized_keys-e paste korun
 sudo -u trader ssh-keyscan -H <VPS_A_PUBLIC_IP> > /opt/edge/.ssh/known_hosts
-chmod 644 /opt/edge/.ssh/known_hosts
-chown trader:trader /opt/edge/.ssh/known_hosts
+sudo chmod 644 /opt/edge/.ssh/known_hosts && sudo chown trader:trader /opt/edge/.ssh/known_hosts
 ```
-*(Ebar VPS-A-te fire giye `/opt/edge/.ssh/authorized_keys`-e VPS-B-er public key add korun)*
-
-### Step 4.3: Production Environment File (`/opt/edge/.env`) on VPS-B
+Configure `/opt/edge/.env` on VPS-B (Telegram token & admin ID boshan):
 ```bash
 cat << 'EOF' > /opt/edge/.env
-EDGE_ENV=production
+EDGE_ENV=paper
 EDGE_NODE_ID=VPS-B
 EDGE_CONFIG_PATH=/opt/edge/config/edge.yaml
 NATS_URL=nats://127.0.0.1:4222
 VPS_A_IP=<VPS_A_PUBLIC_IP>
 
 TELEGRAM_ENABLED=true
-TELEGRAM_BOT_TOKEN=YOUR_BOT_TOKEN_FROM_BOTFATHER
+TELEGRAM_BOT_TOKEN=YOUR_BOT_TOKEN
 TELEGRAM_CHAT_ID=-100YOUR_CHANNEL_ID
-TELEGRAM_ADMIN_CHAT_IDS=YOUR_TELEGRAM_USER_ID
+TELEGRAM_ADMIN_CHAT_IDS=YOUR_NUMERIC_USER_ID
 
 EDGE_EQUITY_INR=500000.0
 EDGE_MAX_RISK_PCT=0.02
 EDGE_DB_PATH=/var/lib/edge/edge.db
 EOF
-
-chmod 600 /opt/edge/.env
-chown trader:trader /opt/edge/.env
+sudo chmod 600 /opt/edge/.env && sudo chown trader:trader /opt/edge/.env
 ```
-
-### Step 4.4: AutoSSH Tunnel Start ও Port Forwarding Verify
+Verify NATS tunnel & start VPS-B services:
 ```bash
-systemctl daemon-reload
-systemctl enable --now nats-tunnel
-systemctl status nats-tunnel --no-pager
-
-# VPS-B-er local loopback-e forwarded port verify
-nc -zv 127.0.0.1 4222
-```
-
-### Step 4.5: VPS-B Services Start
-```bash
-sudo systemctl enable edge-news edge-veto edge-tracker edge-tg edge-watchdog
-sudo systemctl start edge-news edge-veto edge-tracker edge-tg edge-watchdog
-sudo systemctl status edge-news edge-veto edge-tracker edge-tg edge-watchdog --no-pager
+sudo systemctl daemon-reload
+sudo systemctl enable --now nats-tunnel
+nc -zv 127.0.0.1 4222   # "succeeded" dekhate hobe!
+sudo systemctl enable --now edge-news edge-veto edge-tracker edge-tg edge-watchdog
 ```
 
 ---
 
-## 5. Daily Code Update & Deployment Workflow
+## 4. Safe Everyday Deploy Workflow (Copy-Paste Commands)
 
-Jokhon GitHub-e notun code push hoy, tokhon shob VPS-e nicher step gulo follow kore update korte hobe:
+GitHub-e notun commit push howar por **duto VPS-ei** ei exact step-gulo chalaben (SQLite DB `/var/lib/edge/edge.db` ar `.env` untouched thake):
 
-### VPS-A Update Script
+### On VPS-A (`amd-micro-1`)
 ```bash
-# 1. Git pull latest changes
-cd /root/edge-repo
-git pull --ff-only origin main
-
-# 2. Sync to live production directory
-sudo rsync -av --exclude='.git' --exclude='tests' --exclude='*.pyc' --exclude='__pycache__' /root/edge-repo/ /opt/edge/
+cd /root/edge-repo && git pull --ff-only origin main
+sudo cp -a /root/edge-repo/config /root/edge-repo/edge /root/edge-repo/deploy /opt/edge/
 sudo chown -R trader:trader /opt/edge
-
-# 3. Clean restart of VPS-A services
 sudo systemctl restart edge-ingest edge-features edge-strategist
-
-# 4. Logs check
-journalctl -u edge-strategist -f
+journalctl -u edge-strategist -n 40 --no-pager
 ```
 
-### VPS-B Update Script
+### On VPS-B (`amd-micro-2`)
 ```bash
-# 1. Git pull latest changes
-cd /root/edge-repo
-git pull --ff-only origin main
-
-# 2. Sync to live production directory
-sudo rsync -av --exclude='.git' --exclude='tests' --exclude='*.pyc' --exclude='__pycache__' /root/edge-repo/ /opt/edge/
+cd /root/edge-repo && git pull --ff-only origin main
+sudo cp -a /root/edge-repo/config /root/edge-repo/edge /root/edge-repo/deploy /opt/edge/
 sudo chown -R trader:trader /opt/edge
-
-# 3. Clean restart of VPS-B services
-sudo systemctl restart nats-tunnel edge-news edge-veto edge-tracker edge-tg edge-watchdog
-
-# 4. Logs check
-journalctl -u edge-tg -f
+sudo systemctl restart edge-news edge-veto edge-tracker edge-tg edge-watchdog
+journalctl -u edge-veto -n 40 --no-pager
 ```
+*(Systemd `.service` file modify hole `sudo cp /opt/edge/deploy/edge-*.service /etc/systemd/system/ && sudo systemctl daemon-reload` chaliye restart korun.)*
 
 ---
 
-## 6. One-Block Emergency Rollback
+## 5. SQLite Hot Backup, Health Check & One-Command Rollback
 
-Jodi kono notun commit-e unexpected issue dekha dey, tobe purono stable commit-e instant rollback korte:
-
+### Safe Online Backup (Zero Service Downtime)
 ```bash
-TARGET_COMMIT="bd1e68e" # Jei commit-e ferot jete chan
+sudo -u trader sqlite3 /var/lib/edge/edge.db ".backup '/var/lib/edge/edge_backup_$(date +%Y%m%d_%H%M%S).db'"
+ls -lh /var/lib/edge/edge.db*
+```
 
-cd /root/edge-repo
-git checkout "$TARGET_COMMIT"
+### Quick 1GB RAM & Chrony Sanity Check
+```bash
+free -m && chronyc tracking | grep -E "System time|Last offset"
+```
 
-sudo rsync -av --exclude='.git' --exclude='tests' --exclude='*.pyc' --exclude='__pycache__' /root/edge-repo/ /opt/edge/
+### Emergency Rollback to Any Commit (e.g. `c8083c9`)
+```bash
+TARGET_COMMIT="c8083c9"
+cd /root/edge-repo && git fetch origin && git checkout "$TARGET_COMMIT"
+sudo cp -a /root/edge-repo/config /root/edge-repo/edge /root/edge-repo/deploy /opt/edge/
 sudo chown -R trader:trader /opt/edge
-
-if [ -f /etc/systemd/system/edge-nats.service ]; then
+if systemctl list-unit-files | grep -q edge-nats.service; then
   sudo systemctl restart edge-ingest edge-features edge-strategist
 else
   sudo systemctl restart edge-news edge-veto edge-tracker edge-tg edge-watchdog
 fi
-echo "Rollback to $TARGET_COMMIT successfully completed!"
 ```
 
 ---
-*Deployment guide version 2.0.0 — Fully Verified for Dual-VPS Production.*
+*VPS Deploy Guide Version: Phase 2 Production Baseline.*
