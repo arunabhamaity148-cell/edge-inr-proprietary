@@ -1070,7 +1070,11 @@ class StrategistService:
             symbol=raw_cand.pair,
         )
         e_i13 = 1.0 if i13_targets.get("valid", False) else 0.0
-        final_tp = [i13_targets["tp1"], i13_targets["tp2"], 0.0] if i13_targets.get("valid") else raw_cand.tp
+        strat_u = raw_cand.strat.upper()
+        if ("S5" in strat_u or "S6" in strat_u) and raw_cand.tp and raw_cand.tp[0] > 0.0:
+            final_tp = list(raw_cand.tp)
+        else:
+            final_tp = [i13_targets["tp1"], i13_targets["tp2"], 0.0] if i13_targets.get("valid") else raw_cand.tp
         target_px = final_tp[0] if final_tp and final_tp[0] > 0 else (entry_mid * 1.015)
 
         # I14: Carry Tilt & ADL Queue Directional Bias (w=0.04)

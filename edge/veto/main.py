@@ -223,7 +223,8 @@ class VetoService:
             conn = sqlite3.connect(str(p), timeout=1.0)
             conn.execute("PRAGMA cache_size=-16000;")
             conn.execute("PRAGMA mmap_size=0;")
-            base_r = float(getattr(getattr(self.engine.config, "risk", None), "base_risk_pct", 0.005) or 0.005)
+            risk_cfg = getattr(self.engine.config, "risk", None)
+            base_r = float(getattr(risk_cfg, "base_risk_pct", None) or getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005)
             cur = conn.execute(
                 "SELECT pair, dir, coalesce(approved_risk_pct, ?) FROM signals WHERE state IN ('ACTIVE', 'PENDING');",
                 (base_r,),

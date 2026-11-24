@@ -538,7 +538,8 @@ class VetoEngine:
             reasons.append(f"G08_MAX_{max_positions}_CONCURRENT_POSITIONS_{ctx.open_positions}")
 
         if ctx.open_position_risks or ctx.beta_tracker is not None:
-            base_r = float(getattr(getattr(self.config, "risk", None), "base_risk_pct", 0.005) or 0.005)
+            risk_cfg = getattr(self.config, "risk", None)
+            base_r = float(getattr(risk_cfg, "base_risk_pct", None) or getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005)
             cand_risk = float(candidate.risk_pct or base_r)
             veto_cfg = getattr(self.config, "veto", None)
             cap_breaches = evaluate_portfolio_caps(
@@ -644,7 +645,12 @@ class VetoEngine:
             or ctx.is_dead_zone
             or (ctx.rvol_pctl is not None and math.isfinite(ctx.rvol_pctl) and ctx.rvol_pctl >= rvol_pctl_soft)
         )
-        cohort = "A" if (conf_final >= 0.85 and expected_move_pct >= 0.015 and not demoted_hard_gate) else "B"
+        is_legacy_strat = not ("S5" in strat_upper or "S6" in strat_upper)
+        cohort = (
+            "A"
+            if (is_legacy_strat and conf_final >= 0.85 and expected_move_pct >= 0.015 and not demoted_hard_gate)
+            else "B"
+        )
 
         return self._build_decision(
             candidate=candidate,

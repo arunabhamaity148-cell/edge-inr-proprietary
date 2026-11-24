@@ -145,14 +145,14 @@ class S6ORBScanner:
         utc_date = utc_dt.strftime("%Y-%m-%d")
         cached = self._tz_day_cache.get(utc_date)
         if cached is None:
-            # Resolve DST offset once per UTC day
-            lon_dt = utc_dt.astimezone(_TZ_LONDON)
-            lon_open_local = datetime.combine(lon_dt.date(), dt_time(8, 0), tzinfo=_TZ_LONDON)
+            # Resolve session open DST offset on utc_dt.date() so 00:00-04:59 UTC on
+            # US DST transition Sunday does not cache yesterday's EST/EDT offset.
+            sess_date = utc_dt.date()
+            lon_open_local = datetime.combine(sess_date, dt_time(8, 0), tzinfo=_TZ_LONDON)
             lon_open_utc = lon_open_local.astimezone(UTC)
             lon_start_min = lon_open_utc.hour * 60 + lon_open_utc.minute
 
-            ny_dt = utc_dt.astimezone(_TZ_NEW_YORK)
-            ny_open_local = datetime.combine(ny_dt.date(), dt_time(9, 30), tzinfo=_TZ_NEW_YORK)
+            ny_open_local = datetime.combine(sess_date, dt_time(9, 30), tzinfo=_TZ_NEW_YORK)
             ny_open_utc = ny_open_local.astimezone(UTC)
             ny_start_min = ny_open_utc.hour * 60 + ny_open_utc.minute
 

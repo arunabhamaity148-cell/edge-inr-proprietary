@@ -292,9 +292,22 @@ class BinanceFeed:
             o = data.get("o", {})
             sym = str(o.get("s", "BTCUSDT")).upper()
             side = str(o.get("S", "BUY")).lower()
-            px = float(o.get("p", 0.0))
-            qty = float(o.get("q", 0.0))
-            ts = int(data.get("E", time.time() * 1000))
+            try:
+                px = float(o.get("p", 0.0) or 0.0)
+                qty = float(o.get("q", 0.0) or 0.0)
+                ts = int(data.get("E") or time.time() * 1000)
+                if not (math.isfinite(px) and math.isfinite(qty) and px >= 0.0 and qty >= 0.0):
+                    self._log_rate_limited_warning(
+                        f"liq_nan_{sym}",
+                        f"[BINANCE_LIQ] Skipping non-finite forceOrder frame for {sym}",
+                    )
+                    return
+            except (TypeError, ValueError) as liq_err:
+                self._log_rate_limited_warning(
+                    f"liq_parse_{sym}",
+                    f"[BINANCE_LIQ] Malformed forceOrder frame for {sym}: {liq_err}",
+                )
+                return
 
             if self.on_liq_cb:
                 liq_event = LiquidationEvent(
@@ -403,7 +416,10 @@ class BinanceFeed:
                                                         if mark_px > 0:
                                                             self._latest_mark_price[raw_sym] = mark_px
                                             except Exception as p_err:
-                                                _ = p_err
+                                                self._log_rate_limited_warning(
+                                                    f"prem_idx_{raw_sym}",
+                                                    f"[BINANCE_OI] premiumIndex fallback error for {raw_sym}: {p_err}",
+                                                )
 
                                         oi_notional = oi_val * mark_px if mark_px > 0.0 else 0.0
                                         evt = OpenInterestEvent(

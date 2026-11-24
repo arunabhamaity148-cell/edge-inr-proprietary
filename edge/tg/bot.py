@@ -898,7 +898,7 @@ class TelegramBridge:
                         p_mid_fb = 0.0
                         strat_name = ""
                         if isinstance(sig_row, dict):
-                            strat_name = str(sig_row.get("strat", ""))
+                            strat_name = str(sig_row.get("strat_id") or sig_row.get("strat") or "")
                             elo = float(sig_row.get("entry_lo") or 0.0)
                             ehi = float(sig_row.get("entry_hi") or 0.0)
                             if elo > 0 and ehi > 0:
@@ -1458,7 +1458,7 @@ class TelegramBridge:
                         p_mid_fb = 0.0
                         strat_name = ""
                         if isinstance(sig_row, dict):
-                            strat_name = str(sig_row.get("strat", ""))
+                            strat_name = str(sig_row.get("strat_id") or sig_row.get("strat") or "")
                             elo = float(sig_row.get("entry_lo") or 0.0)
                             ehi = float(sig_row.get("entry_hi") or 0.0)
                             if elo > 0 and ehi > 0:

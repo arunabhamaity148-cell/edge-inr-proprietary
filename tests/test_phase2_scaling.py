@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock
 import numpy as np
 import pytest
 
-from edge.bus.schemas import Bar, Candidate, SubScores, VetoDecision
-from edge.config import EdgeConfig, TelegramConfig, load_config
+from edge.bus.schemas import Bar, Candidate, FeatureEvent, SubScores, VetoDecision
+from edge.config import EdgeConfig, RiskLimitsConfig, TelegramConfig, load_config
 from edge.features.regime import RegimeState
 from edge.ingest.binance import BinanceFeed
 from edge.store.db import Database, init_db
@@ -22,6 +22,7 @@ from edge.strategies.s3_coil import CoilReleaseScanner
 from edge.strategies.s4_positioning import PositioningFadeScanner
 from edge.strategies.s5_vwap import S5VWAPScanner
 from edge.strategies.s6_orb import S6ORBScanner
+from edge.strategist.main import StrategistService
 from edge.tg.bot import TelegramBridge
 from edge.tg.eval_curator import EvalCurator
 from edge.veto.gates import GateContext, VetoEngine
@@ -728,3 +729,110 @@ async def test_t15s_post_close_delay_and_execution_audit(tmp_path: Path, monkeyp
     assert audit_filled is not None
     assert audit_filled["status"] == "FILLED"
     assert audit_filled["is_bps"] == pytest.approx(10.0, abs=0.05)
+
+
+@pytest.mark.asyncio
+async def test_forensic_fixes_s6_dst_s5_nan_custom_tps_cohort_and_forceorder() -> None:
+    # 1. S6 DST spring-forward Sunday (2026-03-08 01:00 UTC -> must still resolve NY EDT 13:30 UTC, not yesterday's EST!)
+    s6 = S6ORBScanner()
+    early_sunday = datetime(2026, 3, 8, 1, 0, tzinfo=UTC)
+    s6._get_utc_session_minutes(early_sunday)
+    assert s6._tz_day_cache["2026-03-08"][1] == (13 * 60 + 30)
+
+    # 2. S5 rejects NaN high/low cleanly without poisoning internal accumulators
+    s5 = S5VWAPScanner()
+    bad_bar = _make_bar(
+        open_ts_ms=1_730_000_000_000,
+        close_ts_ms=1_730_000_900_000,
+        open_px=100.0,
+        high_px=float("nan"),
+        low_px=99.0,
+        close_px=100.0,
+    )
+    assert s5.on_bar_15m(pair="BTC_USDT", bar=bad_bar, adx_1h=15.0) is None
+    assert s5._get_state("BTC_USDT").bar_count == 0
+
+    # 3. Strategist preserves S5/S6 custom TP1/TP2 targets + Veto uses default_risk_pct & tags S5/S6 as Cohort B
+    cfg = load_config()
+    bus = AsyncMock()
+    svc = StrategistService(bus, cfg)
+    now_ms = int(datetime(2026, 7, 15, 12, 0, tzinfo=UTC).timestamp() * 1000)
+    norm = "btc_usdt"
+    svc._latest_features[("binance", norm, "15m")] = (
+        float(now_ms) / 1000.0,
+        FeatureEvent(
+            venue="binance",
+            symbol="BTCUSDT",
+            timeframe="15m",
+            ts=now_ms,
+            close=50000.0,
+            atr_14=150.0,
+            rvol_20=1.6,
+            rsi_14=55.0,
+            ema_50=49800.0,
+            ema_200=49200.0,
+            trend_state="TREND_UP",
+            vol_state="VOL_MED",
+        ),
+    )
+    svc._latest_price[f"coindcx:{norm}"] = 50000.0
+    svc._latest_price[f"binance:{norm}"] = 50000.0
+    svc._latest_price["usdt_inr"] = 90.0
+    svc._latest_funding[norm] = 0.0001
+
+    raw_s6 = Candidate(
+        sig_id="S6-TP-CHECK",
+        ts=now_ms,
+        venue="coindcx",
+        pair="BTC/USDT:USDT",
+        dir="LONG",
+        strat="S6-ORB",
+        ver="1.0",
+        entry_lo=50000.0,
+        entry_hi=50000.0,
+        sl=49500.0,
+        tp=[50900.0, 51100.0, 0.0],  # 1.8R and 2.2R custom S6 targets
+        tp_pct=[0.6, 0.4, 0.0],
+        risk_pct=0.005,
+        notional_inr=5000.0,
+        conf_raw=0.90,
+        sub_scores=SubScores(0.9, 0.9, 0.9, 0.9, 0.95),
+        ttl_s=3600,
+        max_hold_h=12,
+        reason="S6 custom TP test",
+        is_futures=True,
+        atr_15=150.0,
+        max_chase_px=50037.5,
+    )
+    bar = _make_bar(
+        open_ts_ms=now_ms - 900_000,
+        close_ts_ms=now_ms,
+        open_px=49900.0,
+        high_px=50100.0,
+        low_px=49700.0,
+        close_px=50000.0,
+    )
+    tail_15m = np.full((25, 6), 50000.0, dtype=np.float64)
+    tail_15m[:, 0] = now_ms - np.arange(25, 0, -1) * 900_000
+    tail_15m[-2, 3] = 49680.0
+    tail_1h = np.full((30, 6), 50000.0, dtype=np.float64)
+    await svc._process_and_publish_candidate(raw_s6, bar, norm, tail_15m, tail_1h)
+    assert bus.publish.called
+    emitted_s6 = bus.publish.call_args[0][1]
+    assert emitted_s6.tp == [50900.0, 51100.0, 0.0]
+
+    # S5/S6 must always get Cohort B + honor RiskLimitsConfig.default_risk_pct for beta cap
+    custom_cfg = EdgeConfig(
+        risk=RiskLimitsConfig(default_risk_pct=0.010, max_concurrent_positions=5),
+    )
+    engine = VetoEngine(custom_cfg)
+    dec_s6 = engine.evaluate(
+        emitted_s6,
+        GateContext.create_valid(open_position_risks=[OpenPositionRisk("ETH_USDT", "LONG", 0.010)]),
+    )
+    assert dec_s6.passed is True  # |0.011 + 0.005| = 0.016 <= 2.5 * 0.010 = 0.025 (uses default_risk_pct!)
+    assert dec_s6.cohort == "B"
+
+    # 4. Malformed forceOrder frame does not raise
+    feed = BinanceFeed(symbols=cfg.binance.symbols)
+    await feed.process_message('{"e":"forceOrder","o":{"s":"BTCUSDT","S":"BUY","p":"bad","q":"1.0"}}')

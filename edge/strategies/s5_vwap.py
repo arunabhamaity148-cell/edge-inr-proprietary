@@ -79,7 +79,17 @@ class S5VWAPScanner:
         risk_cfg: object = None,
     ) -> Candidate | None:
         """Update O(1) VWAP state on closed 15m bar and return Candidate if fade triggers."""
-        if bar.close <= 0.0 or bar.volume < 0.0 or not (math.isfinite(bar.close) and math.isfinite(bar.volume)):
+        if (
+            not (
+                math.isfinite(bar.high)
+                and math.isfinite(bar.low)
+                and math.isfinite(bar.close)
+                and math.isfinite(bar.volume)
+            )
+            or bar.close <= 0.0
+            or bar.high < bar.low
+            or bar.volume < 0.0
+        ):
             return None
 
         ts_s = (bar.close_ts / 1000.0) if bar.close_ts > 1_000_000_000_000 else float(bar.close_ts or time.time())
