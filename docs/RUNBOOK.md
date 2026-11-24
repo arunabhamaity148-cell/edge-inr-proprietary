@@ -1,106 +1,155 @@
-# EDGE/INR Operational Runbook & Emergency Procedures
-
-## 1. Operator Commandments
-
-1. **Axiom A1 Execution Discipline:**
-   - The system is `SIGNAL_ONLY`. You (the human operator) execute orders manually on the exchange or broker.
-   - When a signal card appears in Telegram, review the entry zone, stop loss, and targets.
-   - If acceptable, execute the order on CoinDCX / Binance and click the inline execution button or submit `/confirm <sig_id>`.
-2. **TTL Invariant:**
-   - Signals have an explicit time-to-live (`ttl_s`, typically 300s to 900s).
-   - If a signal exceeds its TTL before execution, the Tracker transitions it to `STALE` and the Veto Engine blocks confirmation. NEVER execute a stale signal.
-3. **Emergency Stop is Inviolable:**
-   - If market anomalies occur, send `/pause` or `/liquidate` immediately in Telegram.
+# EDGE | INR Quant — Operator Runbook & Procedures
+> **Manual Execution Runbook, 19 Telegram Commands & Emergency Troubleshooting**  
+> *Author: Arun — The Crypto Researcher*  
+> *Target Execution: CoinDCX Futures / Delta Exchange India & Telegram Interface*  
+> *Language: Benglish (Romanized Bengali) with Standard Technical English Terms*
 
 ---
 
-## 2. Telegram Command Reference
+## 1. Operator Commandments (Tredarer Mul Niyomavali)
 
-Commands are authorized strictly by `user_id` against `TG_ADMIN_CHAT_IDS`. Non-admin users and unauthorized group chats are rejected.
-
-| Command | Arguments | Role | Execution Effect |
-|---|---|---|---|
-| `/status` | None | Fleet Health & RAM | Returns 9/9 process heartbeats, VPS-A and VPS-B RAM usage, and Killswitch status. Never synthesizes missing telemetry. |
-| `/pause` | `[reason]` | Emergency Killswitch | Sets `killswitch = "1"` in SQLite `config` table, publishes `Kill(active=True)` over NATS, halts all scanners and vetoes all candidates. |
-| `/resume` | None | Reset Killswitch | Sets `killswitch = "0"` in SQLite, publishes `Kill(active=False)`, clears Watchdog latch, and resumes normal scanning. |
-| `/liquidate` | `[reason]` | Liquidate All | Triggers immediate killswitch and emits alerts to close all open positions manually. |
-| `/size` | `<multiplier>` | Risk Override | Updates size multiplier (e.g. `/size 0.5` or `/size 1.0`), persists in SQLite, and publishes `RiskOverride` over NATS to Strategist. |
-| `/confirm` | `<sig_id> <px>` | Manual Fill Ack | Confirms order execution at `<px>`, transitions Tracker from `PENDING` to `ACTIVE`, and verifies `signal_age < ttl_s`. |
-| `/why` | `<sig_id>` | Veto Diagnostics | Displays granular veto breakdown, penalties triggered, and Merkle audit hash for rejected candidates. |
-| `/positions` | None | Active Positions | Lists all currently `ACTIVE` positions, current P&L, stop loss, and distance to TP1/TP2. |
-| `/pnl` | `[day|week|month]` | P&L Ledger Report | Fetches verified realized P&L, win rate, fees paid, and drawdown metrics from SQLite `pnl_ledger`. |
-| `/help` | None | Help Menu | Displays full authorized command menu. |
+1. **Axiom A1 Discipline (Shobshomoy Manual Execution):**  
+   System kono din exchange-e automatic order pathabe na. Telegram-e jokhon signal card ashbe, card-ti bhalo kore pore (Entry Zone, Stop-Loss, TP1, TP2) CoinDCX ba Delta Exchange India-te manual limit/market order place korun.
+2. **TTL Invariant (Signal Time-To-Live):**  
+   Protiti signal card-e ekta specific TTL thake (typically 300 theke 900 seconds). Jodi signal ashar por 5 theke 15 minute par hoye jay ebong apni order na den, tobe Tracker seta `STALE` mark kore dey. Kokhono stale ba expired signal-e trade korben na.
+3. **Emergency Stop is Inviolable:**  
+   Exchange-e kono unusual spike, connectivity problem, ba market crash dekhle kono dvidha chara Telegram-e `/pause` ba `/kill` command pathiye system standby korun.
 
 ---
 
-## 3. Emergency Killswitch Mechanics
+## 2. Complete 19 Telegram Command Reference
 
-When `/pause` or `/liquidate` is triggered:
-1. **Database Persistence:**
-   - SQLite `config` table receives `key="killswitch", value="1"`.
-   - Any restarted service immediately reads this persistent flag on startup and initializes in a fail-closed paused state.
-2. **NATS Bus Broadcast:**
-   - Message published to `edge.cmd.killswitch` with payload `Kill(active=True, actor="admin", reason=...)`.
-   - Strategist stops generating candidates.
-   - Veto Engine unconditionally emits `VETO` decisions with reason `G18_LOSS_LIMIT_OR_KILLSWITCH_ACTIVE`.
-   - Watchdog latches into critical alert state and re-alerts every 60 seconds until resolved.
-3. **Resumption (`/resume`):**
-   - SQLite `config` updated to `value="0"`.
-   - `Kill(active=False)` broadcasted.
-   - Watchdog clears its latch and returns fleet status to `HEALTHY`.
+Shob command-e strict admin authentication thake (`TELEGRAM_ADMIN_CHAT_IDS`). Unauthorized user-der command reject hoy.
 
----
+### ক. Read-Only & Diagnostics Commands
 
-## 4. SQLite Database Maintenance & Backup
+| Command | Usage & Example | Action & Behavior |
+| :--- | :--- | :--- |
+| **`/status`** | `/status` | Fleet health report: 9-ti systemd process-er live status, RSS memory, VPS-A ও VPS-B connection ebong killswitch state show kore. |
+| **`/why`** | `/why` | 7-ti traded symbols (`BTC`, `ETH`, `SOL`, `XRP`, `DOGE`, `LINK`, `ADA`)-er prottitar latest reject/veto reason ebong relative age (`5m ago`, `2h ago`) show kore. |
+| **`/positions`** | `/positions` | Currently open active positions, tader entry price, current mark price, trailing SL, ebong unrealized P&L show kore. |
+| **`/pnl`** | `/pnl` | Realized P&L ledger summary: total trades, win rate, daily/weekly/monthly stats, ebong Indian 30% VDA tax & 1% TDS details. |
+| **`/vetolog`** | `/vetolog` | Recent veto hoye jawa candidate signal-er list, timestamp, pair ebong veto gate code report kore. |
+| **`/calib`** | `/calib` | PAVA isotonic calibration diagnostics (Brier score, sample count, calibration curve) display kore. |
+| **`/help`** | `/help` | Registered shob command-er categorised list ebong brief guide dekhay. |
+| **`/start`** | `/start` | Bot initialization ebong operator verification message pathay. |
 
-The production database is located at `/opt/edge/data/edge.db` (fallback `data/edge.db`).
+### খ. Trade & Risk Control Commands
 
-### Connection Settings
-All database connections apply strict production PRAGMAs:
-```sql
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
-```
-
-### Automated Maintenance Routine (`edge.store.db.run_maintenance`)
-A cron job executes maintenance daily at 02:00 UTC:
-1. **Retention Pruning:** Prunes veto logs and telemetry entries older than 90 days.
-2. **WAL Checkpoint:** Executes `PRAGMA wal_checkpoint(TRUNCATE)` to flush WAL logs to disk.
-3. **Integrity Check:** Runs `PRAGMA integrity_check` to ensure zero database corruption.
-4. **Vacuum:** Executes `VACUUM` to reclaim disk space and defragment b-trees.
-
-### Manual Backup Command
-To take an atomic hot backup of the live SQLite database without stopping services:
-```bash
-sqlite3 /opt/edge/data/edge.db ".backup /opt/edge/data/backup_$(date +%Y%m%d_%H%M%S).db"
-```
+| Command | Usage & Example | Action & Behavior |
+| :--- | :--- | :--- |
+| **`/fill`** | `/fill sig_101 68500 0.05` | Exchange-e manual fill confirm hole Tracker-e entry price ebong executed quantity record kore position `ACTIVE` kore. |
+| **`/tp`** | `/tp sig_101 71000` | Open active position-er Take-Profit target update kore. |
+| **`/sl`** | `/sl sig_101 67200` | Stop-loss price adjust kore (trailing SL policy apply kore). |
+| **`/close`** | `/close sig_101 70200` | Exchange-e trade manually exit korar por exit price record kore PnL ledger update kore. |
+| **`/skip`** | `/skip sig_101` | Kono proposed candidate signal-e trade na nite chaile seta officially skip mark kore. |
+| **`/cancel`** | `/cancel sig_101` | Kono pending ba expired signal cancel kore. |
+| **`/confirm`** | `/confirm sig_101` | Exchange-e order dewar aage signal validation acknowledgment provide kore. |
+| **`/size`** | `/size 0.01` | Risk multiplier ba equity risk percentage override kore (e.g. 1% risk). |
+| **`/pause`** | `/pause` | System-e temporary pause flag activate kore—notun signal generate kora bondho hoy. |
+| **`/resume`** | `/resume` | Pause state theke punoray normal signal evaluation shuru kore. |
+| **`/kill`** | `/kill` | **Emergency Master Killswitch**—sathe sathe database-e fail-closed state latch kore puro system halt kore. |
 
 ---
 
-## 5. Troubleshooting & Service Diagnostics
+## 3. Daily Trade Execution Workflow (Step-by-Step)
 
-### Checking Systemd Services
-On VPS-A:
-```bash
-sudo systemctl status edge-nats edge-ingest edge-features edge-strategist
+1. **Step 1: Signal Arrival in Telegram**  
+   Telegram channel-e ekta structured card ashbe:
+   - Pair: `BTC/USDT`
+   - Direction: `LONG`
+   - Strategy: `S2_SWEEP`
+   - Entry Range: `68,200 – 68,500`
+   - Initial Stop Loss: `67,200`
+   - Take Profit Targets: `TP1: 69,800 (50%)`, `TP2: 71,200 (30%)`
+   - Calibrated Win Probability: `64.2%`
+   - Signal TTL: `300s`
+
+2. **Step 2: Order Placement on Exchange**  
+   CoinDCX ba Delta Exchange app/web-e login korun. Recommended entry range-e limit order ba market order place korun.
+
+3. **Step 3: Record Fill in Telegram**  
+   Order execute hole bot-e command din:
+   ```text
+   /fill sig_20261124_01 68450 0.05
+   ```
+   System confirm korbe: *Position ACTIVE at 68,450. Trailing SL armed.*
+
+4. **Step 4: Target & Stop Management**  
+   - Price TP1 hit korle 50% profit book korun ebong `/sl sig_20261124_01 68450` diye SL break-even-e shift korun.
+   - Price TP2 hit korle baki portion close korun ebong Telegram-e `/close sig_20261124_01 71200` pathan.
+
+---
+
+## 4. Emergency Killswitch & Resumption Procedures
+
+### Activation
+Jodi market-e sudden crash hoy ba exchange API freeze hoy:
+```text
+/pause  (Temporary Pause)
+/kill   (Emergency Hard Shutdown)
 ```
-On VPS-B:
+**System Response:**
+- SQLite `config` table-e `key="killswitch", value="1"` atomically save hoy.
+- NATS-e `edge.cmd.killswitch` message publish hoy.
+- Strategist sathe sathe candidate generation bondho kore.
+- Veto engine fail-closed hoye shob candidate reject kore.
+- Watchdog critical red alert log kore.
+
+### Resumption
+Situation normal hole ebong exchange sanity verify korar por:
+```text
+/resume
+```
+**System Response:**
+- SQLite `config`-e `killswitch="0"` hoy.
+- Normal state-e system wapas ashbe ebong `/status`-e "FLEET HEALTHY" dekhabe.
+
+---
+
+## 5. SQLite Database Maintenance & WAL Management
+
+Database file location: `/opt/edge/data/edge.db` (ba `/var/lib/edge/edge.db`).
+
+### Automated Daily Maintenance (Cron at 02:00 UTC)
+System automated script run kore:
+1. **Pruning:** 90 diner purono veto logs ebong telemetry clean kore.
+2. **WAL Checkpoint:** `PRAGMA wal_checkpoint(TRUNCATE)` chaliye RAM theke disk-e flush kore.
+3. **Integrity Check:** `PRAGMA integrity_check` diye zero corruption ensure kore.
+4. **Vacuum:** `VACUUM` diye disk fragmentation clear kore.
+
+### Manual Hot Backup Command
+Production service bondho na kore live database backup nite:
 ```bash
-sudo systemctl status nats-tunnel edge-news edge-veto edge-tracker edge-tg edge-watchdog
+sqlite3 /opt/edge/data/edge.db ".backup '/opt/edge/data/backup_$(date +%Y%m%d_%H%M%S).db'"
 ```
 
-### Viewing Real-Time Logs
+---
+
+## 6. Service Troubleshooting & Diagnostics
+
+### Systemd Service Status Check
+VPS-A-te:
 ```bash
-journalctl -u edge-strategist -f -o cat
-journalctl -u edge-veto -f -o cat
+sudo systemctl status edge-nats edge-ingest edge-features edge-strategist --no-pager
+```
+VPS-B-te:
+```bash
+sudo systemctl status nats-tunnel edge-news edge-veto edge-tracker edge-tg edge-watchdog --no-pager
+```
+
+### Live Log Streaming
+```bash
 journalctl -u edge-tg -f -o cat
+journalctl -u edge-veto -f -o cat
+journalctl -u edge-strategist -f -o cat
 ```
 
-### Investigating Memory Breaches (Exit Code 42)
-If a service exits with exit code `42`:
-- `MemoryBreaker` detected RSS exceeding 85% of its allocated `MemoryMax`.
-- Check `/var/log/syslog` or systemd journal for:
-  `[MEMORY_BREAKER] 🛑 Memory breach! RSS=... exceeds kill threshold ...`
-- The systemd unit will automatically restart the process with a clean memory state.
+### Exit Code 42 Investigation (MemoryBreaker Triggered)
+Jodi kono service restart hoy ebong logs-e dekha jay `Exit Code 42`:
+- Tar mane holo process-ti 180 MB RSS limit (tracker-er khetre 256 MB) reach korechilo.
+- `MemoryBreaker` safely graceful flush kore process restart koreche.
+- Eta normal ebong expected safety behavior—systemd sathe sathe 2 second-e clean memory niye process restart kore dey.
+
+---
+*Runbook version 2.0.0 — Fully Verified for Live Operations.*
