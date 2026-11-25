@@ -675,13 +675,23 @@ class TelegramBridge:
                 logger.debug(f"[TG_BRIDGE] _resolve_sig_info notice: {e}")
             return "LONG", "BTC_USDT", "coindcx"
 
-        async def _resolve_sig_qty(sig_id: str, px: float) -> tuple[float, bool]:
+        async def _resolve_sig_qty(sig_id: str, px: float, use_entry_price: bool = False) -> tuple[float, bool]:
             try:
                 sig = await self.db.get_signal(sig_id)
                 if sig:
                     app_not = float(sig.get("approved_notional") or 0.0)
-                    if app_not > 0 and px > 0:
-                        return round(app_not / px, 8), True
+                    ref_px = px
+                    if use_entry_price:
+                        entry_px = float(sig.get("entry_price") or 0.0)
+                        if entry_px <= 0.0:
+                            elo = float(sig.get("entry_lo") or 0.0)
+                            ehi = float(sig.get("entry_hi") or 0.0)
+                            if elo > 0.0 and ehi > 0.0:
+                                entry_px = (elo + ehi) / 2.0
+                        if entry_px > 0.0:
+                            ref_px = entry_px
+                    if app_not > 0 and ref_px > 0:
+                        return round(app_not / ref_px, 8), True
                     return 1.0, True
             except Exception as e:
                 logger.debug(f"[TG_BRIDGE] _resolve_sig_qty notice: {e}")
@@ -1019,6 +1029,8 @@ class TelegramBridge:
                 direction, _pair, _venue = await _resolve_sig_info(sig_id)
                 exit_side = "BUY" if direction == "SHORT" else "SELL"
                 qty_fraction = 0.5 if str(target_num) == "1" else (0.3 if str(target_num) == "2" else 0.2)
+                base_qty, _sig_exists = await _resolve_sig_qty(sig_id, px, use_entry_price=True)
+                tp_qty = round(base_qty * qty_fraction, 8)
 
                 try:
                     await self.db.update_signal_state(sig_id, state=f"TP{target_num}_HIT")
@@ -1026,7 +1038,7 @@ class TelegramBridge:
                         sig_id=sig_id,
                         side=exit_side,
                         px=px,
-                        qty=qty_fraction,
+                        qty=tp_qty,
                         fee=0.0,
                         slip_bps=0.0,
                         ts=now_ms,
@@ -1037,7 +1049,7 @@ class TelegramBridge:
                 if self.bus is not None:
                     try:
                         stage = int(target_num) if str(target_num).isdigit() else 1
-                        ack = JournalAck(sig_id=sig_id, action=f"TP{target_num}", price=px, qty=qty_fraction, tp_stage=stage, ts=now_ms)
+                        ack = JournalAck(sig_id=sig_id, action=f"TP{target_num}", price=px, qty=tp_qty, tp_stage=stage, ts=now_ms)
                         await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Failed to publish tp ack: {bus_err}")
@@ -1675,6 +1687,22 @@ class TelegramBridge:
                             f"[TG_BRIDGE] Signal #{decision.sig_id} invalidated during T+{delay_s}s check: "
                             f"live_mid={live_mid} breached SL={cand.sl}"
                         )
+                        try:
+                            await self.db.update_signal_state(decision.sig_id, state="CANCELLED")
+                        except Exception as exc:
+                            logger.debug(f"[TG_BRIDGE] Failed to cancel delayed signal in DB: {exc}")
+                        if self.bus is not None:
+                            try:
+                                ack = JournalAck(
+                                    sig_id=decision.sig_id,
+                                    action="CANCEL",
+                                    price=0.0,
+                                    actor="tg_delay_guard",
+                                    ts=int(time.time() * 1000),
+                                )
+                                await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
+                            except Exception as exc:
+                                logger.warning(f"[TG_BRIDGE] Failed to publish delay CANCEL ack: {exc}")
                         if hasattr(self.db, "upsert_execution_audit"):
                             try:
                                 await self.db.upsert_execution_audit(

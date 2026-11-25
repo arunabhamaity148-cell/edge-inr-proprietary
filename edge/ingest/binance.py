@@ -315,7 +315,9 @@ class BinanceFeed:
         # 4. Liquidation Order Event (!forceOrder@arr)
         elif event_type == "forceOrder":
             o = data.get("o", {})
-            sym = str(o.get("s", "BTCUSDT")).upper()
+            sym = str(o.get("s", "")).upper()
+            if not sym or sym not in self._active_symbols_upper:
+                return
             side = str(o.get("S", "BUY")).lower()
             try:
                 px = float(o.get("p", 0.0) or 0.0)

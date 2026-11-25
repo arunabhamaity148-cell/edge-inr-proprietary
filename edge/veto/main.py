@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import hashlib
+import json
 import math
 import sqlite3
 import time
@@ -49,6 +50,7 @@ from edge.bus.schemas import (
 from edge.bus.subjects import (
     SUBJECT_CMD_KILLSWITCH,
     SUBJECT_HEALTH_BEAT,
+    SUBJECT_KILL_FUNNEL,
     SUBJECT_NEWS_EVENT,
     SUBJECT_SIGNAL_CANDIDATE,
     SUBJECT_V2_SIGNAL,
@@ -59,13 +61,15 @@ from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.features.indicators import robust_zscore
+from edge.health.watchdog import normalize_proc_name
 from edge.risk.pnl_ledger import PnLLedger
-from edge.store.db import KillFunnelTracker
+from edge.store.db import KillFunnelTracker, get_db_connection
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
 from edge.veto.risk_caps import EWMABetaTracker, OpenPositionRisk
 
 logger = setup_logger("edge.veto")
+_UNSET: Any = object()
 
 
 def _norm_sym(sym: str, venue: str | None = None) -> str:
@@ -125,6 +129,7 @@ class VetoService:
 
         # Health & killswitch tracking
         self._agent_heartbeats: dict[str, float] = {}  # proc -> last_beat_ts_s
+        self._start_time: float = time.time()
         self._kill_switch_active: bool = False
         self.paused: bool = False
         self._beta_tracker = EWMABetaTracker(span=60)
@@ -134,6 +139,28 @@ class VetoService:
             logger.warning("[VETO] News Guard is DISABLED (A/B Test).")
         else:
             logger.info("[VETO] News Guard is ENABLED.")
+
+    async def on_kill_funnel_msg(self, raw_bytes: bytes) -> None:
+        """Ingest remote kill-funnel telemetry batches from Core node (Strategist)."""
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            items = payload.get("counts", []) if isinstance(payload, dict) else []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                date_utc = str(item.get("date_utc") or "")
+                strat = str(item.get("strategy") or "UNKNOWN")
+                stage = str(item.get("gate_or_stage") or "UNKNOWN")
+                cnt = int(item.get("count") or 0)
+                if cnt > 0:
+                    key = (
+                        date_utc or time.strftime("%Y-%m-%d", time.gmtime()),
+                        strat,
+                        stage,
+                    )
+                    self.kill_funnel._counts[key] = self.kill_funnel._counts.get(key, 0) + cnt
+        except Exception as exc:
+            logger.warning(f"[VETO] Failed to ingest remote kill-funnel batch: {exc}")
 
     async def flush_kill_funnel(self) -> int:
         """Flush buffered kill-funnel counts to SQLite kill_funnel table."""
@@ -211,14 +238,44 @@ class VetoService:
             if conn:
                 conn.close()
 
-    def _query_open_position_risks(self) -> list[OpenPositionRisk]:
-        """Query open ACTIVE/PENDING positions for Phase 2 cluster & net BTC-beta caps."""
+    async def _query_open_position_risks(self) -> list[OpenPositionRisk] | None:
+        """Query open ACTIVE/PENDING positions asynchronously for Phase 2 cluster & net BTC-beta caps.
+
+        Returns None (fail-closed) when a configured DB file is missing or query fails.
+        """
         db_path = getattr(self.ledger, "db_path", None)
         if db_path is None or not isinstance(db_path, (str, Path)):
             return []
         p = Path(db_path)
         if not p.exists():
+            logger.error(f"[VETO] Database file does not exist for open position risks: {p}. Failing closed.")
+            return None
+        try:
+            risk_cfg = getattr(self.engine.config, "risk", None)
+            base_r = float(getattr(risk_cfg, "base_risk_pct", None) or getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005)
+            async with get_db_connection(str(p)) as conn:
+                async with conn.execute(
+                    "SELECT pair, dir, coalesce(approved_risk_pct, ?) FROM signals WHERE state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');",
+                    (base_r,),
+                ) as cur:
+                    rows = await cur.fetchall()
+            return [
+                OpenPositionRisk(pair=str(r[0]), direction=str(r[1]).upper(), risk_pct=float(r[2] or base_r))
+                for r in rows
+            ]
+        except Exception as exc:
+            logger.error(f"[VETO] Open position risks async query error: {exc}. Failing closed.")
+            return None
+
+    def _query_open_position_risks_sync(self) -> list[OpenPositionRisk] | None:
+        """Synchronous fallback strictly for legacy sync unit tests calling _build_context directly."""
+        db_path = getattr(self.ledger, "db_path", None)
+        if db_path is None or not isinstance(db_path, (str, Path)):
             return []
+        p = Path(db_path)
+        if not p.exists():
+            logger.error(f"[VETO] Database file does not exist for open position risks: {p}. Failing closed.")
+            return None
         conn = None
         try:
             conn = sqlite3.connect(str(p), timeout=1.0)
@@ -235,8 +292,8 @@ class VetoService:
                 for r in cur.fetchall()
             ]
         except Exception as exc:
-            logger.error(f"[VETO] Open position risks query error: {exc}")
-            return []
+            logger.error(f"[VETO] Open position risks query error: {exc}. Failing closed.")
+            return None
         finally:
             if conn:
                 conn.close()
@@ -316,24 +373,22 @@ class VetoService:
                 sp = float(depth_evt.spread_bps)
                 dn = float(depth_evt.depth_05pct_notional)
                 self._latest_spread_bps[(venue, norm)] = sp
-                self._latest_spread_bps[norm] = sp
                 self._latest_depth_notional[(venue, norm)] = dn
-                self._latest_depth_notional[norm] = dn
                 self._latest_depth_mult[(venue, norm)] = dn
-                self._latest_depth_mult[norm] = dn
                 self._last_event_ts = time.time()
                 return
 
-            import json
             data = json.loads(raw_bytes.decode("utf-8")) if raw_bytes.startswith(b"{") else {}
             sym = data.get("symbol") or data.get("s") or data.get("sym")
+            has_explicit_venue = "venue" in data
             venue = str(data.get("venue", "coindcx")).lower()
             if sym:
                 norm = _norm_sym(sym, venue=venue)
                 if "spread_bps" in data:
                     sp = float(data["spread_bps"])
                     self._latest_spread_bps[(venue, norm)] = sp
-                    self._latest_spread_bps[norm] = sp
+                    if not has_explicit_venue:
+                        self._latest_spread_bps[norm] = sp
                 elif "best_bid" in data and "best_ask" in data:
                     bid = float(data["best_bid"])
                     ask = float(data["best_ask"])
@@ -341,22 +396,26 @@ class VetoService:
                     if mid > 0:
                         sp = round(((ask - bid) / mid) * 10000.0, 2)
                         self._latest_spread_bps[(venue, norm)] = sp
-                        self._latest_spread_bps[norm] = sp
+                        if not has_explicit_venue:
+                            self._latest_spread_bps[norm] = sp
 
                 if "depth_05pct_notional" in data:
                     dn = float(data["depth_05pct_notional"])
                     self._latest_depth_notional[(venue, norm)] = dn
-                    self._latest_depth_notional[norm] = dn
                     self._latest_depth_mult[(venue, norm)] = dn
-                    self._latest_depth_mult[norm] = dn
+                    if not has_explicit_venue:
+                        self._latest_depth_notional[norm] = dn
+                        self._latest_depth_mult[norm] = dn
                 elif "depth_mult_05pct" in data:
                     dm = float(data["depth_mult_05pct"])
                     self._latest_depth_mult[(venue, norm)] = dm
-                    self._latest_depth_mult[norm] = dm
+                    if not has_explicit_venue:
+                        self._latest_depth_mult[norm] = dm
                 elif "depth_mult" in data:
                     dm = float(data["depth_mult"])
                     self._latest_depth_mult[(venue, norm)] = dm
-                    self._latest_depth_mult[norm] = dm
+                    if not has_explicit_venue:
+                        self._latest_depth_mult[norm] = dm
                 self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Depth decode error: {e}")
@@ -463,7 +522,7 @@ class VetoService:
     async def on_heartbeat_msg(self, raw_bytes: bytes) -> None:
         try:
             beat = decode(raw_bytes, Heartbeat)
-            self._agent_heartbeats[beat.proc] = time.time()
+            self._agent_heartbeats[normalize_proc_name(beat.proc)] = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Heartbeat decode error: {e}")
 
@@ -502,7 +561,11 @@ class VetoService:
         except Exception as e:
             logger.error(f"[VETO] Killswitch decode error: {e}")
 
-    def _build_context(self, candidate: Candidate) -> GateContext:
+    def _build_context(
+        self,
+        candidate: Candidate,
+        open_position_risks: list[OpenPositionRisk] | None = _UNSET,
+    ) -> GateContext:
         """Construct real GateContext from live feeds. Strictly fail-closed if data is missing or stale."""
         now = time.time()
         exec_venue = candidate.venue.lower()
@@ -526,14 +589,17 @@ class VetoService:
             is_macro_blackout = False
             adverse_news_active = False
 
-        # 3. Agent heartbeats check (90s threshold for critical processes)
+        # 3. Agent heartbeats check (90s threshold for critical processes, fail closed past startup grace)
+        hb_timeout = float(getattr(self.engine.config.veto, "heartbeat_timeout_s", 90.0) or 90.0)
         critical_procs = ["P1:ingest.binance", "P2:ingest.coindcx", "P3:features", "P4:strategist", "P7:veto"]
         dead_agents: list[str] = []
-        if self._agent_heartbeats:
-            for p in critical_procs:
-                last_beat = self._agent_heartbeats.get(p)
-                if last_beat is not None and (now - last_beat) > 90.0:
+        for p in critical_procs:
+            last_beat = self._agent_heartbeats.get(p)
+            if last_beat is not None:
+                if (now - last_beat) > hb_timeout:
                     dead_agents.append(p)
+            elif (now - self._start_time) > hb_timeout:
+                dead_agents.append(p)
         agent_heartbeat_dead = len(dead_agents) > 0
 
         # 4. Open Interest 15m delta Z-score + 15m / 1h percentage change
@@ -579,7 +645,14 @@ class VetoService:
 
         # 5. Live SQLite context queries (open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk_pct) (P1-4)
         open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk = self._query_db_risk_metrics(candidate.pair, candidate.dir)
-        open_position_risks = self._query_open_position_risks()
+        if open_position_risks is _UNSET:
+            resolved_open_risks = self._query_open_position_risks_sync()
+        else:
+            resolved_open_risks = open_position_risks
+        open_risk_query_failed = resolved_open_risks is None
+        open_position_risks_list: list[OpenPositionRisk] = resolved_open_risks if resolved_open_risks is not None else []
+        if open_risk_query_failed:
+            open_positions = max(open_positions, 99)
 
         # 6. BTC 4H Drawdown calculation (P1-4)
         btc_4h_drawdown = 0.0
@@ -683,25 +756,30 @@ class VetoService:
             else:
                 depth_mult = None
 
-        # Calculate real candidate geometry metrics with maintenance margin mm=0.005 (P2-16, R39)
-        entry_mid = (candidate.entry_lo + candidate.entry_hi) / 2.0
-        if candidate.is_futures:
-            lev = max(1.0, candidate.leverage)
-            d_sl = abs(entry_mid - candidate.sl)
-            d_liq_px = entry_mid * max(0.005, (1.0 / lev) - 0.005)
-            liq_distance_sl_mult = (d_liq_px / d_sl) if d_sl > 0 else 0.0
-        else:
-            liq_distance_sl_mult = 99.0
-
-        adv_inr = float(getattr(self.engine.config.risk, "adv_20d_inr", 500000000.0))
-        adv_ratio = (cand_notional_inr / adv_inr) if adv_inr > 0 else 0.0
-
         equity_inr = float(getattr(self.engine.config.risk, "equity_inr", 500000.0))
         if self.pnl_ledger:
             live_eq = getattr(self.pnl_ledger, "equity_usd", getattr(self.pnl_ledger, "equity", 0.0))
             if live_eq and live_eq > 0:
                 equity_inr = float(live_eq) * usdt_rate
         effective_leverage = round(cand_notional_inr / equity_inr, 2) if equity_inr > 0 else 1.0
+
+        # Calculate real candidate geometry metrics with maintenance margin mm=0.005 (P2-16, R39)
+        entry_mid = (candidate.entry_lo + candidate.entry_hi) / 2.0
+        if candidate.is_futures:
+            cand_lev = candidate.leverage if (math.isfinite(candidate.leverage) and candidate.leverage > 0.0) else 1.0
+            eff_lev_for_liq = max(
+                1.0,
+                cand_lev,
+                effective_leverage if (math.isfinite(effective_leverage) and effective_leverage > 0.0) else 1.0,
+            )
+            d_sl = abs(entry_mid - candidate.sl)
+            d_liq_px = entry_mid * max(0.005, (1.0 / eff_lev_for_liq) - 0.005)
+            liq_distance_sl_mult = (d_liq_px / d_sl) if d_sl > 0 else 0.0
+        else:
+            liq_distance_sl_mult = 99.0
+
+        adv_inr = float(getattr(self.engine.config.risk, "adv_20d_inr", 500000000.0))
+        adv_ratio = (cand_notional_inr / adv_inr) if adv_inr > 0 else 0.0
 
         tp1 = (
             candidate.tp[0]
@@ -711,9 +789,20 @@ class VetoService:
         gross_edge = (abs(tp1 - entry_mid) / entry_mid) * 10000.0 if entry_mid > 0 else 0.0
         friction = candidate.hurdle if candidate.hurdle > 0 else (15.0 if candidate.is_futures else 150.0)
 
-        # Fail-closed: missing spread or depth data triggers VETO
+        # Fail-closed: missing spread or depth data triggers VETO (no silent Binance fallback for unconfigured CoinDCX pairs)
         if spread_bps is None or depth_mult is None:
-            logger.warning(f"[VETO] Fail-Closed: Missing spread/depth for {candidate.pair}")
+            if exec_venue == "coindcx":
+                coindcx_pairs = getattr(getattr(self.engine.config, "coindcx", None), "pairs", None) or []
+                configured_coindcx = {_norm_sym(p, venue="coindcx") for p in coindcx_pairs}
+                if norm not in configured_coindcx:
+                    logger.warning(
+                        f"[VETO] Fail-Closed G11: Unconfigured CoinDCX pair {candidate.pair} ({norm}) "
+                        "has no CoinDCX spread/depth; not falling back to Binance."
+                    )
+                else:
+                    logger.warning(f"[VETO] Fail-Closed: Missing CoinDCX spread/depth for {candidate.pair}")
+            else:
+                logger.warning(f"[VETO] Fail-Closed: Missing spread/depth for {candidate.pair}")
             return GateContext(
                 is_context_initialized=False,
                 missing_data=True,
@@ -795,7 +884,7 @@ class VetoService:
             )
 
         cascade_intensity = self._latest_cascade_intensity.get(norm, 0.0)
-        loss_limit_breached = (self.pnl_ledger.is_halted if self.pnl_ledger else False) or (open_positions >= 99)
+        loss_limit_breached = (self.pnl_ledger.is_halted if self.pnl_ledger else False) or (open_positions >= 99) or open_risk_query_failed
         consecutive_losses = self.pnl_ledger.consecutive_losses if self.pnl_ledger else 0
 
         feat = (
@@ -836,8 +925,9 @@ class VetoService:
                     rvol_pctl = min(0.90, max(0.10, rvol_val / 4.0 * 0.85))
 
         return GateContext(
-            is_context_initialized=True,
-            missing_data=False,
+            is_context_initialized=not open_risk_query_failed,
+            missing_data=open_risk_query_failed,
+            db_writable=not open_risk_query_failed,
             kill_switch_active=self._kill_switch_active,
             loss_limit_breached=loss_limit_breached,
             feed_age_s=round(feed_age, 2),
@@ -873,7 +963,7 @@ class VetoService:
             btc_4h_drawdown=btc_4h_drawdown,
             basis_ann_z=basis_ann_z,
             is_counter_trend=is_counter_trend,
-            open_position_risks=open_position_risks,
+            open_position_risks=open_position_risks_list,
             beta_tracker=self._beta_tracker,
         )
 
@@ -922,7 +1012,8 @@ class VetoService:
 
             if self.pnl_ledger is not None:
                 await self.pnl_ledger.refresh()
-            ctx = self._build_context(cand)
+            open_position_risks = await self._query_open_position_risks()
+            ctx = self._build_context(cand, open_position_risks=open_position_risks)
             decision = self.engine.evaluate(cand, ctx)
 
             if decision.passed:
@@ -1013,6 +1104,7 @@ async def main() -> None:
             breaker.check_or_exit()
             try:
                 now_ms = int(time.time() * 1000)
+                svc._agent_heartbeats["P7:veto"] = time.time()
                 rss = get_rss_kb()
                 lag = max(0, int((time.time() - svc._last_event_ts) * 1000))
                 last_bar = int(svc._last_event_ts * 1000)
@@ -1072,6 +1164,7 @@ async def main() -> None:
     await bus.subscribe("v2.feature.*.*.*", svc.on_feature_msg)
     await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
     await bus.subscribe(SUBJECT_HEALTH_BEAT, svc.on_heartbeat_msg)
+    await bus.subscribe(SUBJECT_KILL_FUNNEL, svc.on_kill_funnel_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg, deliver_policy="last")
     logger.info("[VETO] Armed. Subscribed to candidate, market context, features, heartbeat, and killswitch streams.")
 

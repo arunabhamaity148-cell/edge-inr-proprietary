@@ -171,9 +171,7 @@ class Watchdog:
         now = time.time()
         canon_proc = normalize_proc_name(beat.proc)
         self._last_heartbeat[canon_proc] = now
-        self._last_heartbeat[beat.proc] = now
         self._proc_rss[canon_proc] = beat.rss_kb
-        self._proc_rss[beat.proc] = beat.rss_kb
 
         if not getattr(beat, "bus_connected", True):
             logger.critical(
@@ -329,22 +327,19 @@ class Watchdog:
                 logger.error(f"[WATCHDOG] Failed to publish kill to {SUBJECT_CMD_KILLSWITCH}: {exc}")
 
     def check_heartbeat_timeouts(self, now: float | None = None) -> list[str]:
-        """Check all critical processes and tracked services for >=3 missed heartbeats (>90s)."""
+        """Check critical processes for >=3 missed heartbeats (>90s)."""
         current_time = now if now is not None else time.time()
         dead_procs: list[str] = []
 
-        # 1. Check all actively tracked processes
-        for proc, last_ts in list(self._last_heartbeat.items()):
-            gap = current_time - last_ts
-            if gap >= self.HEARTBEAT_TIMEOUT_S:
-                dead_procs.append(f"{proc} (gap={gap:.1f}s)")
-
-        # 2. Check registered critical processes that haven't sent a heartbeat within timeout
-        if (current_time - self._start_time) >= self.HEARTBEAT_TIMEOUT_S:
-            for proc in self.CRITICAL_PROCESSES:
-                canon = normalize_proc_name(proc)
-                if proc not in self._last_heartbeat and canon not in self._last_heartbeat:
-                    dead_procs.append(f"{proc} (never reported)")
+        for proc in self.CRITICAL_PROCESSES:
+            canon = normalize_proc_name(proc)
+            last_ts = self._last_heartbeat.get(canon)
+            if last_ts is not None:
+                gap = current_time - last_ts
+                if gap >= self.HEARTBEAT_TIMEOUT_S:
+                    dead_procs.append(f"{proc} (gap={gap:.1f}s)")
+            elif (current_time - self._start_time) >= self.HEARTBEAT_TIMEOUT_S:
+                dead_procs.append(f"{proc} (never reported)")
 
         return dead_procs
 

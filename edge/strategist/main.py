@@ -46,6 +46,7 @@ from edge.bus.subjects import (
     SUBJECT_CMD_KILLSWITCH,
     SUBJECT_CMD_RISK_OVERRIDE,
     SUBJECT_HEALTH_BEAT,
+    SUBJECT_KILL_FUNNEL,
     SUBJECT_SIGNAL_CANDIDATE,
     SUBJECT_V2_SIGNAL,
 )
@@ -284,14 +285,38 @@ class StrategistService:
             logger.debug(f"[STRATEGIST] Could not read killswitch from DB: {e}")
 
     async def flush_kill_funnel(self) -> int:
-        """Flush strategist kill-funnel counters when local SQLite DB exists."""
-        dbp = getattr(self.config.db, "path", "")
-        if not dbp or not Path(dbp).exists():
+        """Flush strategist kill-funnel counters to local SQLite or via NATS to Gate node."""
+        counts = self.kill_funnel.snapshot()
+        if not counts:
             return 0
+        dbp = getattr(self.config.db, "path", "")
+        if dbp and Path(dbp).exists():
+            try:
+                return await self.kill_funnel.flush(dbp)
+            except Exception as exc:
+                logger.warning(f"[STRATEGIST] Kill-funnel flush error: {exc}")
+                return 0
+
+        if self.bus is None or not hasattr(self.bus, "publish"):
+            logger.warning("[STRATEGIST] Kill-funnel flush deferred: local DB absent and NATS bus unavailable.")
+            return 0
+
+        pending = dict(self.kill_funnel._counts)
+        self.kill_funnel._counts = {}
         try:
-            return await self.kill_funnel.flush(dbp)
+            payload = json.dumps({
+                "counts": [
+                    {"date_utc": d, "strategy": s, "gate_or_stage": g, "count": int(c)}
+                    for (d, s, g), c in pending.items()
+                    if c > 0
+                ]
+            }).encode("utf-8")
+            await self.bus.publish(SUBJECT_KILL_FUNNEL, payload)
+            return len(pending)
         except Exception as exc:
-            logger.warning(f"[STRATEGIST] Kill-funnel flush error: {exc}")
+            for k, v in pending.items():
+                self.kill_funnel._counts[k] = self.kill_funnel._counts.get(k, 0) + v
+            logger.warning(f"[STRATEGIST] Remote kill-funnel publish failed; counts preserved in memory: {exc}")
             return 0
 
     def _get_bar_ring(self, key: str) -> Ring:
@@ -410,12 +435,14 @@ class StrategistService:
 
     def _warmup_intraday_scanners(self, bar: Bar, norm_sym: str) -> None:
         """Silently warm up S5 (VWAP) & S6 (ORB) stateful accumulators on historical 15m bars."""
-        ring_1h = self._get_bar_ring(f"{norm_sym}:1h")
+        ring_1h = self._get_bar_ring(f"{bar.venue}:{norm_sym}:1h")
+        if ring_1h.n == 0 and bar.venue.lower() != "binance":
+            ring_1h = self._bar_rings.get(f"binance:{norm_sym}:1h", ring_1h)
         tail_1h = ring_1h.tail(ring_1h.n)
         adx_1h = (
             compute_adx_pure(tail_1h[:, 2].tolist(), tail_1h[:, 3].tolist(), tail_1h[:, 4].tolist(), 14)
             if len(tail_1h) >= 29
-            else 20.0
+            else float("nan")
         )
         feat_bar = self.get_features(norm_sym, timeframe="15m", venue=bar.venue)
         atr_15_val = feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0
@@ -448,7 +475,7 @@ class StrategistService:
         key = (bar.venue.lower(), norm_sym, bar.timeframe)
         if key in self._latest_features:
             return
-        ring = self._get_bar_ring(f"{norm_sym}:{bar.timeframe}")
+        ring = self._get_bar_ring(f"{bar.venue}:{norm_sym}:{bar.timeframe}")
         tail = ring.tail(ring.n)
         if len(tail) < 2:
             return
@@ -471,6 +498,8 @@ class StrategistService:
         if bar.timeframe == "4h":
             rvol_hist = np.array([rvol_val], dtype=np.float32)
             reg = RegimeClassifier.classify(closes, rvol_hist)
+            if not reg.is_ready:
+                return
             trend_state, vol_state = reg.trend, reg.vol
         elif feat_4h is not None:
             trend_state, vol_state = feat_4h.trend_state, feat_4h.vol_state
@@ -505,7 +534,7 @@ class StrategistService:
     async def _process_bar(self, bar: Bar, silent_mode: bool = False) -> None:
         """Push closed bar into ring and evaluate S1-S4 scanners if not in silent mode."""
         norm = _norm_sym(bar.symbol, venue=bar.venue)
-        key = f"{norm}:{bar.timeframe}"
+        key = f"{bar.venue}:{norm}:{bar.timeframe}"
         ring = self._get_bar_ring(key)
 
         if not ring.push_bar(bar):
@@ -602,13 +631,22 @@ class StrategistService:
             self._bootstrapping = False
 
     async def _evaluate_scanners(self, bar: Bar, norm_sym: str) -> None:
-        ring_15m = self._get_bar_ring(f"{norm_sym}:15m")
-        ring_1h = self._get_bar_ring(f"{norm_sym}:1h")
+        ring_15m = self._get_bar_ring(f"{bar.venue}:{norm_sym}:15m")
+        ring_1h = self._get_bar_ring(f"{bar.venue}:{norm_sym}:1h")
+        if ring_1h.n == 0 and bar.venue.lower() != "binance":
+            ring_1h = self._bar_rings.get(f"binance:{norm_sym}:1h", ring_1h)
+        ring_4h = self._get_bar_ring(f"{bar.venue}:{norm_sym}:4h")
+        if ring_4h.n == 0 and bar.venue.lower() != "binance":
+            ring_4h = self._bar_rings.get(f"binance:{norm_sym}:4h", ring_4h)
 
         feat_4h = self.get_features(norm_sym, timeframe="4h", venue=bar.venue)
         feat_bar = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
         feat_1h = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
         feat = feat_bar or feat_1h or feat_4h
+
+        has_valid_4h_regime = (ring_4h.n >= 200) or (
+            ring_4h.n == 0 and feat_4h is not None and feat_4h.ema_200 > 0.0
+        )
 
         # 4H master macro regime
         trend = (
@@ -668,7 +706,7 @@ class StrategistService:
         candidates: list[Candidate] = []
 
         # ---------------- S1: BASIS SNAP (1h primary trigger) ----------------
-        if bar.timeframe == "1h" and len(tail_1h) >= 20:
+        if has_valid_4h_regime and bar.timeframe == "1h" and len(tail_1h) >= 20:
             _is_test_s1 = self.config.env == "test" or "pytest" in sys.modules
             coindcx_mid = self._latest_price.get(
                 f"coindcx:{norm_sym}",
@@ -727,7 +765,7 @@ class StrategistService:
 
         # ---------------- S2, S3, S4, S5, S6 (15m primary triggers + 1H/4H MTF context) ----------------
         if bar.timeframe == "15m":
-            if len(tail_15m) >= 30:
+            if has_valid_4h_regime and len(tail_15m) >= 30:
                 c2 = SweepFailScanner.evaluate(
                     pair=bar.symbol,
                     highs_15m=tail_15m[:, 2],
@@ -825,7 +863,7 @@ class StrategistService:
                     candidates.append(c4)
 
             # S3: Coil Release on 15m close aligned with 1H/4H context
-            if len(tail_15m) >= 50:
+            if has_valid_4h_regime and len(tail_15m) >= 50:
                 c3 = CoilReleaseScanner.evaluate(
                     pair=bar.symbol,
                     highs_15m=tail_15m[:, 2],
@@ -845,7 +883,7 @@ class StrategistService:
             adx_1h = (
                 compute_adx_pure(tail_1h[:, 2].tolist(), tail_1h[:, 3].tolist(), tail_1h[:, 4].tolist(), 14)
                 if len(tail_1h) >= 29
-                else 20.0
+                else float("nan")
             )
             atr_15_val = feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0
             c5 = self.s5_scanner.on_bar_15m(
@@ -866,7 +904,7 @@ class StrategistService:
                     pair=bar.symbol,
                     bar=bar,
                     atr_15=eff_atr_15,
-                    slope_4h=slope_4h,
+                    slope_4h=slope_4h if has_valid_4h_regime else float("nan"),
                     risk_cfg=self.config.risk,
                 )
                 if c6:

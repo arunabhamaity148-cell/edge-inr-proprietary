@@ -19,6 +19,7 @@ SUBJECT_JOURNAL_ACK: Final[str] = "edge.journal.ack"
 SUBJECT_TRACKER_EVENT: Final[str] = "edge.tracker.event"
 SUBJECT_EXECUTION_ORDER: Final[str] = "edge.execution.order"
 SUBJECT_EXECUTION_FILL: Final[str] = "edge.execution.fill"
+SUBJECT_KILL_FUNNEL: Final[str] = "edge.telemetry.kill_funnel"
 
 # SNIPER v2 Futures Subject Topology (RESEARCH_AND_OPTIMIZATION_REPORT §4.1)
 SUBJECT_V2_TICK_PREFIX: Final[str] = "v2.tick."  # Core NATS, drop-on-overflow
@@ -43,6 +44,7 @@ JETSTREAM_SUBJECTS: Final[list[str]] = [
     "edge.tracker.>",
     "edge.execution.>",
     "edge.journal.>",
+    "edge.telemetry.>",
     "v2.signal",
     "v2.veto",
     "v2.trade.event",
@@ -118,6 +120,22 @@ SUBJECT_MAP: Final[dict[str, SubjectMeta]] = {
         subscriber="P4:strategist, P7:veto",
         jetstream=True,
         retention_s=604800,  # 7 days
+    ),
+    SUBJECT_CMD_RISK_OVERRIDE: SubjectMeta(
+        subject=SUBJECT_CMD_RISK_OVERRIDE,
+        description="Risk size override multiplier broadcast (/size command)",
+        publisher="P8:tg.bridge",
+        subscriber="P4:strategist",
+        jetstream=True,
+        retention_s=604800,  # 7 days
+    ),
+    SUBJECT_KILL_FUNNEL: SubjectMeta(
+        subject=SUBJECT_KILL_FUNNEL,
+        description="Remote Strategist kill-funnel telemetry flush to Gate DB",
+        publisher="P4:strategist",
+        subscriber="P7:veto",
+        jetstream=True,
+        retention_s=86400,  # 24 hours
     ),
     SUBJECT_JOURNAL_ACK: SubjectMeta(
         subject=SUBJECT_JOURNAL_ACK,

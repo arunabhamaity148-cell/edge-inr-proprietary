@@ -615,7 +615,7 @@ async def test_t8_silent_warmup_zero_candidate_emissions():
         )
         await svc._process_bar(bar_1h, silent_mode=True)
 
-    ring_1h = svc._get_bar_ring("btc_usdt:1h")
+    ring_1h = svc._get_bar_ring("binance:btc_usdt:1h")
     assert ring_1h.n == 25
 
     for call in mock_bus.publish.call_args_list:
@@ -1093,9 +1093,13 @@ def test_p1_6_news_lexer_contextual_regex():
     res4 = NewsLexer.analyze("Major bridge hack drains $100M in cross-chain exploit")
     assert res4.is_structural_adverse is True
 
-    # 5. Liquidations matching liquidat\w*
+    # 5. Normal futures trading liquidations must NOT trigger false structural_adverse
     res5 = NewsLexer.analyze("Massive long liquidations sweep futures market")
-    assert res5.is_structural_adverse is True
+    assert res5.is_structural_adverse is False
+
+    # 6. Corporate/exchange liquidation proceedings MUST trigger structural_adverse
+    res6 = NewsLexer.analyze("Crypto lender ordered into liquidation proceedings amid insolvency")
+    assert res6.is_structural_adverse is True
 
 
 def test_p1_7_s3_coil_release_thresholds():

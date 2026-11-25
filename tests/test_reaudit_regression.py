@@ -89,7 +89,8 @@ async def test_veto_counts_tp1_and_tp2_hit_as_open_positions(tmp_path):
     assert opp_exists is True
     assert cluster_risk == pytest.approx(0.009, rel=1e-4)
 
-    open_risks = svc._query_open_position_risks()
+    open_risks = await svc._query_open_position_risks()
+    assert open_risks is not None
     assert len(open_risks) == 2
     assert {r.pair for r in open_risks} == {"SOL/USDT:USDT", "BTC/USDT:USDT"}
 
@@ -182,8 +183,7 @@ def test_s6_orb_and_adx_reject_non_finite_bars():
     assert ("BTCUSDT", "LONDON") not in scanner._sessions
 
     adx = compute_adx_pure([100.0] * 35, [99.0] * 34 + [float("nan")], [99.5] * 35, period=14)
-    assert math.isfinite(adx)
-    assert adx == 20.0
+    assert math.isnan(adx)
 
 
 @pytest.mark.asyncio

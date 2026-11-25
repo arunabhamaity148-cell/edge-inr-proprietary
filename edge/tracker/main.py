@@ -23,6 +23,8 @@ import time
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
+import msgspec
+
 try:
     import uvloop
     uvloop.install()
@@ -51,6 +53,7 @@ from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import Database, init_db
+from edge.tracker.state_machine import TradeStateMachine
 from edge.tracker.tracker import TradeTracker
 
 if TYPE_CHECKING:
@@ -73,6 +76,8 @@ class TrackerService:
         self.db = db
         self.bus = bus
         self.pnl_ledger = pnl_ledger
+        if self.pnl_ledger is not None and getattr(self.tracker, "pnl_ledger", None) is None:
+            self.tracker.pnl_ledger = self.pnl_ledger
         self.paused: bool = False
         self._last_event_ts: float = time.time()
         self._processed_sig_ids: deque[str] = deque(maxlen=500)
@@ -107,7 +112,9 @@ class TrackerService:
             tp3 = c.tp[2] if len(c.tp) > 2 else 0.0
 
             sub_scores_dict: dict[str, Any] = {}
-            if hasattr(c.sub_scores, "to_dict"):
+            if isinstance(c.sub_scores, msgspec.Struct):
+                sub_scores_dict = msgspec.structs.asdict(c.sub_scores)
+            elif hasattr(c.sub_scores, "to_dict"):
                 sub_scores_dict = c.sub_scores.to_dict()
             elif isinstance(c.sub_scores, dict):
                 sub_scores_dict = c.sub_scores
@@ -199,6 +206,72 @@ class TrackerService:
                 await self.db.update_signal_state(sig_id, "CANCELLED")
                 logger.info(f"[TRACKER] Trade #{sig_id} marked CANCELLED via journal ack.")
 
+            elif action.startswith("TP"):
+                stage = ack.tp_stage if getattr(ack, "tp_stage", 0) > 0 else (
+                    int(action[2:]) if len(action) > 2 and action[2:].isdigit() else 1
+                )
+                trade = self.tracker._active_trades.get(sig_id)
+                if trade is None:
+                    trade = self.tracker._pending_trades.get(sig_id)
+
+                exit_px = ack.price if ack.price > 0 else (
+                    float(trade.get(f"tp{stage}") or 0.0) if trade else 0.0
+                )
+
+                if stage == 1:
+                    new_sl: float | None = None
+                    if trade:
+                        entry_px = float(trade.get("entry_price") or trade.get("entry_lo") or 0.0)
+                        if entry_px > 0:
+                            venue = str(trade.get("venue", "coindcx"))
+                            eps = TradeStateMachine.get_be_epsilon_for_venue(venue)
+                            be_buf = (entry_px * eps) if (0.0 < eps < 1.0) else eps
+                            dir_u = str(trade.get("dir", "LONG")).upper()
+                            new_sl = (entry_px + be_buf) if dir_u == "LONG" else (entry_px - be_buf)
+                            trade["current_sl"] = new_sl
+                        trade["state"] = "TP1_HIT"
+                    await self.db.update_signal_state(sig_id, "TP1_HIT", sl=new_sl)
+                elif stage == 2:
+                    new_sl_2: float | None = None
+                    if trade:
+                        tp1_val = float(trade.get("tp1") or 0.0)
+                        if tp1_val > 0:
+                            new_sl_2 = tp1_val
+                            trade["current_sl"] = tp1_val
+                        trade["state"] = "TP2_HIT"
+                    await self.db.update_signal_state(sig_id, "TP2_HIT", sl=new_sl_2)
+                else:
+                    self.tracker._active_trades.pop(sig_id, None)
+                    self.tracker._pending_trades.pop(sig_id, None)
+                    await self.db.update_signal_state(sig_id, "CLOSED", sl=exit_px if exit_px > 0 else None)
+
+                logger.info(f"[TRACKER] Trade #{sig_id} TP{stage} ack processed (exit_px={exit_px:,.2f}).")
+
+                if trade and self.pnl_ledger and exit_px > 0:
+                    entry_px = float(trade.get("entry_price") or trade.get("entry_lo", exit_px))
+                    initial_sl = float(trade.get("initial_sl") or trade.get("sl", entry_px))
+                    _app_not = float(trade.get("approved_notional") or 0.0)
+                    base_qty = float(
+                        trade.get("qty") or (round(_app_not / entry_px, 8) if (_app_not > 0 and entry_px > 0) else 1.0)
+                    )
+                    frac = 0.5 if stage == 1 else (0.3 if stage == 2 else 0.2)
+                    tp_qty = float(ack.qty) if (ack.qty and ack.qty > 0) else round(base_qty * frac, 8)
+                    cur_rem = float(trade.get("remaining_qty") or base_qty)
+                    trade["remaining_qty"] = max(0.0, round(cur_rem - tp_qty, 8))
+                    dir_str = str(trade.get("dir", "LONG"))
+                    sym = str(trade.get("pair") or trade.get("symbol") or "BTC_USDT")
+                    venue = str(trade.get("venue", "coindcx"))
+                    await self.pnl_ledger.record_trade(
+                        sig_id=sig_id,
+                        venue=venue,
+                        symbol=sym,
+                        direction=dir_str,
+                        entry_px=entry_px,
+                        exit_px=exit_px,
+                        qty=tp_qty,
+                        initial_sl=initial_sl,
+                    )
+
             elif action in ("CLOSE", "CLOSED", "SL"):
                 trade = self.tracker._active_trades.pop(sig_id, None)
                 if trade is None:
@@ -264,7 +337,7 @@ async def main() -> None:
     bus = AsyncNatsBus(url=cfg.nats.url, env=cfg.env)
     await bus.connect()
 
-    tracker = TradeTracker(db=db, nats_client=bus, poll_interval_s=1.0)
+    tracker = TradeTracker(db=db, nats_client=bus, poll_interval_s=1.0, pnl_ledger=pnl_ledger)
     svc = TrackerService(tracker, db, bus, pnl_ledger=pnl_ledger)
 
     breaker = MemoryBreaker(memory_max_mb=256, proc_name="A8:tracker")

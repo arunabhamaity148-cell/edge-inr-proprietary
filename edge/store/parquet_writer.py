@@ -37,14 +37,15 @@ class ParquetDailyWriter:
     def __init__(self, base_dir: str | Path = "data/parquet", batch_size: int = 1000):
         self.base_dir = Path(base_dir)
         self.batch_size = batch_size
-        self._buffers: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-        self._writers: dict[tuple[str, str, str], Any] = {}
+        self._buffers: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+        self._writers: dict[tuple[str, str, str, str], Any] = {}
 
-    def _get_shard_path(self, venue: str, symbol: str, dt: datetime) -> Path:
-        """Construct deterministic shard path: data/parquet/{venue}/{symbol}/{yyyy}/{mmdd}.parquet."""
+    def _get_shard_path(self, venue: str, symbol: str, dt: datetime, timeframe: str = "1m") -> Path:
+        """Construct deterministic shard path: data/parquet/{venue}/{symbol}/{timeframe}/{yyyy}/{mmdd}.parquet."""
         yyyy = dt.strftime("%Y")
         mmdd = dt.strftime("%m%d")
-        dest_dir = self.base_dir / venue.lower() / symbol.upper() / yyyy
+        tf = (timeframe or "1m").lower()
+        dest_dir = self.base_dir / venue.lower() / symbol.upper() / tf / yyyy
         dest_dir.mkdir(parents=True, exist_ok=True)
         return dest_dir / f"{mmdd}.parquet"
 
@@ -59,16 +60,18 @@ class ParquetDailyWriter:
         close: float,
         volume: float,
         stale: bool = False,
+        timeframe: str = "1m",
     ) -> None:
-        """Buffer a single OHLCV bar into its daily partition."""
+        """Buffer a single OHLCV bar into its daily timeframe-isolated partition."""
         dt = datetime.fromtimestamp(ts_utc_ms / 1000.0, tz=UTC)
         day_key = dt.strftime("%Y%m%d")
-        key = (venue.lower(), symbol.upper(), day_key)
+        tf = (timeframe or "1m").lower()
+        key = (venue.lower(), symbol.upper(), tf, day_key)
 
-        # Close prior-day writers for this venue/symbol on UTC rollover
+        # Close prior-day writers for this venue/symbol/timeframe on UTC rollover
         prior_keys = [
             ek for ek in list(self._writers.keys())
-            if ek[0] == venue.lower() and ek[1] == symbol.upper() and ek[2] != day_key
+            if ek[0] == venue.lower() and ek[1] == symbol.upper() and ek[2] == tf and ek[3] != day_key
         ]
         for old_k in prior_keys:
             self.flush(old_k)
@@ -84,6 +87,7 @@ class ParquetDailyWriter:
 
         row = {
             "ts": int(ts_utc_ms),
+            "timeframe": tf,
             "open": np.float32(open_),
             "high": np.float32(high),
             "low": np.float32(low),
@@ -96,7 +100,7 @@ class ParquetDailyWriter:
         if len(self._buffers[key]) >= self.batch_size:
             self.flush(key)
 
-    def flush(self, key: tuple[str, str, str] | None = None) -> None:
+    def flush(self, key: tuple[str, str, str, str] | None = None) -> None:
         """Flush buffer(s) to parquet on disk."""
         keys_to_flush = [key] if key else list(self._buffers.keys())
 
@@ -105,13 +109,14 @@ class ParquetDailyWriter:
             if not rows:
                 continue
 
-            venue, symbol, day_key = k
+            venue, symbol, tf, day_key = k
             dt = datetime.strptime(day_key, "%Y%m%d").replace(tzinfo=UTC)
-            shard_path = self._get_shard_path(venue, symbol, dt)
+            shard_path = self._get_shard_path(venue, symbol, dt, timeframe=tf)
 
             if HAVE_PYARROW:
                 schema = pa.schema([
                     ("ts", pa.int64()),
+                    ("timeframe", pa.string()),
                     ("open", pa.float32()),
                     ("high", pa.float32()),
                     ("low", pa.float32()),
@@ -133,6 +138,7 @@ class ParquetDailyWriter:
             elif HAVE_POLARS:
                 df = pl.DataFrame(rows).with_columns([
                     pl.col("ts").cast(pl.Int64),
+                    pl.col("timeframe").cast(pl.Utf8),
                     pl.col("open").cast(pl.Float32),
                     pl.col("high").cast(pl.Float32),
                     pl.col("low").cast(pl.Float32),

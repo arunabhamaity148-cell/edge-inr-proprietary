@@ -146,6 +146,7 @@ async def main() -> None:
                     close=bar.close,
                     volume=bar.volume,
                     stale=bar.stale,
+                    timeframe=bar.timeframe,
                 )
             except Exception as exc:
                 logger.debug(f"[INGEST] Parquet write error: {exc}")

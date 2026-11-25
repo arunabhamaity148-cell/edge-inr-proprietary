@@ -3,6 +3,7 @@
 import asyncio
 import signal
 from collections import deque
+from typing import Any
 
 try:
     import uvloop
@@ -76,6 +77,21 @@ async def main() -> None:
 
     seen_tg_sigs: set[str] = set()
     seen_tg_deque: deque[str] = deque(maxlen=500)
+    bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn_broadcast(decision: VetoDecision) -> asyncio.Task[bool]:
+        task = asyncio.create_task(bridge.broadcast_signal(decision))
+        bg_tasks.add(task)
+
+        def _on_done(t: asyncio.Task[bool]) -> None:
+            bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.error(f"[TG_BRIDGE] Async broadcast task failed for #{decision.sig_id}: {exc}", exc_info=exc)
+
+        task.add_done_callback(_on_done)
+        return task
 
     async def on_veto_decision_msg(raw_bytes: bytes) -> None:
         nonlocal last_tg_event_ts
@@ -91,7 +107,7 @@ async def main() -> None:
                 seen_tg_sigs.intersection_update(seen_tg_deque)
 
             if decision.passed and decision.action in PASSING_VETO_ACTIONS:
-                await bridge.broadcast_signal(decision)
+                _spawn_broadcast(decision)
         except Exception as e:
             logger.error(f"[TG_BRIDGE] Error handling veto decision: {e}", exc_info=True)
 
@@ -147,15 +163,23 @@ async def main() -> None:
                     _ = exc
 
     polling_task = None
+    poll_error: BaseException | None = None
     if bridge.bot and bridge.dp:
-        async def _poll_runner():
+        async def _poll_runner() -> None:
+            nonlocal poll_error
             try:
                 logger.info("[TG_BRIDGE] Starting Aiogram bot polling task...")
                 await bridge.start_polling()
+                if not stop_event.is_set():
+                    poll_error = RuntimeError("Telegram polling exited unexpectedly")
+                    logger.critical("[TG_BRIDGE] Polling task exited unexpectedly! Triggering shutdown.")
+                    stop_event.set()
             except asyncio.CancelledError:
                 logger.info("[TG_BRIDGE] Polling task cancelled.")
             except Exception as e:
-                logger.error(f"[TG_BRIDGE] Polling task error: {e}", exc_info=True)
+                poll_error = e
+                logger.critical(f"[TG_BRIDGE] Fatal polling failure: {e}. Triggering shutdown.", exc_info=True)
+                stop_event.set()
 
         polling_task = asyncio.create_task(_poll_runner())
     else:
@@ -169,6 +193,9 @@ async def main() -> None:
 
     # Clean shutdown within 3 seconds
     logger.info("[TG_BRIDGE] Cleaning up resources...")
+    for t in list(bg_tasks):
+        if not t.done():
+            t.cancel()
     if hb_task and not hb_task.done():
         hb_task.cancel()
         try:
@@ -192,6 +219,10 @@ async def main() -> None:
         await asyncio.wait_for(bus.close(), timeout=1.0)
     except Exception as e:
         logger.debug(f"[TG_BRIDGE] Error closing NATS bus: {e}")
+
+    if poll_error is not None:
+        logger.critical(f"[TG_BRIDGE] Exiting due to fatal polling failure: {poll_error}")
+        raise poll_error
 
     logger.info("[TG_BRIDGE] Graceful shutdown completed cleanly within 3s. Exiting.")
 

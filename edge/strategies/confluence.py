@@ -136,10 +136,16 @@ def compute_adx_pure(
     closes: Sequence[float],
     period: int = 14,
 ) -> float:
-    """Compute Wilder ADX(period) in pure Python O(1) extra memory (no pandas/numpy)."""
+    """Compute Wilder ADX(period) in pure Python O(1) extra memory (no pandas/numpy).
+
+    Returns NaN (fail-closed) when history has < (2 * period + 1) bars or contains non-finite values.
+    """
     n = min(len(highs), len(lows), len(closes))
     if n < (2 * period) + 1:
-        return 20.0  # Neutral fallback below warm-up
+        return float("nan")
+
+    if not math.isfinite(float(closes[0])):
+        return float("nan")
 
     tr_sum = 0.0
     plus_dm_sum = 0.0
@@ -149,17 +155,19 @@ def compute_adx_pure(
     for i in range(1, n):
         hi = float(highs[i])
         lo = float(lows[i])
+        c_cur = float(closes[i])
         prev_hi = float(highs[i - 1])
         prev_lo = float(lows[i - 1])
         prev_c = float(closes[i - 1])
         if not (
             math.isfinite(hi)
             and math.isfinite(lo)
+            and math.isfinite(c_cur)
             and math.isfinite(prev_hi)
             and math.isfinite(prev_lo)
             and math.isfinite(prev_c)
         ):
-            return 20.0
+            return float("nan")
 
         tr = max(hi - lo, abs(hi - prev_c), abs(lo - prev_c))
         up_move = hi - prev_hi
@@ -187,7 +195,7 @@ def compute_adx_pure(
                 dx_vals.append(100.0 * abs(pdi - mdi) / denom if denom > 0.0 else 0.0)
 
     if len(dx_vals) < period:
-        return sum(dx_vals) / len(dx_vals) if dx_vals else 20.0
+        return float("nan")
 
     adx = sum(dx_vals[:period]) / period
     for dx in dx_vals[period:]:

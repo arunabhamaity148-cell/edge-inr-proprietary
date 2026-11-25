@@ -33,13 +33,21 @@ LAWSUIT_CONTEXT_PATTERN: Final[str] = (
     r"|(?:sued|lawsuit)\s+(?:for|alleging|over)\s+(?:fraud|securities|unregistered|aml|scam|misleading|wash\s+trading))"
 )
 
+# Contextual regex for corporate/exchange/fund liquidation (not normal futures trading liquidations)
+LIQUIDATION_CONTEXT_PATTERN: Final[str] = (
+    r"(?:(?:exchange|broker|lender|custodian|fund|firm|company|issuer|protocol|platform|bankrupt(?:cy)?|insolvent|court|forced)\s+(?:[a-z0-9_\-]+\s+){0,2}liquidat(?:e[ds]?|ing|ion)"
+    r"|liquidat(?:e[ds]?|ing|ion)\s+(?:proceedings|order|trust|estate|of\s+(?:exchange|lender|custodian|fund|firm|company|assets|treasury))"
+    r"|(?:enter(?:s|ed)?|file[ds]?|face[ds]?|ordered\s+into|placed\s+in(?:to)?)\s+liquidat(?:ion|ing))"
+)
+
 CRITICAL_ADVERSE_REGEX: Final[re.Pattern] = re.compile(
     r"\b(hack|hacked|exploit|exploited|bridge hack|bridge exploit|bridge drain|drain|drained|depeg|de-peg|"
-    r"freeze|frozen|insolvent|insolvency|bankrupt|bankruptcy|liquidat\w*|delist|delisted|"
+    r"freeze|frozen|insolvent|insolvency|bankrupt|bankruptcy|delist|delisted|"
     r"sec charges|sec sues|sanction|ofac|rug|rugpull|withdrawal paused|paused withdrawals|"
     r"investigation|arrested|subpoena|breach)\b|"
     rf"\b{HALT_CONTEXT_PATTERN}\b|"
-    rf"\b{LAWSUIT_CONTEXT_PATTERN}\b",
+    rf"\b{LAWSUIT_CONTEXT_PATTERN}\b|"
+    rf"\b{LIQUIDATION_CONTEXT_PATTERN}\b",
     re.IGNORECASE,
 )
 
@@ -50,6 +58,7 @@ BULLISH_KEYWORDS: Final[re.Pattern] = re.compile(
 )
 
 ASSET_PATTERNS: Final[dict[str, re.Pattern]] = {
+    "BCH": re.compile(r"\b(bch|bitcoin\s+cash)\b", re.IGNORECASE),
     "BTC": re.compile(r"\b(btc|bitcoin)\b", re.IGNORECASE),
     "ETH": re.compile(r"\b(eth|ethereum)\b", re.IGNORECASE),
     "SOL": re.compile(r"\b(sol|solana)\b", re.IGNORECASE),
@@ -57,9 +66,15 @@ ASSET_PATTERNS: Final[dict[str, re.Pattern]] = {
     "DOGE": re.compile(r"\b(doge|dogecoin)\b", re.IGNORECASE),
     "LINK": re.compile(r"\b(link|chainlink)\b", re.IGNORECASE),
     "ADA": re.compile(r"\b(ada|cardano)\b", re.IGNORECASE),
+    "XAU": re.compile(r"\b(xau|xauusdt|gold)\b", re.IGNORECASE),
+    "BNB": re.compile(r"\b(bnb|binance coin)\b", re.IGNORECASE),
+    "UNI": re.compile(r"\b(uni|uniswap)\b", re.IGNORECASE),
+    "AAVE": re.compile(r"\b(aave)\b", re.IGNORECASE),
+    "LTC": re.compile(r"\b(ltc|litecoin)\b", re.IGNORECASE),
+    "AVAX": re.compile(r"\b(avax|avalanche)\b", re.IGNORECASE),
+    "NEAR": re.compile(r"(?:\bNEAR\b|\b(?i:near\s+protocol|nearusdt)\b)"),
     "USDT": re.compile(r"\b(usdt|tether)\b", re.IGNORECASE),
     "USDC": re.compile(r"\b(usdc|circle)\b", re.IGNORECASE),
-    "BNB": re.compile(r"\b(bnb|binance coin)\b", re.IGNORECASE),
 }
 
 DIRECTIONAL_BULLISH_REGEX: Final[re.Pattern] = re.compile(

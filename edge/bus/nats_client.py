@@ -102,7 +102,7 @@ class AsyncNatsBus:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         # In-memory subscription registry for mock/offline fallback
-        self._in_memory_subs: dict[str, list[Callable[[bytes], Coroutine[Any, Any, None]]]] = defaultdict(list)
+        self._in_memory_subs: dict[str, list[Callable[[bytes], Coroutine[Any, Any, Any]]]] = defaultdict(list)
         self._in_memory_retained: dict[str, bytes] = {}
 
     async def connect(self) -> bool:
@@ -167,20 +167,39 @@ class AsyncNatsBus:
             sys.exit(1)
 
     async def _ensure_stream(self) -> None:
-        """Ensure JetStream EDGE stream exists with 64 MB cap (Blueprint §1.6)."""
+        """Ensure JetStream EDGE stream exists and stays synced with JETSTREAM_SUBJECTS (Blueprint §1.6)."""
         if not self.js:
             return
         try:
-            await self.js.add_stream(
-                name=JETSTREAM_STREAM_NAME,
-                subjects=JETSTREAM_SUBJECTS,
-                max_bytes=JETSTREAM_MAX_BYTES,
-                max_age=JETSTREAM_MAX_AGE_DEFAULT_S,
-                storage="file",
-            )
-        except Exception as e:
-            # Stream may already exist
-            logger.debug(f"[NATS] Stream check: {e}")
+            info = await self.js.stream_info(JETSTREAM_STREAM_NAME)
+            cfg = getattr(info, "config", None)
+            existing_subjects = list(getattr(cfg, "subjects", None) or [])
+            existing_max_bytes = getattr(cfg, "max_bytes", None)
+            existing_max_age = getattr(cfg, "max_age", None)
+            if (
+                set(existing_subjects) != set(JETSTREAM_SUBJECTS)
+                or existing_max_bytes != JETSTREAM_MAX_BYTES
+                or existing_max_age != JETSTREAM_MAX_AGE_DEFAULT_S
+            ):
+                logger.info("[NATS] Updating JetStream stream '%s' config for subject/retention drift.", JETSTREAM_STREAM_NAME)
+                await self.js.update_stream(
+                    name=JETSTREAM_STREAM_NAME,
+                    subjects=JETSTREAM_SUBJECTS,
+                    max_bytes=JETSTREAM_MAX_BYTES,
+                    max_age=JETSTREAM_MAX_AGE_DEFAULT_S,
+                    storage="file",
+                )
+        except Exception:
+            try:
+                await self.js.add_stream(
+                    name=JETSTREAM_STREAM_NAME,
+                    subjects=JETSTREAM_SUBJECTS,
+                    max_bytes=JETSTREAM_MAX_BYTES,
+                    max_age=JETSTREAM_MAX_AGE_DEFAULT_S,
+                    storage="file",
+                )
+            except Exception as e:
+                logger.debug(f"[NATS] Stream check/create notice: {e}")
 
     async def publish(self, subject: str, message: msgspec.Struct) -> None:
         """Serialize and publish an EDGE msgspec Struct to NATS or in-memory bus."""
@@ -207,7 +226,7 @@ class AsyncNatsBus:
 
         # In-memory delivery path (for tests, local simulation, or offline fallback)
         self._in_memory_retained[subject] = payload
-        callbacks: list[Callable[[bytes], Coroutine[Any, Any, None]]] = []
+        callbacks: list[Callable[[bytes], Coroutine[Any, Any, Any]]] = []
         for pat, handlers in self._in_memory_subs.items():
             if nats_subject_matches(pat, subject):
                 callbacks.extend(handlers)
@@ -220,10 +239,38 @@ class AsyncNatsBus:
             except Exception as err:
                 logger.error(f"[IN_MEMORY_BUS] Error executing callback on {subject}: {err}")
 
+    async def request(
+        self,
+        subject: str,
+        payload: bytes | msgspec.Struct = b"",
+        timeout: float = 2.0,
+    ) -> bytes:
+        """Send a Core NATS request-reply message and return the response bytes."""
+        raw = bytes(payload) if isinstance(payload, (bytes, bytearray)) else encode(payload)
+
+        if self.nc and self.nc.is_connected:
+            try:
+                msg = await asyncio.wait_for(self.nc.request(subject, raw, timeout=timeout), timeout=timeout + 0.5)
+                return bytes(getattr(msg, "data", b"") or b"")
+            except Exception as e:
+                logger.error(f"[NATS] Request error on {subject}: {e}")
+                raise NatsTransportError(f"Failed request to {subject}: {e}") from e
+
+        if self.env not in ("test", "backtest"):
+            raise NatsTransportError(f"NATS not connected in {self.env} while requesting {subject}")
+
+        for pat, handlers in self._in_memory_subs.items():
+            if nats_subject_matches(pat, subject) and handlers:
+                res = await asyncio.wait_for(handlers[0](raw), timeout=timeout)
+                if isinstance(res, (bytes, bytearray)):
+                    return bytes(res)
+                return b""
+        return b""
+
     async def subscribe(
         self,
         subject: str,
-        handler: Callable[[bytes], Coroutine[Any, Any, None]],
+        handler: Callable[[bytes], Coroutine[Any, Any, Any]],
         queue: str | None = None,
         deliver_policy: Any = None,
         stream: str | None = None,
@@ -231,12 +278,25 @@ class AsyncNatsBus:
         """Subscribe to a subject, with automatic decoding support and optional JetStream deliver_policy."""
         if self.nc and self.nc.is_connected:
             async def _msg_handler(msg: Any) -> None:
-                await handler(msg.data)
+                res = await handler(msg.data)
+                reply = getattr(msg, "reply", "") or ""
+                if (
+                    isinstance(res, (bytes, bytearray))
+                    and isinstance(reply, str)
+                    and reply
+                    and not reply.startswith("$JS.ACK.")
+                    and hasattr(msg, "respond")
+                ):
+                    try:
+                        await msg.respond(bytes(res))
+                    except Exception as resp_err:
+                        logger.warning(f"[NATS] Failed to send reply on {getattr(msg, 'subject', subject)}: {resp_err}")
+                    return
+
                 # Safely acknowledge JetStream messages that support ACK.
                 # In nats-py, Msg.ack() is present on all messages, but calling it on standard
                 # Core NATS messages raises NotJSMessageError ('nats: not a JetStream message').
                 # JetStream ACK reply subjects start with '$JS.ACK.'.
-                reply = getattr(msg, "reply", "") or ""
                 if hasattr(msg, "ack") and isinstance(reply, str) and reply.startswith("$JS.ACK."):
                     try:
                         await msg.ack()

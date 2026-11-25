@@ -163,7 +163,7 @@ class TradeStateMachine:
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
                 # 2. Take profit 1 check
-                if current_price >= tp1:
+                if tp1 > 0.0 and current_price >= tp1:
                     # Move SL to Breakeven + epsilon (15 bps if fractional)
                     be_buffer = (entry_price * epsilon) if (0.0 < epsilon < 1.0) else epsilon
                     new_sl = entry_price + be_buffer
@@ -198,7 +198,7 @@ class TradeStateMachine:
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
                 # Take profit 2 check
-                if current_price >= tp2:
+                if tp2 > 0.0 and current_price >= tp2:
                     return TransitionResult(
                         transitioned=True,
                         prev_state=cur_st,
@@ -246,7 +246,7 @@ class TradeStateMachine:
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
                 # 2. Take profit 1 check (Short TP is strictly BELOW entry)
-                if current_price <= tp1:
+                if tp1 > 0.0 and current_price <= tp1:
                     # Move SL to Breakeven - epsilon (15 bps if fractional)
                     be_buffer = (entry_price * epsilon) if (0.0 < epsilon < 1.0) else epsilon
                     new_sl = entry_price - be_buffer
@@ -281,7 +281,7 @@ class TradeStateMachine:
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
                 # Take profit 2 check
-                if current_price <= tp2:
+                if tp2 > 0.0 and current_price <= tp2:
                     return TransitionResult(
                         transitioned=True,
                         prev_state=cur_st,

@@ -75,12 +75,14 @@ class TradeTracker:
         ccxt_client: MCPCCXTClient | None = None,
         poll_interval_s: float = 0.5,
         alert_callback: Callable[[TrackerEvent], Coroutine[Any, Any, None]] | None = None,
+        pnl_ledger: Any | None = None,
     ) -> None:
         self.db = db
         self.nats = nats_client
         self.ccxt = ccxt_client or MCPCCXTClient()
         self.poll_interval_s = poll_interval_s
         self.alert_callback = alert_callback
+        self.pnl_ledger = pnl_ledger
         self._running = False
         self._pending_trades: dict[str, dict[str, Any]] = {}
         self._active_trades: dict[str, dict[str, Any]] = ActiveTradesDict(self)
@@ -254,9 +256,9 @@ class TradeTracker:
                     # Stop loss takes strict precedence (Capital Preservation)
                     if worst_low <= current_sl:
                         eval_px = worst_low
-                    elif cur_state == TradeState.TP1_HIT.value and best_high >= tp2:
+                    elif cur_state == TradeState.TP1_HIT.value and tp2 > 0.0 and best_high >= tp2:
                         eval_px = best_high
-                    elif best_high >= tp1:
+                    elif tp1 > 0.0 and best_high >= tp1:
                         eval_px = best_high
                 else:
                     worst_high = max(high_wick, ask, current_price)
@@ -264,9 +266,9 @@ class TradeTracker:
                     # Short: stop loss takes precedence
                     if worst_high >= current_sl:
                         eval_px = worst_high
-                    elif cur_state == TradeState.TP1_HIT.value and best_low <= tp2:
+                    elif cur_state == TradeState.TP1_HIT.value and tp2 > 0.0 and best_low <= tp2:
                         eval_px = best_low
-                    elif best_low <= tp1:
+                    elif tp1 > 0.0 and best_low <= tp1:
                         eval_px = best_low
 
                 # Venue-calibrated fee breakeven buffer
@@ -346,6 +348,34 @@ class TradeTracker:
                             logger.error("tracker_alert_callback_failed", error=str(cb_err))
 
                     if res.is_terminal:
+                        if self.pnl_ledger is not None and res.new_state in (
+                            TradeState.SL_HIT.value,
+                            TradeState.BE_HIT.value,
+                        ):
+                            try:
+                                _app_not = float(trade.get("approved_notional") or 0.0)
+                                _fb_qty = float(
+                                    trade.get("qty")
+                                    or (round(_app_not / entry_px, 8) if (_app_not > 0 and entry_px > 0) else 1.0)
+                                )
+                                _rem_qty = float(trade.get("remaining_qty") or _fb_qty)
+                                await self.pnl_ledger.record_trade(
+                                    sig_id=sig_id,
+                                    venue=venue,
+                                    symbol=symbol,
+                                    direction=direction,
+                                    entry_px=entry_px,
+                                    exit_px=res.current_price,
+                                    qty=_rem_qty,
+                                    initial_sl=initial_sl,
+                                )
+                            except Exception as ledger_err:
+                                logger.error(
+                                    "pnl_ledger_auto_exit_record_failed",
+                                    sig_id=sig_id,
+                                    state=res.new_state,
+                                    error=str(ledger_err),
+                                )
                         self._active_trades.pop(sig_id, None)
 
             except Exception:

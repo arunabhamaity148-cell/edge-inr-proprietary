@@ -57,7 +57,7 @@ class GateContext:
     missing_data: bool = False
     kill_switch_active: bool = False
     feed_age_s: float | None = 0.0
-    clock_skew_s: float = 0.0
+    clock_skew_s: float | None = 0.0
     db_writable: bool = True
     loss_limit_breached: bool = False
     agent_heartbeat_dead: bool = False
@@ -226,31 +226,37 @@ class VetoEngine:
         if not ctx.is_context_initialized or ctx.missing_data:
             penalties["FAIL_CLOSED_UNINITIALIZED"] = 1.0
             reasons.append("VETO_MISSING_DATA_UNINITIALIZED_CONTEXT")
-        if ctx.feed_age_s is None or ctx.feed_age_s > self.config.veto.feed_stale_max_s:
+        if ctx.feed_age_s is None or not math.isfinite(ctx.feed_age_s) or ctx.feed_age_s > self.config.veto.feed_stale_max_s:
             penalties["G19_FEED_STALE_MAX"] = 1.0
             reasons.append(f"G19_FEED_STALE_{ctx.feed_age_s if ctx.feed_age_s is not None else 'MISSING'}")
-        if ctx.spread_bps is None:
+        if ctx.clock_skew_s is None or not math.isfinite(ctx.clock_skew_s):
+            penalties["G19_CLOCK_SKEW_MISSING"] = 1.0
+            reasons.append("VETO_MISSING_DATA_CLOCK_SKEW")
+        elif abs(ctx.clock_skew_s) > self.config.veto.clock_skew_max_s:
+            penalties["G19_CLOCK_SKEW_EXCEEDED"] = 1.0
+            reasons.append(f"G19_CLOCK_SKEW_{ctx.clock_skew_s:.2f}S_GT_{self.config.veto.clock_skew_max_s:.2f}S")
+        if ctx.spread_bps is None or not math.isfinite(ctx.spread_bps):
             penalties["G11_MISSING_SPREAD"] = 1.0
             reasons.append("G11_MISSING_DATA_SPREAD")
-        if ctx.depth_mult_05pct is None:
+        if ctx.depth_mult_05pct is None or not math.isfinite(ctx.depth_mult_05pct):
             penalties["G11_MISSING_DEPTH"] = 1.0
             reasons.append("G11_MISSING_DATA_DEPTH")
         if ctx.funding_rate_ann is None and candidate.is_futures:
             penalties["FAIL_CLOSED_FUNDING"] = 1.0
             reasons.append("VETO_MISSING_DATA_FUNDING")
-        if ctx.oi_delta_15m_z is None:
+        if ctx.oi_delta_15m_z is None or not math.isfinite(ctx.oi_delta_15m_z):
             penalties["FAIL_CLOSED_OI"] = 1.0
             reasons.append("VETO_MISSING_DATA_OI")
-        if ctx.cascade_intensity is None:
+        if ctx.cascade_intensity is None or not math.isfinite(ctx.cascade_intensity):
             penalties["FAIL_CLOSED_CASCADE"] = 1.0
             reasons.append("VETO_MISSING_DATA_CASCADE")
-        if ctx.liq_distance_sl_mult is None and candidate.is_futures:
+        if candidate.is_futures and (ctx.liq_distance_sl_mult is None or not math.isfinite(ctx.liq_distance_sl_mult)):
             penalties["FAIL_CLOSED_LIQ_DIST"] = 1.0
             reasons.append("VETO_MISSING_DATA_LIQUIDATION_DISTANCE")
-        if ctx.effective_leverage is None and candidate.is_futures:
+        if candidate.is_futures and (ctx.effective_leverage is None or not math.isfinite(ctx.effective_leverage)):
             penalties["FAIL_CLOSED_LEVERAGE"] = 1.0
             reasons.append("VETO_MISSING_DATA_LEVERAGE")
-        if ctx.adv_participation_ratio is None:
+        if ctx.adv_participation_ratio is None or not math.isfinite(ctx.adv_participation_ratio):
             penalties["FAIL_CLOSED_ADV"] = 1.0
             reasons.append("VETO_MISSING_DATA_ADV")
 
@@ -316,7 +322,7 @@ class VetoEngine:
         # G04: OI Collapse Split (Deliverable 3.2)
         # Hard veto ONLY on catastrophic flush (15m OI drop > 12% or 1h OI drop > 20%).
         # Moderate 4%-12% 15m drop: S2 passes at 1.0x, S4 soft 0.75x, S1/S3 soft 0.50x.
-        oi_z = ctx.oi_delta_15m_z if ctx.oi_delta_15m_z is not None else 0.0
+        oi_z = ctx.oi_delta_15m_z if (ctx.oi_delta_15m_z is not None and math.isfinite(ctx.oi_delta_15m_z)) else 0.0
         oi_drop_15m = (
             -(ctx.oi_delta_15m_pct)
             if (ctx.oi_delta_15m_pct is not None and math.isfinite(ctx.oi_delta_15m_pct))
@@ -373,7 +379,11 @@ class VetoEngine:
             reasons.append(f"G06_CASCADE_IN_PROGRESS_CI_{ci:.2f}")
 
         # G07: Liquidation Geometry
-        liq_dist = ctx.liq_distance_sl_mult if ctx.liq_distance_sl_mult is not None else 10.0
+        liq_dist = (
+            ctx.liq_distance_sl_mult
+            if (ctx.liq_distance_sl_mult is not None and math.isfinite(ctx.liq_distance_sl_mult))
+            else (0.0 if candidate.is_futures else 10.0)
+        )
         if liq_dist < 8.0:
             if liq_dist >= 6.0:
                 p_g07 = round(0.50 * (8.0 - liq_dist) / 2.0, 3)
@@ -383,7 +393,11 @@ class VetoEngine:
             reasons.append(f"G07_LIQUIDATION_TOO_CLOSE_{liq_dist:.1f}X_DSL")
 
         # G08: Effective Leverage & Margin Utilization Cap
-        eff_lev = candidate.leverage if candidate.leverage > 1.0 else (ctx.effective_leverage if ctx.effective_leverage is not None else 1.0)
+        cand_lev = candidate.leverage if (math.isfinite(candidate.leverage) and candidate.leverage > 1.0) else 0.0
+        if ctx.effective_leverage is not None and math.isfinite(ctx.effective_leverage):
+            eff_lev = max(ctx.effective_leverage, cand_lev)
+        else:
+            eff_lev = cand_lev if cand_lev > 1.0 else 1.0
         if eff_lev > 3.0:
             if eff_lev <= 3.5:
                 p_lev = round(0.30 + (eff_lev - 3.0) * 0.40, 3)

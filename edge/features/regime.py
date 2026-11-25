@@ -6,6 +6,7 @@ Blueprint §2:
 - Strategies declare admissible regimes; mismatch halts scanning.
 """
 
+import math
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -27,6 +28,7 @@ class RegimeState:
     ema200: float
     slope: float
     rvol_percentile: float
+    is_ready: bool = True
 
     @property
     def is_trending(self) -> bool:
@@ -45,8 +47,8 @@ class RegimeClassifier:
     @classmethod
     def classify(cls, closes_4h: np.ndarray, rvol_history_20d: np.ndarray) -> RegimeState:
         """Evaluate trend and volatility regimes from closed 4H bars."""
-        if len(closes_4h) < 200:
-            # Insufficient history default
+        if len(closes_4h) < 200 or not bool(np.all(np.isfinite(closes_4h[-200:]))):
+            # Insufficient history default (fail-closed: is_ready=False)
             return RegimeState(
                 trend="CHOP",
                 vol="VOL_MED",
@@ -54,6 +56,7 @@ class RegimeClassifier:
                 ema200=0.0,
                 slope=0.0,
                 rvol_percentile=0.5,
+                is_ready=False,
             )
 
         ema50_series = ema(closes_4h, 50)
@@ -61,6 +64,16 @@ class RegimeClassifier:
 
         ema50 = float(ema50_series[-1])
         ema200 = float(ema200_series[-1])
+        if not (math.isfinite(ema50) and math.isfinite(ema200) and ema200 > 0.0):
+            return RegimeState(
+                trend="CHOP",
+                vol="VOL_MED",
+                ema50=0.0,
+                ema200=0.0,
+                slope=0.0,
+                rvol_percentile=0.5,
+                is_ready=False,
+            )
 
         # 4-interval slope of EMA50 normalized by price (P2-1)
         if len(ema50_series) >= 5 and ema50 > 0:

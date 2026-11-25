@@ -112,6 +112,8 @@ class FeaturesService:
                 rvol_hist = np.array(self._rvol_history.get(key, []), dtype=np.float32)
                 regime = RegimeClassifier.classify(closes, rvol_hist)
                 self._regime_states[regime_key_tf] = regime
+            if not getattr(regime, "is_ready", True):
+                return None
         elif bar.timeframe == "1h":
             regime_4h = self._regime_states.get(f"{bar.venue}:{norm_sym}:4h")
             regime = regime_4h or self._regime_states.get(regime_key_tf)

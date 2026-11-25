@@ -126,16 +126,12 @@ class MemoryManager:
             logger.warning("gen0_gc_pause_exceeded_budget", pause_ms=round(dt_ms, 2), reason=reason)
 
     def collect_full(self, reason: str = "") -> None:
-        """Full gen2 collection and re-freeze.
+        """Full gen2 collection.
 
         Only executed at quiescence, scheduled periodic sweeps, or terminal trade transitions.
         """
         logger.info("executing_full_maintenance_gc", reason=reason)
         gc.collect(2)
-        try:
-            gc.freeze()
-        except Exception as exc:
-            _ = exc
         self._last_gen2_ts = time.time()
         self._baseline_rss_mb = self.get_rss_mb()
 

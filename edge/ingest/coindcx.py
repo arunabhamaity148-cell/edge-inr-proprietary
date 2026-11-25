@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import time
 from collections.abc import Callable, Coroutine
@@ -126,63 +127,109 @@ class CoinDCXFeed:
 
     @fail_closed(default_return=None)
     async def poll_rest_tickers(self) -> None:
-        """Deterministic REST polling of public ticker for futures pairs with 429 backoff."""
+        """Deterministic REST polling of public tickers (futures RT for B-* pairs, spot for spot pairs)."""
         if time.time() < self._rate_limited_until:
             return
 
         session = await self._get_session()
         now_ms = int(time.time() * 1000)
 
-        url = f"{self.REST_URL}/exchange/ticker"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 429:
-                    retry_after = float(resp.headers.get("Retry-After", 15.0))
-                    self._rate_limited_until = time.time() + retry_after
-                    self._stale_until = time.time() + retry_after
-                    logger.warning(f"[COINDCX_FEED] REST rate limited (429). Backing off for {retry_after:.1f}s.")
-                    return
+        futures_pairs = [p for p in self.pairs if p.upper().startswith("B-")]
+        spot_pairs = [p for p in self.pairs if not p.upper().startswith("B-")]
 
-                if resp.status == 200:
-                    tickers = await resp.json()
-                    self._last_event_ts = time.time()
-                    self._rest_error_attempts = 0
-                    if isinstance(tickers, list):
-                        ticker_map = {t.get("market"): t for t in tickers if isinstance(t, dict)}
-                        for pair in self.pairs:
-                            clean_p = pair.replace("B-", "").replace("I-", "")
-                            norm_p = clean_p.replace("_", "").replace("-", "")
-                            t_data = (
-                                ticker_map.get(pair)
-                                or ticker_map.get(norm_p)
-                                or ticker_map.get(clean_p)
-                                or ticker_map.get(pair.replace("-", "").replace("_", ""))
-                                or ticker_map.get(pair.upper())
-                            )
-                            if t_data:
-                                last_px = float(t_data.get("last_price", 0.0) or 0.0)
-                                if last_px > 0 and self.on_tick_cb:
+        if futures_pairs:
+            fut_url = f"{self.FUTURES_REST_URL}/market_data/v3/current_prices/futures/rt"
+            try:
+                async with session.get(fut_url) as resp:
+                    if resp.status == 429:
+                        retry_after = float(resp.headers.get("Retry-After", 15.0))
+                        self._rate_limited_until = time.time() + retry_after
+                        self._stale_until = time.time() + retry_after
+                        logger.warning(f"[COINDCX_FEED] REST futures ticker rate limited (429). Backing off for {retry_after:.1f}s.")
+                        return
+
+                    if resp.status == 200:
+                        payload = await resp.json()
+                        prices_map = payload.get("prices", {}) if isinstance(payload, dict) else {}
+                        if isinstance(prices_map, dict):
+                            self._last_event_ts = time.time()
+                            self._rest_error_attempts = 0
+                            for pair in futures_pairs:
+                                f_data = prices_map.get(pair) or prices_map.get(pair.upper())
+                                if not isinstance(f_data, dict):
+                                    continue
+                                raw_px = f_data.get("ls")
+                                if raw_px in (None, "", 0, 0.0):
+                                    raw_px = f_data.get("mp")
+                                last_px = float(raw_px or 0.0)
+                                vol = float(f_data.get("v", 0.0) or 0.0)
+                                if math.isfinite(last_px) and last_px > 0 and self.on_tick_cb:
                                     tick = Tick(
                                         venue="coindcx",
                                         symbol=pair.upper(),
                                         ts=now_ms,
                                         price=last_px,
-                                        size=float(t_data.get("volume", 0.0) or 0.0),
+                                        size=vol if math.isfinite(vol) and vol >= 0.0 else 0.0,
                                         side="buy",
                                     )
                                     await self.on_tick_cb(tick)
-                else:
-                    self._rest_error_attempts += 1
-                    self._log_rate_limited_warning(
-                        f"ticker_status_{resp.status}",
-                        f"[COINDCX_FEED] REST ticker status: {resp.status}",
-                    )
-        except Exception as exc:
-            self._rest_error_attempts += 1
-            self._log_rate_limited_warning(
-                "ticker_exception",
-                f"[COINDCX_FEED] REST ticker exception: {exc}",
-            )
+                    else:
+                        self._rest_error_attempts += 1
+                        self._log_rate_limited_warning(
+                            f"ticker_status_{resp.status}",
+                            f"[COINDCX_FEED] REST futures ticker status: {resp.status}",
+                        )
+            except Exception as exc:
+                self._rest_error_attempts += 1
+                self._log_rate_limited_warning(
+                    "ticker_exception",
+                    f"[COINDCX_FEED] REST ticker exception: {exc}",
+                )
+
+        if spot_pairs:
+            url = f"{self.REST_URL}/exchange/ticker"
+            try:
+                async with session.get(url) as resp:
+                    if resp.status == 429:
+                        retry_after = float(resp.headers.get("Retry-After", 15.0))
+                        self._rate_limited_until = time.time() + retry_after
+                        self._stale_until = time.time() + retry_after
+                        logger.warning(f"[COINDCX_FEED] REST rate limited (429). Backing off for {retry_after:.1f}s.")
+                        return
+
+                    if resp.status == 200:
+                        tickers = await resp.json()
+                        self._last_event_ts = time.time()
+                        self._rest_error_attempts = 0
+                        if isinstance(tickers, list):
+                            ticker_map = {str(t.get("market", "")).upper(): t for t in tickers if isinstance(t, dict)}
+                            for pair in spot_pairs:
+                                norm_p = pair.upper().replace("_", "").replace("-", "").replace("/", "")
+                                t_data = ticker_map.get(pair.upper()) or ticker_map.get(norm_p)
+                                if t_data:
+                                    last_px = float(t_data.get("last_price", 0.0) or 0.0)
+                                    if math.isfinite(last_px) and last_px > 0 and self.on_tick_cb:
+                                        tick = Tick(
+                                            venue="coindcx",
+                                            symbol=pair.upper(),
+                                            ts=now_ms,
+                                            price=last_px,
+                                            size=float(t_data.get("volume", 0.0) or 0.0),
+                                            side="buy",
+                                        )
+                                        await self.on_tick_cb(tick)
+                    else:
+                        self._rest_error_attempts += 1
+                        self._log_rate_limited_warning(
+                            f"ticker_status_{resp.status}",
+                            f"[COINDCX_FEED] REST ticker status: {resp.status}",
+                        )
+            except Exception as exc:
+                self._rest_error_attempts += 1
+                self._log_rate_limited_warning(
+                    "ticker_exception",
+                    f"[COINDCX_FEED] REST ticker exception: {exc}",
+                )
 
     @fail_closed(default_return=None)
     async def poll_rest_candles(self, pair: str, interval: str = "1m") -> None:
