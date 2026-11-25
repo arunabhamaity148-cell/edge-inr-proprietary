@@ -176,6 +176,60 @@ class VetoService:
             logger.warning(f"[VETO] Kill-funnel flush error: {exc}")
             return 0
 
+    async def _query_db_risk_metrics_async(self, pair: str, cand_dir: str) -> tuple[int, int, bool, float]:
+        """Async non-blocking SQLite query for active positions and risk limits (P0-6)."""
+        db_path = getattr(self.ledger, "db_path", None)
+        if db_path is None or not isinstance(db_path, (str, Path)):
+            return 0, 0, False, 0.0
+
+        p = Path(db_path)
+        if not p.exists():
+            logger.error(f"[VETO] Database file does not exist: {p}. Failing closed.")
+            return 99, 999, True, 1.0
+
+        open_positions = 0
+        signals_this_week = 0
+        opposite_position_exists = False
+        cluster_aggregate_risk = 0.0
+        try:
+            async with get_db_connection(str(p)) as conn:
+                async with conn.execute(
+                    "SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');"
+                ) as cur:
+                    row = await cur.fetchone()
+                    if row:
+                        open_positions = int(row[0])
+
+                now_ms = int(time.time() * 1000)
+                week_ago_ms = now_ms - (7 * 86400 * 1000)
+                async with conn.execute("SELECT count(*) FROM signals WHERE created_at >= ?;", (week_ago_ms,)) as cur:
+                    row = await cur.fetchone()
+                    if row:
+                        signals_this_week = int(row[0])
+
+                opp_dir = "SHORT" if cand_dir.upper() == "LONG" else "LONG"
+                norm = _norm_sym(pair)
+                async with conn.execute(
+                    "SELECT count(*) FROM signals WHERE (pair = ? OR replace(replace(replace(pair, '/', ''), ':', '_'), '-', '_') = ?) "
+                    "AND dir = ? AND state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');",
+                    (pair, norm, opp_dir),
+                ) as cur:
+                    row = await cur.fetchone()
+                    if row and int(row[0]) > 0:
+                        opposite_position_exists = True
+
+                async with conn.execute(
+                    "SELECT coalesce(sum(approved_risk_pct), 0.0) FROM signals WHERE state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');"
+                ) as cur:
+                    row = await cur.fetchone()
+                    if row:
+                        cluster_aggregate_risk = float(row[0])
+
+            return open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk
+        except Exception as e:
+            logger.error(f"[VETO] Async DB risk metrics query error: {e}. Failing closed.")
+            return 99, 999, True, 1.0
+
     def _query_db_risk_metrics(self, pair: str, cand_dir: str) -> tuple[int, int, bool, float]:
         """Query live SQLite database for active positions and risk limits (P1-4)."""
         db_path = getattr(self.ledger, "db_path", None)
@@ -565,6 +619,7 @@ class VetoService:
         self,
         candidate: Candidate,
         open_position_risks: list[OpenPositionRisk] | None = _UNSET,
+        db_risk_metrics: tuple[int, int, bool, float] | None = None,
     ) -> GateContext:
         """Construct real GateContext from live feeds. Strictly fail-closed if data is missing or stale."""
         now = time.time()
@@ -582,8 +637,14 @@ class VetoService:
         news_guard_enabled = getattr(self.engine.config.veto, "news_guard_enabled", True)
         if news_guard_enabled:
             is_macro_blackout = (now < self._macro_blackout_until)
+            pair_u = candidate.pair.upper()
+            adverse_assets = {"GLOBAL", "ALL", base}
+            if "USDT" in pair_u or getattr(candidate, "is_futures", False):
+                adverse_assets.add("USDT")
+            if "USDC" in pair_u:
+                adverse_assets.add("USDC")
             adverse_news_active = any(
-                now < ts for a, ts in self._adverse_news_assets.items() if a in ("GLOBAL", "ALL", base)
+                now < ts for a, ts in self._adverse_news_assets.items() if a in adverse_assets
             )
         else:
             is_macro_blackout = False
@@ -644,7 +705,10 @@ class VetoService:
         )
 
         # 5. Live SQLite context queries (open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk_pct) (P1-4)
-        open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk = self._query_db_risk_metrics(candidate.pair, candidate.dir)
+        if db_risk_metrics is not None:
+            open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk = db_risk_metrics
+        else:
+            open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk = self._query_db_risk_metrics(candidate.pair, candidate.dir)
         if open_position_risks is _UNSET:
             resolved_open_risks = self._query_open_position_risks_sync()
         else:
@@ -698,6 +762,7 @@ class VetoService:
                 is_dead_zone=is_dead_zone,
                 is_weekend_utc=is_weekend_utc,
                 is_macro_blackout=is_macro_blackout,
+                has_structural_adverse_news=adverse_news_active,
                 agent_heartbeat_dead=agent_heartbeat_dead,
                 dead_agents=dead_agents,
                 kill_switch_active=self._kill_switch_active,
@@ -1013,7 +1078,12 @@ class VetoService:
             if self.pnl_ledger is not None:
                 await self.pnl_ledger.refresh()
             open_position_risks = await self._query_open_position_risks()
-            ctx = self._build_context(cand, open_position_risks=open_position_risks)
+            db_risk_metrics = await self._query_db_risk_metrics_async(cand.pair, cand.dir)
+            ctx = self._build_context(
+                cand,
+                open_position_risks=open_position_risks,
+                db_risk_metrics=db_risk_metrics,
+            )
             decision = self.engine.evaluate(cand, ctx)
 
             if decision.passed:

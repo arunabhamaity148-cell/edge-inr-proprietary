@@ -14,8 +14,21 @@ except (ImportError, RuntimeError, AttributeError) as exc:
 import time
 
 from edge.bus.nats_client import AsyncNatsBus
-from edge.bus.schemas import PASSING_VETO_ACTIONS, Heartbeat, MarkPriceEvent, Tick, TrackerEvent, VetoDecision, decode
-from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_TRACKER_EVENT, SUBJECT_VETO_DECISION
+from edge.bus.schemas import (
+    PASSING_VETO_ACTIONS,
+    Heartbeat,
+    MarkPriceEvent,
+    Tick,
+    TrackerEvent,
+    VetoDecision,
+    decode,
+)
+from edge.bus.subjects import (
+    SUBJECT_CMD_KILLSWITCH,
+    SUBJECT_HEALTH_BEAT,
+    SUBJECT_TRACKER_EVENT,
+    SUBJECT_VETO_DECISION,
+)
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.store.db import init_db
@@ -32,6 +45,14 @@ async def main() -> None:
     await bus.connect()
 
     bridge = TelegramBridge(cfg, db=db, bus=bus)
+    try:
+        ks_val = await db.get_config("killswitch")
+        if ks_val in ("1", "true", "True", "ON", "kill"):
+            bridge.paused = True
+            logger.critical("[TG_BRIDGE] Restored active KILLSWITCH from SQLite config on startup.")
+    except Exception as exc:
+        bridge.paused = True
+        logger.critical(f"[TG_BRIDGE] Failed to read killswitch from DB on startup, failing closed: {exc}")
     last_tg_event_ts = time.time()
 
     breaker = MemoryBreaker(memory_max_mb=250, proc_name="P8:tg.bridge")
@@ -137,6 +158,7 @@ async def main() -> None:
     await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
     await bus.subscribe(SUBJECT_TRACKER_EVENT, on_tracker_event_msg)
     await bus.subscribe(SUBJECT_HEALTH_BEAT, bridge.on_heartbeat_msg)
+    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, bridge.on_killswitch_msg, deliver_policy="last")
     await bus.subscribe("v2.tick.>", on_tick_msg)
     await bus.subscribe("v2.mark.>", on_mark_msg)
 

@@ -66,7 +66,7 @@ ASSET_PATTERNS: Final[dict[str, re.Pattern]] = {
     "DOGE": re.compile(r"\b(doge|dogecoin)\b", re.IGNORECASE),
     "LINK": re.compile(r"\b(link|chainlink)\b", re.IGNORECASE),
     "ADA": re.compile(r"\b(ada|cardano)\b", re.IGNORECASE),
-    "XAU": re.compile(r"\b(xau|xauusdt|gold)\b", re.IGNORECASE),
+    "XAU": re.compile(r"\b(xau|xauusdt|gold|paxg|xaut)\b", re.IGNORECASE),
     "BNB": re.compile(r"\b(bnb|binance coin)\b", re.IGNORECASE),
     "UNI": re.compile(r"\b(uni|uniswap)\b", re.IGNORECASE),
     "AAVE": re.compile(r"\b(aave)\b", re.IGNORECASE),

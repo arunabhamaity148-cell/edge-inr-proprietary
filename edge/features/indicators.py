@@ -8,6 +8,8 @@ Blueprint §1.4, §2:
 """
 
 
+import math
+
 import numpy as np
 
 
@@ -17,12 +19,14 @@ def robust_zscore(x: float, window: np.ndarray, winsorize: float = 4.0, eps: flo
     z = (x - median) / (1.4826 * max(MAD, eps)), winsorized at +/- winsorize.
     Gaussian standard deviations are strictly prohibited.
     """
-    if len(window) < 5:
+    if len(window) < 5 or not math.isfinite(x) or not np.all(np.isfinite(window)):
         return 0.0
     med = float(np.median(window))
     mad = float(np.median(np.abs(window - med)))
     denom = 1.4826 * max(mad, eps)
     z = (x - med) / denom
+    if not math.isfinite(z):
+        return 0.0
     return float(np.clip(z, -winsorize, winsorize))
 
 
@@ -65,11 +69,15 @@ def rvol(volumes: np.ndarray, period: int = 20) -> float:
     """Relative Volume (RVOL) = current volume / 20-bar rolling median volume."""
     if len(volumes) < period + 1:
         return 1.0
-    history = volumes[-period - 1 : -1]  # Exclude current bar from denominator
-    med_vol = float(np.median(history))
-    if med_vol < 1e-6:
+    tail = volumes[-period - 1 :]
+    if not np.all(np.isfinite(tail)) or float(tail[-1]) < 0.0:
         return 1.0
-    return float(volumes[-1] / med_vol)
+    history = tail[:-1]  # Exclude current bar from denominator
+    med_vol = float(np.median(history))
+    if not math.isfinite(med_vol) or med_vol < 1e-6:
+        return 1.0
+    res = float(tail[-1] / med_vol)
+    return res if math.isfinite(res) else 1.0
 
 
 def rsi(prices: np.ndarray, period: int = 14) -> np.ndarray:
@@ -128,12 +136,14 @@ def bollinger_bandwidth(prices: np.ndarray, period: int = 20, num_std: float = 2
     if len(prices) < period:
         return 0.0
     window = prices[-period:]
+    if not np.all(np.isfinite(window)):
+        return 0.0
     mean = float(np.mean(window))
     std = float(np.std(window))
-    if mean < 1e-8:
+    if not math.isfinite(mean) or not math.isfinite(std) or mean < 1e-8:
         return 0.0
     bandwidth = (2.0 * num_std * std) / mean
-    return bandwidth
+    return bandwidth if math.isfinite(bandwidth) else 0.0
 
 
 def bollinger_bandwidth_percentile(
@@ -150,6 +160,8 @@ def bollinger_bandwidth_percentile(
     if n < period + 1:
         return 0.5
     start_idx = max(0, n - lookback)
+    if not np.all(np.isfinite(prices[start_idx:])):
+        return 0.5
     history_bws = []
     for i in range(start_idx + period, n + 1):
         window = prices[i - period : i]
@@ -161,6 +173,8 @@ def bollinger_bandwidth_percentile(
         return 0.5
     current_bw = history_bws[-1]
     percentile = float(np.mean(np.array(history_bws) <= current_bw))
+    if not math.isfinite(percentile):
+        return 0.5
     return float(np.clip(percentile, 0.0, 1.0))
 
 
@@ -174,17 +188,23 @@ def realized_volatility(closes: np.ndarray, window: int = 5) -> float:
     if len(closes) < 2:
         return 0.001
     subset = closes[-window - 1 :] if len(closes) >= window + 1 else closes
-    if len(subset) < 2:
+    if len(subset) < 2 or not np.all(np.isfinite(subset)):
         return 0.001
     safe_closes = np.maximum(1e-8, subset)
     log_rets = np.diff(np.log(safe_closes))
     vol = float(np.std(log_rets))
+    if not math.isfinite(vol):
+        return 0.001
     return max(1e-6, vol)
 
 
 def vwap(prices: np.ndarray, volumes: np.ndarray) -> float:
     """Calculate Volume-Weighted Average Price."""
+    if len(prices) == 0 or len(volumes) == 0 or not np.all(np.isfinite(prices)) or not np.all(np.isfinite(volumes)):
+        last_px = float(prices[-1]) if len(prices) > 0 else 0.0
+        return last_px if math.isfinite(last_px) else 0.0
     total_vol = float(np.sum(volumes))
-    if total_vol < 1e-8:
+    if not math.isfinite(total_vol) or total_vol < 1e-8:
         return float(prices[-1]) if len(prices) > 0 else 0.0
-    return float(np.sum(prices * volumes) / total_vol)
+    res = float(np.sum(prices * volumes) / total_vol)
+    return res if math.isfinite(res) else 0.0

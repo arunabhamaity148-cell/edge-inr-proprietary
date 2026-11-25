@@ -36,16 +36,17 @@ async def main() -> None:
     except Exception as e:
         logger.warning(f"[WATCHDOG] DB init note: {e}")
 
+    # Wire P9 memory breaker (90 MB systemd cap -> 76.5 MB kill threshold)
+    breaker = MemoryBreaker(memory_max_mb=90, proc_name="P9:watchdog")
+
     watchdog = Watchdog(
         emit_kill_cb=emit_kill,
         bus=bus,
         db=db,
         telemetry_interval_s=5.0,
+        memory_breaker=breaker,
     )
     await watchdog.init()
-
-    # Wire P9 memory breaker (40 MB limit per P1-47)
-    breaker = MemoryBreaker(memory_max_mb=90, proc_name="P9:watchdog")
 
     async def on_heartbeat_msg(raw_bytes: bytes) -> None:
         breaker.check_or_exit()
@@ -64,13 +65,6 @@ async def main() -> None:
 
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, on_kill_msg)
     logger.info("[WATCHDOG] Subscribed to edge.cmd.killswitch.")
-
-    # Subscribe to live ticks for real-time throughput telemetry
-    async def on_tick_msg(raw_bytes: bytes) -> None:
-        watchdog.record_tick()
-
-    await bus.subscribe("v2.tick.>", on_tick_msg)
-    logger.info("[WATCHDOG] Subscribed to v2.tick.> for tick rate telemetry.")
 
     while True:
         try:

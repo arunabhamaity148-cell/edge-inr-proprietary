@@ -23,6 +23,7 @@ class _VWAPSymbolState:
         "bar_count",
         "date_utc",
         "imb_hist",
+        "last_bar_ts",
         "p2v_sum",
         "prev_close",
         "pv_sum",
@@ -40,6 +41,7 @@ class _VWAPSymbolState:
         self.prev_close: float = 0.0
         self.atr_15: float = 0.0
         self.tr_count: int = 0
+        self.last_bar_ts: int = 0
 
     def reset_day(self, new_date: str) -> None:
         self.date_utc = new_date
@@ -59,14 +61,21 @@ class S5VWAPScanner:
     __slots__ = ("_confluence", "_states")
 
     def __init__(self) -> None:
-        self._states: dict[str, _VWAPSymbolState] = {}
+        self._states: dict[tuple[str, str], _VWAPSymbolState] = {}
         self._confluence = CoreAnchoredConfluence(anchor_t1_z=1.2, anchor_t2_z=1.0)
 
-    def _get_state(self, norm_sym: str) -> _VWAPSymbolState:
-        st = self._states.get(norm_sym)
-        if st is None:
-            st = _VWAPSymbolState()
-            self._states[norm_sym] = st
+    def _get_state(self, norm_sym: str, venue: str = "") -> _VWAPSymbolState:
+        v = venue.strip().lower()
+        key = (v, norm_sym)
+        st = self._states.get(key)
+        if st is not None:
+            return st
+        if not v:
+            bin_st = self._states.get(("binance", norm_sym))
+            if bin_st is not None:
+                return bin_st
+        st = _VWAPSymbolState()
+        self._states[key] = st
         return st
 
     def on_bar_15m(
@@ -95,7 +104,14 @@ class S5VWAPScanner:
         ts_s = (bar.close_ts / 1000.0) if bar.close_ts > 1_000_000_000_000 else float(bar.close_ts or time.time())
         day_utc = datetime.fromtimestamp(ts_s, tz=UTC).strftime("%Y-%m-%d")
         norm_key = pair.upper().replace("/", "").replace(":", "_").replace("-", "_")
-        st = self._get_state(norm_key)
+        venue_key = (getattr(bar, "venue", "") or "").strip().lower()
+        st = self._get_state(norm_key, venue=venue_key)
+
+        bar_ts = int(bar.close_ts or bar.open_ts or 0)
+        if bar_ts > 0 and bar_ts <= st.last_bar_ts:
+            return None
+        if bar_ts > 0:
+            st.last_bar_ts = bar_ts
 
         if st.date_utc != day_utc:
             st.reset_day(day_utc)
@@ -212,7 +228,7 @@ class S5VWAPScanner:
         return Candidate(
             sig_id=f"S5-{direction}-{norm_key}-{now_ms}",
             ts=now_ms,
-            venue="coindcx",
+            venue=venue_key or "coindcx",
             pair=pair,
             dir=direction,
             strat=self.STRAT_ID,

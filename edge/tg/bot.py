@@ -9,6 +9,7 @@ Blueprint §4.2, §4.3:
 
 import asyncio
 import html
+import inspect
 import json
 import logging
 import math
@@ -18,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import aiosqlite
 from aiogram import Bot, Dispatcher
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
@@ -31,6 +33,7 @@ from edge.bus.schemas import (
     OrderFill,
     TrackerEvent,
     VetoDecision,
+    decode,
 )
 from edge.bus.subjects import (
     SUBJECT_CMD_KILLSWITCH,
@@ -41,7 +44,7 @@ from edge.bus.subjects import (
 from edge.common.instruments import InstrumentRegistry
 from edge.config import EdgeConfig
 from edge.health.watchdog import CANONICAL_PROCESSES, normalize_proc_name
-from edge.store.db import Database
+from edge.store.db import Database, get_db_connection
 from edge.tg.eval_curator import EvalCurator, format_price
 from edge.veto.ledger import VetoLedger
 
@@ -280,6 +283,30 @@ class TelegramBridge:
         self._agent_heartbeats[canon] = now
         self._agent_heartbeats[beat.proc] = now
 
+    async def on_killswitch_msg(self, raw_bytes: bytes) -> None:
+        """Sync TelegramBridge paused state from NATS killswitch stream (P0-6)."""
+        try:
+            kill = decode(raw_bytes, Kill)
+            action = str(getattr(kill, "action", "") or "").strip().upper()
+            is_halt = bool(kill.state) or action in ("HALT", "KILL", "PAUSE")
+            if is_halt:
+                self.paused = True
+                logger.warning(f"[TG_BRIDGE] Killswitch synced -> PAUSED ({kill.reason}).")
+            else:
+                if action and action not in ("RESUME", "UNPAUSE", "START", "NORMAL", "CLEAR"):
+                    return
+                self.paused = False
+                logger.info("[TG_BRIDGE] Killswitch synced -> RESUMED.")
+        except Exception as exc:
+            logger.error(f"[TG_BRIDGE] Killswitch decode error: {exc}")
+
+    async def _aget_recent_vetoes(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Fetch recent veto rows without blocking the asyncio event loop."""
+        aget_fn = getattr(self.ledger, "aget_recent_vetoes", None)
+        if aget_fn is not None and inspect.iscoroutinefunction(aget_fn):
+            return await aget_fn(limit=limit)
+        return await asyncio.to_thread(self.ledger.get_recent_vetoes, limit=limit)
+
     def record_market_price(self, symbol: str, price: float, venue: str = "binance") -> None:
         """Update latest observed live mid/mark price for T+15s invalidation checks."""
         if not math.isfinite(price) or price <= 0.0:
@@ -389,20 +416,15 @@ class TelegramBridge:
 
             row = None
             if Path(db_file).exists():
-                conn = None
                 try:
-                    conn = sqlite3.connect(db_file, timeout=3.0)
-                    conn.row_factory = sqlite3.Row
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='metrics'")
-                    if cursor.fetchone():
-                        cursor.execute("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1")
-                        row = cursor.fetchone()
+                    async with get_db_connection(db_file) as conn:
+                        conn.row_factory = aiosqlite.Row
+                        async with conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='metrics'") as cur:
+                            if await cur.fetchone():
+                                async with conn.execute("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1") as mcur:
+                                    row = await mcur.fetchone()
                 except Exception as e:
                     logger.debug(f"[TG_BRIDGE] /status metrics query error: {e}")
-                finally:
-                    if conn:
-                        conn.close()
 
             if not row:
                 await message.reply("Telemetry data unavailable. Waiting for Watchdog...", parse_mode=ParseMode.HTML)
@@ -533,18 +555,15 @@ class TelegramBridge:
                 if not Path(db_file).exists() and Path("data/edge.db").exists():
                     db_file = "data/edge.db"
                 if Path(db_file).exists():
-                    conn = None
                     try:
-                        conn = sqlite3.connect(db_file, timeout=3.0)
-                        conn.row_factory = sqlite3.Row
-                        cursor = conn.cursor()
-                        cursor.execute("SELECT * FROM signals WHERE state IN ('ACTIVE', 'TP1_HIT', 'TP2_HIT') ORDER BY created_at ASC")
-                        db_positions = [dict(r) for r in cursor.fetchall()]
+                        async with get_db_connection(db_file) as conn:
+                            conn.row_factory = aiosqlite.Row
+                            async with conn.execute(
+                                "SELECT * FROM signals WHERE state IN ('ACTIVE', 'TP1_HIT', 'TP2_HIT') ORDER BY created_at ASC"
+                            ) as cur:
+                                db_positions = [dict(r) for r in await cur.fetchall()]
                     except Exception as db_err:
-                        logger.debug(f"[TG_BRIDGE] Direct sqlite query note: {db_err}")
-                    finally:
-                        if conn:
-                            conn.close()
+                        logger.debug(f"[TG_BRIDGE] Direct async sqlite query note: {db_err}")
 
             # Deduplicate by sig_id
             seen_ids = set()
@@ -1132,59 +1151,56 @@ class TelegramBridge:
             if not self._is_authorized(message):
                 await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
                 return
-            conn = None
             try:
-                conn = sqlite3.connect(self.config.db.path, timeout=5.0)
-                cursor = conn.cursor()
-                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='calib'")
-                if not cursor.fetchone():
-                    await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
-                    return
+                async with get_db_connection(self.config.db.path) as conn:
+                    async with conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='calib'") as cur:
+                        if not await cur.fetchone():
+                            await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
+                            return
 
-                cursor.execute("SELECT COUNT(*) FROM calib")
-                count_row = cursor.fetchone()
-                if not count_row or count_row[0] == 0:
-                    await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
-                    return
-
-                # Try modern schema: score_bucket, total_trades, wins, losses, calibrated_probability
-                try:
-                    cursor.execute("SELECT score_bucket, total_trades, wins, losses, calibrated_probability FROM calib ORDER BY id ASC")
-                    rows = cursor.fetchall()
-                    if rows:
-                        lines = ["📊 <b>Isotonic Calibration Table:</b>\n━━━━━━━━━━━━━━━━━━━━━"]
-                        for r in rows:
-                            bucket = html.escape(str(r[0]))
-                            lines.append(
-                                f"• Bucket [<code>{bucket}</code>]: Trades=<code>{r[1]}</code>, Wins=<code>{r[2]}</code>, Losses=<code>{r[3]}</code>, Calibrated P=<code>{float(r[4]):.3f}</code>"
-                            )
-                        await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
+                    async with conn.execute("SELECT COUNT(*) FROM calib") as cur:
+                        count_row = await cur.fetchone()
+                    if not count_row or count_row[0] == 0:
+                        await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
                         return
-                except sqlite3.OperationalError as exc:
-                    _ = exc
 
-                # Fallback to legacy columns if present
-                try:
-                    cursor.execute("SELECT bin_lo, bin_hi, n, hit, calibrated_p FROM calib ORDER BY bin_lo ASC")
-                    rows = cursor.fetchall()
-                    if rows:
-                        lines = ["📊 <b>Isotonic Calibration Table:</b>\n━━━━━━━━━━━━━━━━━━━━━"]
-                        for r in rows:
-                            lines.append(
-                                f"• Bin [<code>{r[0]:.2f} - {r[1]:.2f}</code>]: N=<code>{r[2]}</code>, Hits=<code>{r[3]}</code>, Calibrated P=<code>{float(r[4]):.3f}</code>"
-                            )
-                        await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
-                        return
-                except sqlite3.OperationalError as exc:
-                    _ = exc
+                    # Try modern schema: score_bucket, total_trades, wins, losses, calibrated_probability
+                    try:
+                        async with conn.execute(
+                            "SELECT score_bucket, total_trades, wins, losses, calibrated_probability FROM calib ORDER BY id ASC"
+                        ) as cur:
+                            rows = await cur.fetchall()
+                        if rows:
+                            lines = ["📊 <b>Isotonic Calibration Table:</b>\n━━━━━━━━━━━━━━━━━━━━━"]
+                            for r in rows:
+                                bucket = html.escape(str(r[0]))
+                                lines.append(
+                                    f"• Bucket [<code>{bucket}</code>]: Trades=<code>{r[1]}</code>, Wins=<code>{r[2]}</code>, Losses=<code>{r[3]}</code>, Calibrated P=<code>{float(r[4]):.3f}</code>"
+                                )
+                            await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
+                            return
+                    except sqlite3.OperationalError as exc:
+                        _ = exc
 
-                await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
+                    # Fallback to legacy columns if present
+                    try:
+                        async with conn.execute("SELECT bin_lo, bin_hi, n, hit, calibrated_p FROM calib ORDER BY bin_lo ASC") as cur:
+                            rows = await cur.fetchall()
+                        if rows:
+                            lines = ["📊 <b>Isotonic Calibration Table:</b>\n━━━━━━━━━━━━━━━━━━━━━"]
+                            for r in rows:
+                                lines.append(
+                                    f"• Bin [<code>{r[0]:.2f} - {r[1]:.2f}</code>]: N=<code>{r[2]}</code>, Hits=<code>{r[3]}</code>, Calibrated P=<code>{float(r[4]):.3f}</code>"
+                                )
+                            await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
+                            return
+                    except sqlite3.OperationalError as exc:
+                        _ = exc
+
+                    await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
             except Exception as e:
                 logger.error(f"[TG_BRIDGE] /calib query error: {e}")
                 await message.reply("⚠️ Not enough trade data to calculate calibration yet.", parse_mode=ParseMode.HTML)
-            finally:
-                if conn:
-                    conn.close()
 
         @self.dp.message(Command("vetolog"))
         @self.dp.message(Command("veto"))
@@ -1195,7 +1211,7 @@ class TelegramBridge:
             if command.command == "veto" and command.args and command.args.strip().lower() != "log":
                 await message.reply("Usage: <code>/veto log</code> — View recent veto records.", parse_mode=ParseMode.HTML)
                 return
-            recent = self.ledger.get_recent_vetoes(limit=10)
+            recent = await self._aget_recent_vetoes(limit=10)
             if not recent:
                 await message.reply("No veto events recorded yet.", parse_mode=ParseMode.HTML)
                 return
@@ -1240,55 +1256,45 @@ class TelegramBridge:
 
             news_guard_enabled = getattr(self.config.veto, "news_guard_enabled", True)
             if news_guard_enabled and Path(db_file).exists():
-                conn_news = None
                 try:
-                    conn_news = sqlite3.connect(db_file, timeout=3.0)
-                    conn_news.row_factory = sqlite3.Row
-                    cur = conn_news.cursor()
-                    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='news_events'")
-                    if cur.fetchone():
-                        cur.execute(
-                            "SELECT id, ts, impact, ttl_min FROM news_events "
-                            "WHERE impact IN ('macro_blackout', 'structural_adverse') "
-                            "ORDER BY ts DESC LIMIT 1"
-                        )
-                        nrow = cur.fetchone()
-                        if nrow:
-                            ttl_min = nrow["ttl_min"] or 20
-                            if now_ms < (nrow["ts"] + ttl_min * 60 * 1000):
-                                global_block = f"[HARD_VETO] Macro Blackout Active ({nrow['impact']})."
+                    async with get_db_connection(db_file) as conn_news:
+                        conn_news.row_factory = aiosqlite.Row
+                        async with conn_news.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='news_events'") as cur:
+                            if await cur.fetchone():
+                                async with conn_news.execute(
+                                    "SELECT id, ts, impact, ttl_min FROM news_events "
+                                    "WHERE impact IN ('macro_blackout', 'structural_adverse') "
+                                    "ORDER BY ts DESC LIMIT 1"
+                                ) as ncur:
+                                    nrow = await ncur.fetchone()
+                                    if nrow:
+                                        ttl_min = nrow["ttl_min"] or 20
+                                        if now_ms < (nrow["ts"] + ttl_min * 60 * 1000):
+                                            global_block = f"[HARD_VETO] Macro Blackout Active ({nrow['impact']})."
                 except Exception as e:
                     logger.debug(f"[TG_BRIDGE] news_events check error: {e}")
-                finally:
-                    if conn_news:
-                        conn_news.close()
 
             # 2. Query recent rejection logs from veto_log
             recent_logs: list[dict[str, Any]] = []
             if Path(db_file).exists():
-                conn_veto = None
                 try:
-                    conn_veto = sqlite3.connect(db_file, timeout=3.0)
-                    conn_veto.row_factory = sqlite3.Row
-                    cur = conn_veto.cursor()
-                    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='veto_log'")
-                    if cur.fetchone():
-                        cur.execute(
-                            "SELECT ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash "
-                            "FROM veto_log "
-                            "WHERE rule_id != 'CLEARED' "
-                            "ORDER BY id DESC LIMIT 1000"
-                        )
-                        recent_logs = [dict(r) for r in cur.fetchall()]
+                    async with get_db_connection(db_file) as conn_veto:
+                        conn_veto.row_factory = aiosqlite.Row
+                        async with conn_veto.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='veto_log'") as cur:
+                            if await cur.fetchone():
+                                async with conn_veto.execute(
+                                    "SELECT ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash "
+                                    "FROM veto_log "
+                                    "WHERE rule_id != 'CLEARED' "
+                                    "ORDER BY id DESC LIMIT 1000"
+                                ) as vcur:
+                                    recent_logs = [dict(r) for r in await vcur.fetchall()]
                 except Exception as e:
                     logger.debug(f"[TG_BRIDGE] /why veto_log query error: {e}")
-                finally:
-                    if conn_veto:
-                        conn_veto.close()
 
             if not recent_logs and hasattr(self, "ledger") and self.ledger:
                 try:
-                    all_vetoes = self.ledger.get_recent_vetoes(limit=100)
+                    all_vetoes = await self._aget_recent_vetoes(limit=100)
                     recent_logs = [r for r in all_vetoes if r.get("rule_id") != "CLEARED"]
                 except Exception as e:
                     logger.debug(f"[TG_BRIDGE] /why ledger query error: {e}")
@@ -1663,9 +1669,6 @@ class TelegramBridge:
             logger.info(f"[TG_BRIDGE] Signal #{decision.sig_id} already marked sent in DB. Deduplicating broadcast.")
             return True
 
-        # Track last signal id; Tracker is the sole writer on signals table (P1-39)
-        self._last_signal_id = decision.sig_id
-
         # Phase 2 Deliverable 4: Configurable T+15s post-close confirmation delay for 15m/intraday cards
         cand = decision.candidate
         delay_s = int(getattr(self.config.telegram, "post_close_delay_sec", 15) or 0)
@@ -1676,6 +1679,9 @@ class TelegramBridge:
             if is_intraday:
                 if self.config.env != "test" or self._force_delay_in_test:
                     await asyncio.sleep(delay_s)
+                if self.paused:
+                    logger.info(f"[TG_BRIDGE] Signal #{decision.sig_id} skipped after T+{delay_s}s delay: system paused.")
+                    return False
                 live_mid = self._get_live_mid(cand.pair, cand.venue)
                 if live_mid is not None and live_mid > 0.0:
                     breached_sl = (
@@ -1738,6 +1744,8 @@ class TelegramBridge:
             reply_markup=curated.inline_keyboard,
             sig_id=decision.sig_id,
         )
+        if sent_ok:
+            self._last_signal_id = decision.sig_id
         if sent_ok and cand is not None and hasattr(self.db, "upsert_execution_audit"):
             try:
                 await self.db.upsert_execution_audit(

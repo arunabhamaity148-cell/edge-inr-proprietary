@@ -112,7 +112,8 @@ class MemoryBreaker:
     """RSS Circuit Breaker enforcing Blueprint §1.4.
 
     Samples RSS every check; if RSS > memory_kill_ratio * memory_max_mb,
-    raises SystemExit(42) to trigger a clean systemd restart.
+    terminates the process cleanly with exit code 42 to trigger a systemd restart
+    even when invoked from inside a child asyncio.Task.
     """
 
     def __init__(
@@ -120,11 +121,19 @@ class MemoryBreaker:
         memory_max_mb: int = 320,
         kill_ratio: float = 0.85,
         proc_name: str = "process",
+        hard_exit: bool | None = None,
     ):
         self.max_kb = memory_max_mb * 1024
         self.kill_threshold_kb = int(self.max_kb * kill_ratio)
         self.proc_name = proc_name
         self._last_check_ts: float = 0.0
+        if hard_exit is None:
+            self._hard_exit = (
+                os.getenv("EDGE_ENV", "").strip().lower() != "test"
+                and "pytest" not in sys.modules
+            )
+        else:
+            self._hard_exit = bool(hard_exit)
 
     def check(self, now_ts: float | None = None) -> bool:
         """Sample RSS; if threshold breached, return False (or trigger exit)."""
@@ -152,4 +161,7 @@ class MemoryBreaker:
                 logging.shutdown()
             except Exception as exc:
                 _ = exc
-            sys.exit(42)
+            if self._hard_exit:
+                os._exit(42)
+            else:
+                sys.exit(42)

@@ -8,6 +8,7 @@ Blueprint §4.1, §4.2:
 """
 
 import logging
+import math
 from dataclasses import dataclass
 
 from edge.config import RiskLimitsConfig
@@ -61,7 +62,21 @@ class RiskManager:
         is_vol_extreme: bool = False,
     ) -> SizingResult:
         """Compute post-tax Kelly position size bound by strict percentage and ADV caps."""
-        if equity_inr <= 0 or entry_px <= 0 or sl_px <= 0:
+        if not (
+            math.isfinite(equity_inr)
+            and equity_inr > 0.0
+            and math.isfinite(entry_px)
+            and entry_px > 0.0
+            and math.isfinite(sl_px)
+            and sl_px > 0.0
+            and math.isfinite(win_prob_cal)
+            and 0.0 <= win_prob_cal <= 1.0
+            and math.isfinite(payoff_b)
+            and math.isfinite(vol_20d_median_inr)
+            and vol_20d_median_inr >= 0.0
+            and math.isfinite(depth_1h_inr)
+            and depth_1h_inr >= 0.0
+        ):
             return SizingResult(0.0, 0.0, 0.0, 0.0, False, "INVALID_PRICING_OR_EQUITY")
 
         # 1. Circuit limits check

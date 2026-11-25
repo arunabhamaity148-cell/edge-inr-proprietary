@@ -99,12 +99,28 @@ class EvalCurator:
         cb_fill = f"act:fill:{sig_id}:{formatted_px}"
         if len(cb_fill.encode("utf-8")) > 64:
             cb_fill = f"act:fill:{sig_id}:{entry_price:.4f}"
+        if len(cb_fill.encode("utf-8")) > 64:
+            cb_fill = f"act:fill:{sig_id}:{entry_price:.2f}"
+        if len(cb_fill.encode("utf-8")) > 64:
+            cb_fill = f"act:fill:{sig_id}"
+        if len(cb_fill.encode("utf-8")) > 64:
+            max_sig_bytes = 64 - len(b"act:fill:")
+            sig_trunc = sig_id.encode("utf-8")[:max_sig_bytes].decode("utf-8", errors="ignore")
+            cb_fill = f"act:fill:{sig_trunc}"
+
         cb_skip = f"act:skip:{sig_id}"
         if len(cb_skip.encode("utf-8")) > 64:
             cb_skip = f"act:skip:{sig_id[:16]}"
+        if len(cb_skip.encode("utf-8")) > 64:
+            max_sig_bytes = 64 - len(b"act:skip:")
+            cb_skip = f"act:skip:{sig_id.encode('utf-8')[:max_sig_bytes].decode('utf-8', errors='ignore')}"
+
         cb_close = f"act:close:{sig_id}"
         if len(cb_close.encode("utf-8")) > 64:
             cb_close = f"act:close:{sig_id[:16]}"
+        if len(cb_close.encode("utf-8")) > 64:
+            max_sig_bytes = 64 - len(b"act:close:")
+            cb_close = f"act:close:{sig_id.encode('utf-8')[:max_sig_bytes].decode('utf-8', errors='ignore')}"
 
         fill_label = "✅ ACK / FILL" if limit_zone_mode else "✅ Fill @ Mid"
         buttons = [
@@ -237,7 +253,11 @@ class EvalCurator:
         notional_usd = app_notional if app_notional > 0 else (c.notional_inr if c.notional_inr > 0 else 1000.0)
         notional_inr = notional_usd * fx_rate
 
-        equity_usd = float(getattr(self.config.risk, "equity_usd", 5555.56) or 5555.56)
+        equity_inr = float(getattr(self.config.risk, "equity_inr", 0.0) or 0.0)
+        if equity_inr > 0.0 and fx_rate > 0.0:
+            equity_usd = round(equity_inr / fx_rate, 2)
+        else:
+            equity_usd = float(getattr(self.config.risk, "equity_usd", 5555.56) or 5555.56)
         risk_usd = equity_usd * app_risk_pct
         risk_inr = risk_usd * fx_rate
 

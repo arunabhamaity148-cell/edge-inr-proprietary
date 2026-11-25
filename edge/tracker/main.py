@@ -167,20 +167,27 @@ class TrackerService:
         sig_id = ""
         px = 0.0
         qty = 0.0
+        status = ""
         try:
             fill = decode(raw_bytes, OrderFill)
             sig_id = fill.sig_id
             px = fill.fill_price
             qty = fill.fill_qty
+            status = str(getattr(fill, "status", "") or "").strip().upper()
         except Exception:
             try:
                 payload = json.loads(raw_bytes.decode("utf-8"))
                 sig_id = str(payload.get("sig_id", ""))
                 px = float(payload.get("px", payload.get("fill_price", 0.0)))
                 qty = float(payload.get("qty", payload.get("fill_qty", 0.0)))
+                status = str(payload.get("status", "") or "").strip().upper()
             except Exception as e:
                 logger.debug(f"[TRACKER] Execution fill decode notice: {e}")
                 return
+
+        if status in ("REJECTED", "CANCELLED", "CANCELED", "EXPIRED", "FAILED"):
+            logger.warning(f"[TRACKER] Ignoring non-filled OrderFill #{sig_id} with status={status}.")
+            return
 
         if sig_id and px > 0:
             confirmed = await self.tracker.confirm_fill(sig_id, fill_price=px, fill_qty=qty)
@@ -282,26 +289,29 @@ class TrackerService:
                 await self.db.update_signal_state(sig_id, "CLOSED", sl=exit_px)
                 logger.info(f"[TRACKER] Trade #{sig_id} marked CLOSED via journal ack (exit_px={exit_px:,.2f}).")
 
-                # Record realized P&L if trade existed
+                # Record realized P&L for remaining open quantity only (avoids double-count after /tp)
                 if trade and self.pnl_ledger and exit_px > 0:
                     entry_px = float(trade.get("entry_price") or trade.get("entry_lo", exit_px))
                     initial_sl = float(trade.get("initial_sl") or trade.get("sl", entry_px))
                     _app_not = float(trade.get("approved_notional") or 0.0)
-                    _fb_qty = float(trade.get("qty") or (round(_app_not / entry_px, 8) if (_app_not > 0 and entry_px > 0) else 1.0))
-                    qty = float(ack.qty) if (ack.qty and ack.qty > 0 and not (ack.qty == 1.0 and abs(_fb_qty - 1.0) > 0.01)) else _fb_qty
-                    dir_str = trade.get("dir", "LONG")
-                    sym = trade.get("pair") or trade.get("symbol") or "BTC_USDT"
-                    venue = trade.get("venue", "coindcx")
-                    await self.pnl_ledger.record_trade(
-                        sig_id=sig_id,
-                        venue=venue,
-                        symbol=sym,
-                        direction=dir_str,
-                        entry_px=entry_px,
-                        exit_px=exit_px,
-                        qty=qty,
-                        initial_sl=initial_sl,
-                    )
+                    _base_qty = float(trade.get("qty") or (round(_app_not / entry_px, 8) if (_app_not > 0 and entry_px > 0) else 1.0))
+                    _rem_qty = float(trade["remaining_qty"] if trade.get("remaining_qty") is not None else _base_qty)
+                    qty = float(ack.qty) if (ack.qty and ack.qty > 0 and not (ack.qty == 1.0 and abs(_rem_qty - 1.0) > 0.01)) else _rem_qty
+                    if qty > 0:
+                        trade["remaining_qty"] = max(0.0, round(_rem_qty - qty, 8))
+                        dir_str = trade.get("dir", "LONG")
+                        sym = trade.get("pair") or trade.get("symbol") or "BTC_USDT"
+                        venue = trade.get("venue", "coindcx")
+                        await self.pnl_ledger.record_trade(
+                            sig_id=sig_id,
+                            venue=venue,
+                            symbol=sym,
+                            direction=dir_str,
+                            entry_px=entry_px,
+                            exit_px=exit_px,
+                            qty=qty,
+                            initial_sl=initial_sl,
+                        )
         except Exception as e:
             logger.error(f"[TRACKER] Journal ack processing error: {e}", exc_info=True)
 
@@ -340,7 +350,16 @@ async def main() -> None:
     tracker = TradeTracker(db=db, nats_client=bus, poll_interval_s=1.0, pnl_ledger=pnl_ledger)
     svc = TrackerService(tracker, db, bus, pnl_ledger=pnl_ledger)
 
-    breaker = MemoryBreaker(memory_max_mb=256, proc_name="A8:tracker")
+    try:
+        ks_val = await db.get_config("killswitch")
+        if ks_val in ("1", "true", "True", "ON", "kill"):
+            svc.paused = True
+            logger.critical("[TRACKER] Restored active KILLSWITCH from SQLite config on startup.")
+    except Exception as exc:
+        svc.paused = True
+        logger.critical(f"[TRACKER] Failed to read killswitch from DB on startup, failing closed: {exc}")
+
+    breaker = MemoryBreaker(memory_max_mb=160, proc_name="A8:tracker")
 
     async def heartbeat_loop() -> None:
         logger.info("[TRACKER] Heartbeat loop started (proc=A8:tracker).")
@@ -389,8 +408,8 @@ async def main() -> None:
     await bus.subscribe(SUBJECT_EXECUTION_FILL, svc.on_execution_fill_msg)
     await bus.subscribe(SUBJECT_JOURNAL_ACK, svc.on_journal_ack_msg)
 
-    # Subscribe to emergency killswitch
-    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg)
+    # Subscribe to emergency killswitch (deliver_policy="last" syncs latest active halt)
+    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg, deliver_policy="last")
 
     # Subscribe to positions queries for Telegram Bridge
     await bus.subscribe("edge.tracker.positions", svc.on_positions_request)

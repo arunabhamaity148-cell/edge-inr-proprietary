@@ -277,7 +277,25 @@ class CostModeler:
 
         EV_net = p*E[win_bps] - (1-p)*E[loss_bps] - [2*fee + slippage + carry]
         """
-        if entry_price <= 0 or target_price <= 0 or stop_price <= 0:
+        if (
+            not (
+                math.isfinite(entry_price)
+                and math.isfinite(target_price)
+                and math.isfinite(stop_price)
+                and math.isfinite(win_prob)
+                and math.isfinite(funding_rate_8h)
+                and math.isfinite(expected_hold_h)
+                and math.isfinite(spread_bps)
+                and math.isfinite(notional_usd)
+                and math.isfinite(adv_20d_usd)
+            )
+            or entry_price <= 0
+            or target_price <= 0
+            or stop_price <= 0
+            or notional_usd <= 0
+            or expected_hold_h < 0
+            or adv_20d_usd < 0
+        ):
             return FuturesEVResult(
                 ev_net_bps=0.0,
                 hurdle_bps=self.min_ev_hurdle_bps,
@@ -288,7 +306,7 @@ class CostModeler:
                 gross_edge_bps=0.0,
                 carry_to_edge_ratio=1.0,
                 approved=False,
-                rejection_reason="Invalid prices (<= 0)",
+                rejection_reason="Invalid or non-finite inputs",
             )
 
         side_upper = side.upper()

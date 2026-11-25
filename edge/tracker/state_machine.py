@@ -11,6 +11,7 @@ Zero division safety guaranteed on all R-multiple computations.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -76,7 +77,13 @@ class TradeStateMachine:
         initial_sl: float,
         current_price: float,
     ) -> float:
-        """Calculate realized/unrealized R-multiple with zero division guard."""
+        """Calculate realized/unrealized R-multiple with zero division and finite-value guard."""
+        if not (
+            math.isfinite(entry_price)
+            and math.isfinite(initial_sl)
+            and math.isfinite(current_price)
+        ) or entry_price <= 0.0 or initial_sl <= 0.0 or current_price <= 0.0:
+            return 0.0
         dir_upper = direction.upper()
         if dir_upper == "LONG":
             risk = entry_price - initial_sl
@@ -118,6 +125,32 @@ class TradeStateMachine:
             TradeState.STALE.value,
             TradeState.CLOSED.value,
         }
+        if (
+            not (
+                math.isfinite(entry_price)
+                and math.isfinite(initial_sl)
+                and math.isfinite(current_sl)
+                and math.isfinite(tp1)
+                and math.isfinite(tp2)
+                and math.isfinite(current_price)
+                and math.isfinite(epsilon)
+            )
+            or entry_price <= 0.0
+            or initial_sl <= 0.0
+            or current_sl <= 0.0
+            or current_price <= 0.0
+        ):
+            return TransitionResult(
+                transitioned=False,
+                prev_state=cur_st,
+                new_state=cur_st,
+                current_price=current_price if math.isfinite(current_price) else 0.0,
+                new_sl=current_sl if math.isfinite(current_sl) else 0.0,
+                r_multiple=0.0,
+                alert_message="Invalid non-finite or non-positive price/SL input.",
+                is_terminal=cur_st in terminal_states,
+                reduce_only_action="NONE",
+            )
         if cur_st in terminal_states:
             return TransitionResult(
                 transitioned=False,

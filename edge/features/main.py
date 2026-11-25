@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import math
 import time
 
 import numpy as np
@@ -116,16 +117,21 @@ class FeaturesService:
                 return None
         elif bar.timeframe == "1h":
             regime_4h = self._regime_states.get(f"{bar.venue}:{norm_sym}:4h")
-            regime = regime_4h or self._regime_states.get(regime_key_tf)
-            if regime is None:
-                rvol_hist = np.array(self._rvol_history.get(key, []), dtype=np.float32)
-                regime = RegimeClassifier.classify(closes, rvol_hist)
-                self._regime_states[regime_key_tf] = regime
+            if regime_4h is not None and getattr(regime_4h, "is_ready", True):
+                regime = regime_4h
+            else:
+                regime = self._regime_states.get(regime_key_tf)
+                if regime is None:
+                    rvol_hist = np.array(self._rvol_history.get(key, []), dtype=np.float32)
+                    regime = RegimeClassifier.classify(closes, rvol_hist)
+                    self._regime_states[regime_key_tf] = regime
         else:
-            # Fallback: check 4h regime first, then 1h, then default CHOP
+            # Fallback: check 4h regime first (only when ready), then 1h, then default CHOP
+            regime_4h = self._regime_states.get(f"{bar.venue}:{norm_sym}:4h")
+            regime_1h = self._regime_states.get(f"{bar.venue}:{norm_sym}:1h")
             regime = (
-                self._regime_states.get(f"{bar.venue}:{norm_sym}:4h")
-                or self._regime_states.get(f"{bar.venue}:{norm_sym}:1h")
+                (regime_4h if (regime_4h is not None and getattr(regime_4h, "is_ready", True)) else None)
+                or (regime_1h if (regime_1h is not None and getattr(regime_1h, "is_ready", True)) else None)
                 or RegimeState(
                     trend="CHOP" if ema50_val == ema200_val else ("TREND_UP" if ema50_val > ema200_val else "TREND_DOWN"),
                     vol="VOL_MED",
@@ -135,6 +141,17 @@ class FeaturesService:
                     rvol_percentile=0.5,
                 )
             )
+
+        if not (
+            math.isfinite(bar.close)
+            and bar.close > 0.0
+            and math.isfinite(atr_val)
+            and math.isfinite(rvol_val)
+            and math.isfinite(rsi_val)
+            and math.isfinite(ema50_val)
+            and math.isfinite(ema200_val)
+        ):
+            return None
 
         px_ref = bar.close if bar.close > 0 else 100.0
         return FeatureEvent(

@@ -89,6 +89,7 @@ class _SessionORState:
     __slots__ = (
         "armed",
         "day_key",
+        "last_bar_ts",
         "or_bars",
         "or_high",
         "or_imb_num",
@@ -106,6 +107,7 @@ class _SessionORState:
         self.or_bars: int = 0
         self.armed: bool = False
         self.triggered: bool = False
+        self.last_bar_ts: int = 0
 
     def reset(self, new_day: str) -> None:
         self.day_key = new_day
@@ -128,16 +130,22 @@ class S6ORBScanner:
     __slots__ = ("_confluence", "_sessions", "_tz_day_cache")
 
     def __init__(self) -> None:
-        self._sessions: dict[tuple[str, str], _SessionORState] = {}
+        self._sessions: dict[tuple[str, str, str], _SessionORState] = {}
         self._tz_day_cache: dict[str, tuple[int, int]] = {}
         self._confluence = CoreAnchoredConfluence(anchor_t1_z=1.2, anchor_t2_z=1.0)
 
-    def _get_state(self, norm_key: str, session_name: str) -> _SessionORState:
-        key = (norm_key, session_name)
+    def _get_state(self, norm_key: str, session_name: str, venue: str = "") -> _SessionORState:
+        v = venue.strip().lower()
+        key = (v, norm_key, session_name)
         st = self._sessions.get(key)
-        if st is None:
-            st = _SessionORState()
-            self._sessions[key] = st
+        if st is not None:
+            return st
+        if not v:
+            bin_st = self._sessions.get(("binance", norm_key, session_name))
+            if bin_st is not None:
+                return bin_st
+        st = _SessionORState()
+        self._sessions[key] = st
         return st
 
     def _get_utc_session_minutes(self, utc_dt: datetime) -> dict[str, tuple[str, int]]:
@@ -200,17 +208,24 @@ class S6ORBScanner:
         utc_dt = datetime.fromtimestamp(ts_open_s, tz=UTC)
         sessions_rel = self._get_utc_session_minutes(utc_dt)
         norm_key = pair.upper().replace("/", "").replace(":", "_").replace("-", "_")
+        venue_key = (getattr(bar, "venue", "") or "").strip().lower()
+        bar_ts = int(bar.close_ts or bar.open_ts or 0)
 
         vol = max(0.0, bar.volume)
-        if vol > 0.0:
-            buy_vol = max(0.0, min(vol, getattr(bar, "taker_buy_vol", 0.0) or 0.0))
+        raw_buy = getattr(bar, "taker_buy_vol", 0.0) or 0.0
+        if vol > 0.0 and math.isfinite(raw_buy) and raw_buy > 0.0:
+            buy_vol = max(0.0, min(vol, raw_buy))
             imb = max(-1.0, min(1.0, (2.0 * buy_vol / vol) - 1.0))
         else:
             imb = 0.0
 
         emitted: Candidate | None = None
         for sess_name, (day_key, mins_since_open) in sessions_rel.items():
-            st = self._get_state(norm_key, sess_name)
+            st = self._get_state(norm_key, sess_name, venue=venue_key)
+            if bar_ts > 0 and bar_ts <= st.last_bar_ts:
+                continue
+            if bar_ts > 0:
+                st.last_bar_ts = bar_ts
             if st.day_key != day_key:
                 st.reset(day_key)
 
@@ -302,7 +317,7 @@ class S6ORBScanner:
             emitted = Candidate(
                 sig_id=f"S6-{sess_name}-{direction}-{norm_key}-{now_ms}",
                 ts=now_ms,
-                venue="coindcx",
+                venue=venue_key or "coindcx",
                 pair=pair,
                 dir=direction,
                 strat=self.STRAT_ID,

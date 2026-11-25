@@ -110,12 +110,14 @@ class Watchdog:
         bus: Any | None = None,
         db: Any | None = None,
         telemetry_interval_s: float = 5.0,
+        memory_breaker: Any | None = None,
     ):
         self.emit_kill_cb = emit_kill_cb
         self.check_interval_s = check_interval_s
         self.bus = bus
         self.db = db
         self.telemetry_interval_s = telemetry_interval_s
+        self.memory_breaker = memory_breaker
         self._last_heartbeat: dict[str, float] = {}
         self._proc_rss: dict[str, int] = {}
         self._kill_active: bool = False
@@ -375,6 +377,8 @@ class Watchdog:
         """Periodic loop actively sampling real system telemetry every 5 seconds."""
         logger.info(f"[WATCHDOG] Telemetry sampler loop started (interval={self.telemetry_interval_s}s).")
         while self._running:
+            if self.memory_breaker is not None:
+                self.memory_breaker.check_or_exit()
             try:
                 await self.sample_telemetry()
             except Exception as e:

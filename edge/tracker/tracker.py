@@ -14,6 +14,7 @@ Emits TrackerEvent structs over NATS to A9 (Eval Curator / Telegram).
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Callable, Coroutine
 from typing import Any
@@ -91,6 +92,25 @@ class TradeTracker:
     async def register_signal(self, sig: dict[str, Any]) -> None:
         """Register a new cleared signal in PENDING state awaiting human/bot fill acknowledgment (P0-08)."""
         sig_id = sig["sig_id"]
+        if sig_id in self._pending_trades or sig_id in self._active_trades:
+            logger.warning("duplicate_signal_registration_ignored", sig_id=sig_id)
+            return
+
+        if hasattr(self.db, "get_signal"):
+            try:
+                existing = await self.db.get_signal(sig_id)
+                if existing is not None:
+                    existing_state = str(existing.get("state", "")).upper()
+                    if existing_state and existing_state != TradeState.PENDING.value:
+                        logger.warning(
+                            "replay_signal_registration_blocked_already_settled_or_active",
+                            sig_id=sig_id,
+                            existing_state=existing_state,
+                        )
+                        return
+            except Exception as exc:
+                logger.warning("register_signal_db_check_failed", sig_id=sig_id, error=str(exc))
+
         initial_sl = float(sig.get("initial_sl") if sig.get("initial_sl") is not None else sig["sl"])
         entry_mid = float(sig.get("entry_price") if sig.get("entry_price") is not None else (sig["entry_lo"] + sig["entry_hi"]) / 2.0)
         ttl_s = int(sig.get("ttl_s", 300))
@@ -107,6 +127,7 @@ class TradeTracker:
             "initial_sl": initial_sl,
             "entry_price": entry_mid,
             "qty": est_qty,
+            "remaining_qty": est_qty,
             "expiry_ts": expiry_ts,
             "ttl_s": ttl_s,
         }
@@ -115,12 +136,18 @@ class TradeTracker:
 
     async def confirm_fill(self, sig_id: str, fill_price: float, fill_qty: float = 0.0) -> bool:
         """Transition trade from PENDING to ACTIVE upon validated fill acknowledgment (P0-08)."""
+        if not math.isfinite(fill_price) or fill_price <= 0.0 or not math.isfinite(fill_qty) or fill_qty < 0.0:
+            logger.warning("invalid_fill_price_or_qty_rejected", sig_id=sig_id, fill_price=fill_price, fill_qty=fill_qty)
+            return False
+
         trade = self._pending_trades.pop(sig_id, None)
         if trade is None:
             if sig_id in self._active_trades:
                 self._active_trades[sig_id]["entry_price"] = float(fill_price)
                 if fill_qty and fill_qty > 0 and fill_qty != 1.0:
                     self._active_trades[sig_id]["qty"] = float(fill_qty)
+                    if self._active_trades[sig_id].get("state") == TradeState.ACTIVE.value:
+                        self._active_trades[sig_id]["remaining_qty"] = float(fill_qty)
                 return True
             logger.warning("fill_received_for_unknown_or_expired_trade", sig_id=sig_id)
             return False
@@ -138,6 +165,7 @@ class TradeTracker:
         trade["state"] = TradeState.ACTIVE.value
         trade["entry_price"] = float(fill_price)
         trade["qty"] = resolved_qty
+        trade["remaining_qty"] = resolved_qty
         self._active_trades[sig_id] = trade
 
         # Reset tick wick cache to fill price so pre-fill ticks never cause instant false SL/TP (P0-3)
@@ -167,6 +195,12 @@ class TradeTracker:
                 r["entry_price"] = float(r.get("entry_price") if r.get("entry_price") is not None else (r["entry_lo"] + r["entry_hi"]) / 2.0)
                 _app_not = float(r.get("approved_notional") or 0.0)
                 r["qty"] = round(_app_not / r["entry_price"], 8) if (_app_not > 0 and r["entry_price"] > 0) else float(r.get("qty") or 1.0)
+                if state == TradeState.TP1_HIT.value:
+                    r["remaining_qty"] = float(r.get("remaining_qty") if r.get("remaining_qty") is not None else round(r["qty"] * 0.5, 8))
+                elif state == TradeState.TP2_HIT.value:
+                    r["remaining_qty"] = float(r.get("remaining_qty") if r.get("remaining_qty") is not None else round(r["qty"] * 0.2, 8))
+                else:
+                    r["remaining_qty"] = float(r.get("remaining_qty") if r.get("remaining_qty") is not None else r["qty"])
 
                 if state == TradeState.PENDING.value:
                     ttl_s = int(r.get("ttl_s", 300))
@@ -347,18 +381,21 @@ class TradeTracker:
                         except Exception as cb_err:
                             logger.error("tracker_alert_callback_failed", error=str(cb_err))
 
-                    if res.is_terminal:
-                        if self.pnl_ledger is not None and res.new_state in (
-                            TradeState.SL_HIT.value,
-                            TradeState.BE_HIT.value,
-                        ):
+                    _app_not = float(trade.get("approved_notional") or 0.0)
+                    _base_qty = float(
+                        trade.get("qty")
+                        or (round(_app_not / entry_px, 8) if (_app_not > 0 and entry_px > 0) else 1.0)
+                    )
+                    _cur_rem = float(
+                        trade["remaining_qty"] if trade.get("remaining_qty") is not None else _base_qty
+                    )
+
+                    if res.new_state in (TradeState.TP1_HIT.value, TradeState.TP2_HIT.value):
+                        _frac = 0.5 if res.new_state == TradeState.TP1_HIT.value else 0.3
+                        _leg_qty = min(_cur_rem, round(_base_qty * _frac, 8))
+                        trade["remaining_qty"] = max(0.0, round(_cur_rem - _leg_qty, 8))
+                        if self.pnl_ledger is not None and _leg_qty > 0.0 and res.current_price > 0.0:
                             try:
-                                _app_not = float(trade.get("approved_notional") or 0.0)
-                                _fb_qty = float(
-                                    trade.get("qty")
-                                    or (round(_app_not / entry_px, 8) if (_app_not > 0 and entry_px > 0) else 1.0)
-                                )
-                                _rem_qty = float(trade.get("remaining_qty") or _fb_qty)
                                 await self.pnl_ledger.record_trade(
                                     sig_id=sig_id,
                                     venue=venue,
@@ -366,7 +403,34 @@ class TradeTracker:
                                     direction=direction,
                                     entry_px=entry_px,
                                     exit_px=res.current_price,
-                                    qty=_rem_qty,
+                                    qty=_leg_qty,
+                                    initial_sl=initial_sl,
+                                )
+                            except Exception as ledger_err:
+                                logger.error(
+                                    "pnl_ledger_partial_tp_record_failed",
+                                    sig_id=sig_id,
+                                    state=res.new_state,
+                                    error=str(ledger_err),
+                                )
+
+                    if res.is_terminal:
+                        trade["remaining_qty"] = 0.0
+                        if (
+                            self.pnl_ledger is not None
+                            and res.new_state in (TradeState.SL_HIT.value, TradeState.BE_HIT.value)
+                            and _cur_rem > 0.0
+                            and res.current_price > 0.0
+                        ):
+                            try:
+                                await self.pnl_ledger.record_trade(
+                                    sig_id=sig_id,
+                                    venue=venue,
+                                    symbol=symbol,
+                                    direction=direction,
+                                    entry_px=entry_px,
+                                    exit_px=res.current_price,
+                                    qty=_cur_rem,
                                     initial_sl=initial_sl,
                                 )
                             except Exception as ledger_err:

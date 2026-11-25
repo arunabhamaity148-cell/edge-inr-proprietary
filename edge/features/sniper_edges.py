@@ -25,6 +25,7 @@ Zero pandas. Pure NumPy & float32. Strict zero-division safety.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 logger = logging.getLogger("edge.features.sniper_edges")
@@ -44,7 +45,7 @@ def evaluate_i1_funding_fade(
     the crowded side pays heavy carry and unwinds.
     Returns (triggered, bias_direction, size_multiplier).
     """
-    if atr_val <= 0:
+    if not (math.isfinite(funding_z) and math.isfinite(price_change_k_bars) and math.isfinite(atr_val)) or atr_val <= 0:
         return False, "NEUTRAL", 1.0
 
     if abs(funding_z) > 2.5 and abs(price_change_k_bars) < (0.3 * atr_val):
@@ -330,6 +331,8 @@ def classify_i8_vol_regime(
       CHAOTIC (> 3.0): Stops too wide -> size x0.5
     Returns (regime, vol_size_scaler).
     """
+    if not (math.isfinite(rv_5) and math.isfinite(rv_50) and math.isfinite(target_vol)) or rv_5 < 0.0 or rv_50 <= 0.0 or target_vol <= 0.0:
+        return "CHAOTIC", 0.5
     rv50_safe = max(1e-6, rv_50)
     ratio = rv_5 / rv50_safe
 
@@ -564,6 +567,8 @@ def evaluate_i14_adl_tilt(
     If ADL indicator is in top band, cap notional by 50% and avoid crowded side.
     Returns (capped_notional, preferred_side).
     """
+    if not (math.isfinite(funding_ann) and math.isfinite(current_notional)) or current_notional <= 0.0:
+        return 0.0, "NEUTRAL"
     preferred_side = "SHORT" if funding_ann > 0.05 else ("LONG" if funding_ann < -0.05 else "NEUTRAL")
     capped_notional = current_notional * 0.50 if adl_top_band else current_notional
     return round(capped_notional, 2), preferred_side

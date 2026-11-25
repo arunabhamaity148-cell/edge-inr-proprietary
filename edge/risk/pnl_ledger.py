@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import math
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,7 @@ class PnLLedger:
         monthly_loss_limit_pct: float = 0.10,
         consecutive_loss_limit: int = 3,
         default_equity_usd: float = 10000.0,
+        default_usdt_inr: float = 90.0,
     ):
         self.db_path = Path(db_path)
         self.daily_loss_limit_pct = daily_loss_limit_pct
@@ -43,6 +45,11 @@ class PnLLedger:
         self.monthly_loss_limit_pct = monthly_loss_limit_pct
         self.consecutive_loss_limit = consecutive_loss_limit
         self.equity_usd = default_equity_usd
+        self.default_usdt_inr = (
+            float(default_usdt_inr)
+            if (math.isfinite(default_usdt_inr) and default_usdt_inr > 0.0)
+            else 90.0
+        )
 
         # Realized PnL aggregators
         self.daily_pnl_pct: float = 0.0
@@ -82,6 +89,7 @@ class PnLLedger:
             monthly_loss_limit_pct=monthly,
             consecutive_loss_limit=consec,
             default_equity_usd=eq_usd,
+            default_usdt_inr=fx,
         )
 
     def check_rollover(self) -> bool:
@@ -181,14 +189,38 @@ class PnLLedger:
         initial_sl: float = 0.0,
         equity: float = 0.0,
         fee: float = 0.0,
+        usdt_inr: float = 0.0,
     ) -> dict[str, Any]:
         """Compute realized P&L from actual fills/fees and persist to SQLite."""
+        if not (
+            math.isfinite(entry_px)
+            and entry_px > 0.0
+            and math.isfinite(exit_px)
+            and exit_px > 0.0
+            and math.isfinite(qty)
+            and qty > 0.0
+            and math.isfinite(fee_usd)
+            and math.isfinite(fee)
+            and math.isfinite(funding_usd)
+            and math.isfinite(initial_sl)
+            and math.isfinite(equity)
+            and math.isfinite(usdt_inr)
+        ):
+            raise ValueError(
+                f"Invalid non-finite or non-positive trade input for #{sig_id}: "
+                f"entry_px={entry_px}, exit_px={exit_px}, qty={qty}"
+            )
+
         self.check_rollover()
 
         eff_fee = fee_usd if fee_usd > 0 else fee
         dir_upper = direction.upper()
         dir_mult = 1.0 if dir_upper == "LONG" else -1.0
-        gross_pnl_usd = (exit_px - entry_px) * qty * dir_mult
+        gross_pnl_raw = (exit_px - entry_px) * qty * dir_mult
+        sym_u = symbol.upper()
+        is_inr = sym_u.endswith("INR") or "_INR" in sym_u or "/INR" in sym_u
+        fx = usdt_inr if (math.isfinite(usdt_inr) and usdt_inr > 0.0) else self.default_usdt_inr
+        gross_pnl_usd = (gross_pnl_raw / fx) if (is_inr and fx > 0.0) else gross_pnl_raw
         net_pnl_usd = gross_pnl_usd - eff_fee - funding_usd
 
         eq = equity if equity > 0 else self.equity_usd

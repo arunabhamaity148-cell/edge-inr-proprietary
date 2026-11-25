@@ -20,6 +20,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+import msgspec
 import numpy as np
 
 try:
@@ -454,7 +455,7 @@ class StrategistService:
             risk_cfg=self.config.risk,
         )
         norm_key = bar.symbol.upper().replace("/", "").replace(":", "_").replace("-", "_")
-        eff_atr_15 = atr_15_val if atr_15_val > 0 else self.s5_scanner._get_state(norm_key).atr_15
+        eff_atr_15 = atr_15_val if atr_15_val > 0 else self.s5_scanner._get_state(norm_key, venue=bar.venue).atr_15
         if eff_atr_15 > 0:
             feat_4h = self.get_features(norm_sym, timeframe="4h", venue=bar.venue)
             slope_4h = (
@@ -763,8 +764,8 @@ class StrategistService:
                     _S1_COOLDOWN_TS[_cd_key] = time.time()
                     candidates.append(c1)
 
-        # ---------------- S2, S3, S4, S5, S6 (15m primary triggers + 1H/4H MTF context) ----------------
-        if bar.timeframe == "15m":
+        # ---------------- S2, S3, S4, S5, S6 (15m primary triggers on canonical Binance stream + 1H/4H MTF context) ----------------
+        if bar.timeframe == "15m" and (bar.venue or "").strip().lower() == "binance":
             if has_valid_4h_regime and len(tail_15m) >= 30:
                 c2 = SweepFailScanner.evaluate(
                     pair=bar.symbol,
@@ -897,7 +898,8 @@ class StrategistService:
                 candidates.append(c5)
 
             eff_atr_15 = atr_15_val if atr_15_val > 0 else self.s5_scanner._get_state(
-                bar.symbol.upper().replace("/", "").replace(":", "_").replace("-", "_")
+                bar.symbol.upper().replace("/", "").replace(":", "_").replace("-", "_"),
+                venue=bar.venue,
             ).atr_15
             if eff_atr_15 > 0:
                 c6 = self.s6_scanner.on_bar_15m(
@@ -911,6 +913,8 @@ class StrategistService:
                     candidates.append(c6)
 
         for raw_cand in candidates:
+            if raw_cand.strat != "S1-BASIS" and bar.venue and raw_cand.venue != bar.venue:
+                raw_cand = msgspec.structs.replace(raw_cand, venue=bar.venue)
             await self._process_and_publish_candidate(raw_cand, bar, norm_sym, tail_15m, tail_1h)
 
     def calculate_risk_and_notional(

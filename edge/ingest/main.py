@@ -151,6 +151,9 @@ async def main() -> None:
             except Exception as exc:
                 logger.debug(f"[INGEST] Parquet write error: {exc}")
 
+        if not bar.is_closed:
+            return
+
         norm = _norm_sym(bar.symbol, venue=bar.venue)
         # R3 & P1-41 (P0-02): Single canonical v2 stream; remove duplicate edge.bar stream
         v2_subject = f"v2.bar.{bar.venue}.{norm}.{bar.timeframe}"

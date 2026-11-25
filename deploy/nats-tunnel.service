@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 User=trader
 Group=trader
+MemoryHigh=20M
+MemoryMax=32M
 EnvironmentFile=/opt/edge/.env
 ExecStart=/usr/bin/autossh -M 0 -N -q -o "ServerAliveInterval 30" -o "ServerAliveCountMax 3" -o "ExitOnForwardFailure yes" -o "StrictHostKeyChecking yes" -o "UserKnownHostsFile=/opt/edge/.ssh/known_hosts" -L 4222:127.0.0.1:4222 -i /opt/edge/.ssh/id_rsa trader@${VPS_A_IP}
 Restart=always

@@ -42,6 +42,7 @@ class NewsHarvester:
         self.mock_mode = mock_mode
 
         self._seen_hashes: set[str] = set()
+        self._seen_hashes_order: deque[str] = deque(maxlen=10000)
         # asset -> deque of (timestamp, domain) for 10-minute rolling velocity
         self._velocity_tracker: dict[str, deque[tuple[float, str]]] = defaultdict(deque)
         self._running: bool = False
@@ -76,9 +77,11 @@ class NewsHarvester:
 
         if title_hash in self._seen_hashes:
             return None
+        if self._seen_hashes_order.maxlen and len(self._seen_hashes_order) == self._seen_hashes_order.maxlen:
+            oldest_hash = self._seen_hashes_order.popleft()
+            self._seen_hashes.discard(oldest_hash)
         self._seen_hashes.add(title_hash)
-        if len(self._seen_hashes) > 10000:
-            self._seen_hashes.clear()
+        self._seen_hashes_order.append(title_hash)
 
         # Sentiment Lexer analysis
         sentiment = NewsLexer.analyze(title)
@@ -231,14 +234,15 @@ class NewsHarvester:
                         if resp.status == 200:
                             text = await resp.text()
                             titles = self._parse_feed_titles(text)
-                            for title in titles[:5]:
-                                await self.process_headline(
-                                    title=title,
-                                    src=src,
-                                    domain=domain,
-                                    tier="T2",
-                                )
-                            self._last_successful_poll_ts = time.time()
+                            if titles:
+                                for title in titles[:5]:
+                                    await self.process_headline(
+                                        title=title,
+                                        src=src,
+                                        domain=domain,
+                                        tier="T2",
+                                    )
+                                self._last_successful_poll_ts = time.time()
                 except Exception as e:
                     logger.debug(f"[NEWS_HARVESTER] Feed fetch notice ({domain}): {e}")
 
