@@ -18,6 +18,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import math
 import sys
 import time
 from typing import Any, Final
@@ -97,21 +98,44 @@ async def fetch_klines_for_symbol_tf(
                             if close_ts >= now_ms:
                                 continue
 
+                            k_o = float(row[1])
+                            k_h = float(row[2])
+                            k_l = float(row[3])
+                            k_c = float(row[4])
+                            k_v = float(row[5])
+                            k_q = float(row[7])
+                            k_tbv = float(row[9]) if len(row) > 9 and row[9] not in (None, "") else 0.0
+                            if not (
+                                math.isfinite(k_o)
+                                and math.isfinite(k_h)
+                                and math.isfinite(k_l)
+                                and math.isfinite(k_c)
+                                and math.isfinite(k_v)
+                                and math.isfinite(k_q)
+                                and math.isfinite(k_tbv)
+                                and k_c > 0.0
+                                and k_h >= k_l
+                                and k_v >= 0.0
+                                and k_tbv >= 0.0
+                            ):
+                                continue
+
                             bar = Bar(
                                 venue="binance",
                                 symbol=binance_symbol,
                                 timeframe=timeframe,
                                 open_ts=open_ts,
                                 close_ts=close_ts,
-                                open=float(row[1]),
-                                high=float(row[2]),
-                                low=float(row[3]),
-                                close=float(row[4]),
-                                volume=float(row[5]),
-                                quote_volume=float(row[7]),
+                                open=k_o,
+                                high=k_h,
+                                low=k_l,
+                                close=k_c,
+                                volume=k_v,
+                                quote_volume=k_q,
                                 trades=int(row[8]),
                                 is_closed=True,
                                 stale=False,
+                                taker_buy_vol=k_tbv,
                             )
                             bars.append(bar)
 
@@ -170,9 +194,9 @@ async def bootstrap_klines(
     timeframes: list[str] | None = None,
     base_url: str = "https://fapi.binance.com",
     env: str = "paper",
-    overall_timeout_s: float = 15.0,
+    overall_timeout_s: float = 45.0,
     per_request_timeout_s: float = 8.0,
-    max_concurrency: int = 5,
+    max_concurrency: int = 8,
     force_fetch: bool = False,
     session: aiohttp.ClientSession | None = None,
     now_ms: int | None = None,
@@ -206,10 +230,13 @@ async def bootstrap_klines(
         tasks = []
         task_keys: list[tuple[str, str]] = []
 
-        for sym in symbols:
-            clean_sym = _clean_binance_symbol(sym)
-            for tf in timeframes:
-                limit = TIMEFRAME_LIMITS.get(tf, 100)
+        tf_priority = {"4h": 0, "1h": 1, "15m": 2, "5m": 3, "1m": 4}
+        ordered_tfs = sorted(timeframes, key=lambda t: (tf_priority.get(t, 99), t))
+        clean_syms = [_clean_binance_symbol(sym) for sym in symbols]
+
+        for tf in ordered_tfs:
+            limit = TIMEFRAME_LIMITS.get(tf, 100)
+            for clean_sym in clean_syms:
                 tasks.append(
                     fetch_klines_for_symbol_tf(
                         session=session,

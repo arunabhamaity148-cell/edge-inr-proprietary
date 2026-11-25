@@ -53,8 +53,9 @@ from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.execution.cost_model import CostModeler, compute_hybrid_atr_hurdle
-from edge.features.indicators import realized_volatility, robust_zscore
-from edge.features.regime import RegimeState
+from edge.features.indicators import atr, ema, realized_volatility, robust_zscore, rsi, rvol
+from edge.features.main import _format_indicator_precision
+from edge.features.regime import RegimeClassifier, RegimeState
 from edge.features.sniper_edges import (
     calculate_i9_fragility,
     calculate_i12_composite_confidence,
@@ -195,10 +196,10 @@ class StrategistService:
                     return feat
                 logger.debug(f"[STRATEGIST] Feature expired for ({v}, {s}, {tf}): age={now-ts:.1f}s > {max_age}s")
 
-        # 3. Fallback to sym cache if within max_age
+        # 3. Fallback to sym cache ONLY when timeframe matches (avoid 1m masquerading as 15m/1h/4h)
         if norm in self._latest_features_by_sym:
             ts, feat = self._latest_features_by_sym[norm]
-            if now - ts <= max_age:
+            if feat.timeframe == timeframe and (now - ts <= max_age):
                 return feat
 
         return None
@@ -407,6 +408,100 @@ class StrategistService:
                 logger.debug(f"[STRATEGIST] USDTINR FX polling exception (using fallback): {e}")
             await asyncio.sleep(60.0)
 
+    def _warmup_intraday_scanners(self, bar: Bar, norm_sym: str) -> None:
+        """Silently warm up S5 (VWAP) & S6 (ORB) stateful accumulators on historical 15m bars."""
+        ring_1h = self._get_bar_ring(f"{norm_sym}:1h")
+        tail_1h = ring_1h.tail(ring_1h.n)
+        adx_1h = (
+            compute_adx_pure(tail_1h[:, 2].tolist(), tail_1h[:, 3].tolist(), tail_1h[:, 4].tolist(), 14)
+            if len(tail_1h) >= 29
+            else 20.0
+        )
+        feat_bar = self.get_features(norm_sym, timeframe="15m", venue=bar.venue)
+        atr_15_val = feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0
+        self.s5_scanner.on_bar_15m(
+            pair=bar.symbol,
+            bar=bar,
+            adx_1h=adx_1h,
+            atr_15=atr_15_val if atr_15_val > 0 else None,
+            risk_cfg=self.config.risk,
+        )
+        norm_key = bar.symbol.upper().replace("/", "").replace(":", "_").replace("-", "_")
+        eff_atr_15 = atr_15_val if atr_15_val > 0 else self.s5_scanner._get_state(norm_key).atr_15
+        if eff_atr_15 > 0:
+            feat_4h = self.get_features(norm_sym, timeframe="4h", venue=bar.venue)
+            slope_4h = (
+                ((feat_4h.ema_50 - feat_4h.ema_200) / feat_4h.ema_200)
+                if (feat_4h and feat_4h.ema_200 > 0)
+                else 0.0
+            )
+            self.s6_scanner.on_bar_15m(
+                pair=bar.symbol,
+                bar=bar,
+                atr_15=eff_atr_15,
+                slope_4h=slope_4h,
+                risk_cfg=self.config.risk,
+            )
+
+    def _seed_feature_from_ring(self, bar: Bar, norm_sym: str) -> None:
+        """Seed missing FeatureEvent from replayed ring so Strategist does not drop early bars on Core NATS race."""
+        key = (bar.venue.lower(), norm_sym, bar.timeframe)
+        if key in self._latest_features:
+            return
+        ring = self._get_bar_ring(f"{norm_sym}:{bar.timeframe}")
+        tail = ring.tail(ring.n)
+        if len(tail) < 2:
+            return
+        highs = tail[:, 2]
+        lows = tail[:, 3]
+        closes = tail[:, 4]
+        volumes = tail[:, 5]
+
+        atr_series = atr(highs, lows, closes, 14)
+        atr_val = float(atr_series[-1]) if len(atr_series) > 0 else (bar.close * 0.015)
+        rvol_val = float(rvol(volumes, 20))
+        rsi_series = rsi(closes, 14)
+        rsi_val = float(rsi_series[-1]) if len(rsi_series) > 0 else 50.0
+        ema50_series = ema(closes, 50)
+        ema50_val = float(ema50_series[-1]) if len(ema50_series) > 0 else bar.close
+        ema200_series = ema(closes, 200)
+        ema200_val = float(ema200_series[-1]) if len(ema200_series) > 0 else ema50_val
+
+        feat_4h = self.get_features(norm_sym, timeframe="4h", venue=bar.venue) if bar.timeframe != "4h" else None
+        if bar.timeframe == "4h":
+            rvol_hist = np.array([rvol_val], dtype=np.float32)
+            reg = RegimeClassifier.classify(closes, rvol_hist)
+            trend_state, vol_state = reg.trend, reg.vol
+        elif feat_4h is not None:
+            trend_state, vol_state = feat_4h.trend_state, feat_4h.vol_state
+        elif bar.timeframe == "1h":
+            rvol_hist = np.array([rvol_val], dtype=np.float32)
+            reg = RegimeClassifier.classify(closes, rvol_hist)
+            trend_state, vol_state = reg.trend, reg.vol
+        else:
+            trend_state = (
+                "CHOP" if ema50_val == ema200_val else ("TREND_UP" if ema50_val > ema200_val else "TREND_DOWN")
+            )
+            vol_state = "VOL_MED"
+
+        px_ref = bar.close if bar.close > 0 else 100.0
+        feat = FeatureEvent(
+            venue=bar.venue,
+            symbol=bar.symbol,
+            timeframe=bar.timeframe,
+            ts=int(time.time() * 1000),
+            close=bar.close,
+            atr_14=_format_indicator_precision(atr_val, px_ref),
+            rvol_20=round(rvol_val, 2),
+            rsi_14=round(rsi_val, 2),
+            ema_50=_format_indicator_precision(ema50_val, px_ref),
+            ema_200=_format_indicator_precision(ema200_val, px_ref),
+            trend_state=trend_state,
+            vol_state=vol_state,
+        )
+        now = time.time()
+        self._latest_features[key] = (now, feat)
+
     async def _process_bar(self, bar: Bar, silent_mode: bool = False) -> None:
         """Push closed bar into ring and evaluate S1-S4 scanners if not in silent mode."""
         norm = _norm_sym(bar.symbol, venue=bar.venue)
@@ -416,8 +511,10 @@ class StrategistService:
         if not ring.push_bar(bar):
             return
 
-        # Strict silent warm-up mode: zero scanner evaluation, zero candidate emissions
+        # Strict silent warm-up mode: update stateful S5/S6 accumulators without candidate emissions
         if silent_mode:
+            if bar.timeframe == "15m":
+                self._warmup_intraday_scanners(bar, norm)
             return
 
         # Evaluate strategies on 15m or 1h bar closures
@@ -465,9 +562,15 @@ class StrategistService:
                 force_fetch=force_fetch,
             )
 
-            # Replay backfilled bars chronologically into rings in strict silent mode
-            # Zero scanner evaluation, zero candidate emissions
-            for (_sym, _tf), bars in backfilled.items():
+            # Replay 4h -> 1h -> 15m -> 5m -> 1m chronologically in strict silent mode
+            tf_order = {"4h": 0, "1h": 1, "15m": 2, "5m": 3, "1m": 4}
+            sorted_keys = sorted(
+                backfilled.keys(),
+                key=lambda k: (tf_order.get(k[1], 99), k[0]),
+            )
+            for sym_tf in sorted_keys:
+                bars = backfilled[sym_tf]
+                last_bar: Bar | None = None
                 for bar in bars:
                     norm = _norm_sym(bar.symbol, venue=bar.venue)
                     seam_key = (bar.venue, norm, bar.timeframe)
@@ -476,6 +579,9 @@ class StrategistService:
                         bar.close_ts,
                     )
                     await self._process_bar(bar, silent_mode=True)
+                    last_bar = bar
+                if last_bar is not None:
+                    self._seed_feature_from_ring(last_bar, _norm_sym(last_bar.symbol, venue=last_bar.venue))
 
             # Drain seam buffer strictly for bars newer than last backfilled close_ts
             drained_count = 0

@@ -1265,7 +1265,7 @@ class TelegramBridge:
                             "SELECT ts, rule_id, severity, detail, blocked_sig, conf_final, veto_hash "
                             "FROM veto_log "
                             "WHERE rule_id != 'CLEARED' "
-                            "ORDER BY id DESC LIMIT 300"
+                            "ORDER BY id DESC LIMIT 1000"
                         )
                         recent_logs = [dict(r) for r in cur.fetchall()]
                 except Exception as e:
