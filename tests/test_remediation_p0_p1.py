@@ -215,10 +215,11 @@ async def test_task3_veto_context_real_data():
         is_futures=False,
     )
 
-    # 1. IST Dead Zone calculation
+    # 1. v1.1 IST Dead Zone calculation (02:30 - 06:30 IST)
     IST = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(IST)
-    expected_dead_zone = (now_ist.hour >= 23 or now_ist.hour < 4)
+    now_ist_min = now_ist.hour * 60 + now_ist.minute
+    expected_dead_zone = 150 <= now_ist_min < 390
 
     # Simulate tick and depth
     now = time.time()

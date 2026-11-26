@@ -94,6 +94,33 @@ class SentimentResult:
     polarity: float  # [-1.0, +1.0]
     asset: str
     is_structural_adverse: bool
+    scope: str = "CRYPTO_SYSTEMIC"
+
+
+GLOBAL_MACRO_REGEX: Final[re.Pattern] = re.compile(
+    r"\b(fomc|fed|powell|cpi|pce|nfp|nonfarm|payroll|inflation|recession|rate hike|rate cut|tariff|treasury|gdp|central bank|macro blackout)\b",
+    re.IGNORECASE,
+)
+
+GOLD_MACRO_REGEX: Final[re.Pattern] = re.compile(
+    r"\b(gold|xau|xauusdt|bullion|comex|lbma|precious metal|paxg|xaut)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_news_scope(text: str, asset: str, impact: str = "") -> str:
+    """Classify news headline into GLOBAL_MACRO | CRYPTO_SYSTEMIC | GOLD_MACRO | SINGLE_ASSET."""
+    asset_u = (asset or "GLOBAL").upper().strip()
+    imp_l = (impact or "").lower().strip()
+    if asset_u == "ALL":
+        return "GLOBAL_MACRO"
+    if asset_u == "XAU" or (asset_u in ("GLOBAL", "ALL") and GOLD_MACRO_REGEX.search(text)):
+        return "GOLD_MACRO" if (imp_l in ("macro_blackout", "macro_impact", "macro", "structural_adverse") or GLOBAL_MACRO_REGEX.search(text)) else "SINGLE_ASSET"
+    if imp_l in ("macro_blackout", "macro_impact", "macro") or GLOBAL_MACRO_REGEX.search(text):
+        return "GLOBAL_MACRO"
+    if asset_u in ("GLOBAL", "USDT", "USDC"):
+        return "CRYPTO_SYSTEMIC"
+    return "SINGLE_ASSET"
 
 
 class NewsLexer:
@@ -101,7 +128,7 @@ class NewsLexer:
 
     @classmethod
     def analyze(cls, headline: str) -> SentimentResult:
-        """Analyze raw headline text and return structured impact score."""
+        """Analyze raw headline text and return structured impact score and scope."""
         text = headline.strip()
 
         # Asset extraction
@@ -113,43 +140,53 @@ class NewsLexer:
 
         # Check critical structural adverse events
         if CRITICAL_ADVERSE_REGEX.search(text):
+            imp: ImpactType = "structural_adverse"
             return SentimentResult(
-                impact="structural_adverse",
+                impact=imp,
                 polarity=-0.90,
                 asset=detected_asset,
                 is_structural_adverse=True,
+                scope=classify_news_scope(text, detected_asset, imp),
             )
 
         # Check favorable headlines
         if BULLISH_KEYWORDS.search(text):
+            imp = "structural_favorable"
             return SentimentResult(
-                impact="structural_favorable",
+                impact=imp,
                 polarity=0.75,
                 asset=detected_asset,
                 is_structural_adverse=False,
+                scope=classify_news_scope(text, detected_asset, imp),
             )
 
         # General directional or noise
         if DIRECTIONAL_BULLISH_REGEX.search(text):
+            imp = "directional"
             return SentimentResult(
-                impact="directional",
+                impact=imp,
                 polarity=0.40,
                 asset=detected_asset,
                 is_structural_adverse=False,
+                scope=classify_news_scope(text, detected_asset, imp),
             )
         elif DIRECTIONAL_BEARISH_REGEX.search(text):
+            imp = "directional"
             return SentimentResult(
-                impact="directional",
+                impact=imp,
                 polarity=-0.40,
                 asset=detected_asset,
                 is_structural_adverse=False,
+                scope=classify_news_scope(text, detected_asset, imp),
             )
 
+        imp = "noise"
         return SentimentResult(
-            impact="noise",
+            impact=imp,
             polarity=0.0,
             asset=detected_asset,
             is_structural_adverse=False,
+            scope=classify_news_scope(text, detected_asset, imp),
         )
 
 

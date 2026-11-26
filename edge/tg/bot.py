@@ -191,12 +191,35 @@ def format_tracker_alert(event: TrackerEvent) -> str:
             f"• <b>Outcome:</b> Institutional gains secured. Remaining position running."
         )
     elif st in ("BE_HIT", "BREAKEVEN_HIT", "BE_MOVED", "BREAKEVEN_MOVED"):
-        body = (
-            f"🔒 <b>SL MOVED TO BREAKEVEN! (0.0R)</b>\n"
-            f"• <b>Execution:</b> Remaining position closed at Breakeven entry.\n"
-            f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
-            f"• <b>Outcome:</b> Capital protected! TP1 profits secured in green."
+        msg_lower = (event.message or "").lower()
+        sl_in_profit = (
+            event.entry_price > 0.0
+            and event.current_sl > 0.0
+            and (
+                (direction == "LONG" and event.current_sl > event.entry_price)
+                or (direction == "SHORT" and event.current_sl < event.entry_price)
+            )
         )
+        is_trailed_profit = (
+            (event.r_multiple > 0.0)
+            or sl_in_profit
+            or ("trailing" in msg_lower)
+            or ("profit locked" in msg_lower)
+        )
+        if is_trailed_profit:
+            body = (
+                f"🔒 <b>TRAILING SL HIT (Profit Locked)</b> · <code>{event.r_multiple:+.2f}R</code> · <code>{pnl_pct:+.2f}%</code>\n"
+                f"• <b>Execution:</b> Remaining position closed at trailed SL in profit.\n"
+                f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
+                f"• <b>Outcome:</b> Profit locked! Post-TP gains secured in green."
+            )
+        else:
+            body = (
+                "🔒 <b>SL MOVED TO BREAKEVEN! (0.0R)</b>\n"
+                "• <b>Execution:</b> Remaining position closed at Breakeven entry.\n"
+                f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
+                "• <b>Outcome:</b> Capital protected! TP1 profits secured in green."
+            )
     elif st in ("SL_HIT", "STOP_HIT", "STOP_LOSS_HIT"):
         body = (
             f"🛑 <b>STOP LOSS HIT (-1.0R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"

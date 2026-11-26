@@ -1285,15 +1285,17 @@ def test_coindcx_futures_migration_and_fee_epsilon():
 
 
 def test_s1_basis_snap_coindcx_usdt_futures():
-    """Verify S1 Basis-Snap evaluates Binance vs CoinDCX USDT-M Futures without Spot INR distortion."""
+    """Verify S1 Basis-Snap evaluates Binance vs CoinDCX USDT-M Futures using v1.1 1m OU fit."""
+    import math
+
     import numpy as np
 
     from edge.features.regime import RegimeState
     from edge.strategies.s1_basis import BasisSnapScanner
 
     regime_up = RegimeState("TREND_UP", "VOL_LOW", 95000.0, 94000.0, 0.001, 0.4)
-    # CoinDCX Futures at 93,500 USDT vs Binance Futures at 96,000 USDT (discount ~ -2.6%)
-    premium_history = np.array([-0.005, -0.001, 0.002, 0.004, -0.002], dtype=np.float32)
+    b_vals = [12.0 * math.sin(k * 0.35) + 3.0 * math.cos(k * 0.7) for k in range(60)]
+    premium_history = np.array([math.exp(x / 10000.0) - 1.0 for x in b_vals], dtype=np.float64)
 
     cand = BasisSnapScanner.evaluate(
         pair="B-BTC_USDT",

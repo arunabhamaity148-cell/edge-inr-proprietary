@@ -1,74 +1,131 @@
-"""EDGE/INR Strategy 2: SWEEP-FAIL.
+"""EDGE/INR Strategy 2: SWEEP-FAIL (v1.1 Sweep + Reclaim + Absorption + Delta/OI)."""
 
-Blueprint §2:
-- Hypothesis: Failed sweep of liquidity pool + displacement candle leaving Fair Value Gap (FVG).
-- Retest entry on 50% of FVG.
-- Decays in 1-6h, highly suitable for manual Telegram notification (A1).
-"""
+from __future__ import annotations
 
+import math
 import time
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
 from edge.bus.schemas import Candidate, SubScores
-from edge.features.indicators import atr, rvol
+from edge.execution.cost_model import evaluate_b0_cost_gate, get_tier_sl_floor_dist
+from edge.features.indicators import atr
 from edge.features.regime import RegimeState
-from edge.strategies.confluence import CoreAnchoredConfluence, EWMAStandardizer, clip_z
+from edge.features.sniper_edges import MicrostructureSnapshot, compute_absorption_ratio, compute_bar_delta
+from edge.strategies.confluence import (
+    CoreAnchoredConfluence,
+    clip_z,
+    compute_adx_pure,
+    compute_candle_geometry,
+    detect_sweep_reclaim,
+)
 
 
 class SweepFailScanner:
-    """Scans for liquidity grab sweeps followed by displacement and FVG retests (15m + MTF)."""
+    """v1.1 Sweep + Reclaim scanner (15m trigger + 1H ADX_1h < 34)."""
 
     STRAT_ID = "S2-SWEEP"
-    VERSION = "3.2"
+    VERSION = "4.0"
     MAX_HOLD_H = 36
-    TTL_S = 300  # 15m strategy horizon
+    TTL_S = 300
     _CONFLUENCE = CoreAnchoredConfluence(anchor_t1_z=1.2, anchor_t2_z=1.0)
 
     @classmethod
     def evaluate(
         cls,
         pair: str,
-        highs_15m: np.ndarray,
-        lows_15m: np.ndarray,
-        opens_15m: np.ndarray,
-        closes_15m: np.ndarray,
-        volumes_15m: np.ndarray,
-        regime: RegimeState,
+        highs_15m: np.ndarray | Sequence[float],
+        lows_15m: np.ndarray | Sequence[float],
+        opens_15m: np.ndarray | Sequence[float],
+        closes_15m: np.ndarray | Sequence[float],
+        volumes_15m: np.ndarray | Sequence[float],
+        regime: RegimeState | None = None,
         funding_z: float = 0.0,
         regime_1h: RegimeState | None = None,
         confluence_cfg: Any = None,
+        *,
+        taker_buy_vols_15m: np.ndarray | Sequence[float] | None = None,
+        micro_snapshot: MicrostructureSnapshot | None = None,
+        absorption_ratio: float | None = None,
+        dr: float | None = None,
+        z_cvd_div: float | None = None,
+        doi_15m: float | None = None,
+        oi_valid: bool | None = None,
+        adx_1h: float | None = None,
+        highs_1h: np.ndarray | Sequence[float] | None = None,
+        lows_1h: np.ndarray | Sequence[float] | None = None,
+        closes_1h: np.ndarray | Sequence[float] | None = None,
+        risk_cfg: Any = None,
+        now_ms: int | None = None,
     ) -> Candidate | None:
-        """Scan 15m candles for sweep rejection and displacement FVG using Soft-Confluence."""
-        if len(closes_15m) < 30:
+        """Evaluate v1.1 S2-SWEEP trigger with Sweep_d(t), A_t >= 2.0, body_ratio <= 0.45, ADX_1h < 34."""
+        n = min(len(highs_15m), len(lows_15m), len(opens_15m), len(closes_15m), len(volumes_15m))
+        if n < 22:
             return None
 
-        atr_series = atr(highs_15m, lows_15m, closes_15m, 14)
-        atr_curr = float(atr_series[-1]) if len(atr_series) > 0 else 0.0
-        if atr_curr <= 0.0:
+        h_arr = np.asarray(highs_15m, dtype=np.float64)
+        l_arr = np.asarray(lows_15m, dtype=np.float64)
+        c_arr = np.asarray(closes_15m, dtype=np.float64)
+        atr_series = atr(h_arr, l_arr, c_arr, 14)
+        atr15 = float(atr_series[-1]) if len(atr_series) > 0 else 0.0
+        if not math.isfinite(atr15) or atr15 <= 0.0:
             return None
 
-        sweep_h, sweep_l = float(highs_15m[-2]), float(lows_15m[-2])
-        sweep_o, sweep_c = float(opens_15m[-2]), float(closes_15m[-2])
-        sweep_range = sweep_h - sweep_l
-        if sweep_range <= 0.0:
+        # Resolve 1H ADX < 34 gate (fail-closed if non-finite)
+        eff_adx_1h = adx_1h
+        if eff_adx_1h is None and highs_1h is not None and lows_1h is not None and closes_1h is not None:
+            eff_adx_1h = compute_adx_pure(highs_1h, lows_1h, closes_1h, 14)
+        if eff_adx_1h is None or not math.isfinite(eff_adx_1h) or eff_adx_1h >= 34.0:
             return None
 
-        sweep_body = abs(sweep_c - sweep_o)
-        body_range_ratio = sweep_body / sweep_range
+        o_t = float(opens_15m[-1])
+        h_t = float(highs_15m[-1])
+        l_t = float(lows_15m[-1])
+        c_t = float(closes_15m[-1])
+        v_t = float(volumes_15m[-1])
+        if not all(math.isfinite(x) for x in (o_t, h_t, l_t, c_t, v_t)) or c_t <= 0.0:
+            return None
 
-        disp_o, disp_c = float(opens_15m[-1]), float(closes_15m[-1])
-        disp_body = abs(disp_c - disp_o)
-        rvol_val = rvol(volumes_15m, 20)
-        ewma_win = int(getattr(confluence_cfg, "ewma_window", 100) or 100)
-        z_vol = EWMAStandardizer.zscore_latest(
-            [float(v) for v in volumes_15m[:-1]],
-            float(volumes_15m[-1]),
-            window=ewma_win,
-            sigma_min=1.0,
-        )
+        _, body_ratio, _, _ = compute_candle_geometry(o_t, h_t, l_t, c_t)
+        if body_ratio > 0.45:
+            return None
 
+        # Resolve v1.1 microstructure metrics
+        if dr is not None:
+            eff_dr = float(dr)
+        elif micro_snapshot is not None:
+            eff_dr = micro_snapshot.dr
+        elif taker_buy_vols_15m is not None and len(taker_buy_vols_15m) == n:
+            _, eff_dr = compute_bar_delta(float(taker_buy_vols_15m[-1]), v_t)
+        else:
+            return None
+
+        if absorption_ratio is not None:
+            eff_at = float(absorption_ratio)
+        elif micro_snapshot is not None:
+            eff_at = micro_snapshot.absorption_ratio
+        elif taker_buy_vols_15m is not None and len(taker_buy_vols_15m) == n:
+            win = volumes_15m[max(0, n - 49) : n - 1]
+            v_base = float(np.mean(win)) if len(win) > 0 else v_t
+            b_delta, _ = compute_bar_delta(float(taker_buy_vols_15m[-1]), v_t)
+            eff_at = compute_absorption_ratio(b_delta, v_base, c_t, o_t, atr15)
+        else:
+            return None
+
+        eff_z_div = float(z_cvd_div) if z_cvd_div is not None else (micro_snapshot.z_cvd_div if micro_snapshot else 0.0)
+        eff_doi_15m = float(doi_15m) if doi_15m is not None else (micro_snapshot.doi_15m if micro_snapshot else 0.0)
+        eff_oi_valid = bool(oi_valid) if oi_valid is not None else (micro_snapshot.oi_valid if micro_snapshot else False)
+
+        if not all(math.isfinite(x) for x in (eff_at, eff_dr, eff_z_div, eff_doi_15m)):
+            return None
+        if eff_at < 2.00:
+            return None
+        if eff_oi_valid and eff_doi_15m > -0.0020:
+            return None
+
+        reg = regime if regime is not None else RegimeState("CHOP", "VOL_MED", c_t, c_t, 0.0, 0.5)
         scorer = cls._CONFLUENCE
         if confluence_cfg is not None:
             scorer = CoreAnchoredConfluence(
@@ -78,134 +135,79 @@ class SweepFailScanner:
                 logistic_mid=float(getattr(confluence_cfg, "logistic_mid", 0.35) or 0.35),
             )
 
-        now_ms = int(time.time() * 1000)
-        norm_pair = pair.replace("/", "").replace(":", "_")
-        struct_trend = regime_1h.trend if regime_1h is not None else regime.trend
+        rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
+        floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
 
-        # BULLISH SWEEP (Sweep of equal lows / prior support)
-        prior_pool_low = float(np.min(lows_15m[-20:-2]))
-        if sweep_l < prior_pool_low and sweep_c > prior_pool_low and disp_c > sweep_h and regime.trend != "TREND_DOWN":
-            fvg_size = disp_c - sweep_h
-            if fvg_size >= 0.20 * atr_curr and disp_body >= 0.85 * atr_curr:
-                z_core = disp_body / atr_curr
-                z_wick = clip_z((0.50 - body_range_ratio) * 4.0)
-                z_fvg = clip_z((fvg_size / atr_curr) * 2.0)
-                z_mtf = 1.5 if (regime.trend == "TREND_UP" or struct_trend == "TREND_UP") else 0.4
-                z_fund = clip_z(-funding_z * 0.5)  # Contrarian/neutral funding helps
-                passed, conf_raw, tier = scorer.evaluate(
-                    z_core=z_core,
-                    weighted_features=[
-                        (0.35, clip_z(z_core)),
-                        (0.20, max(z_vol, clip_z(rvol_val - 1.0))),
-                        (0.15, z_wick),
-                        (0.15, z_fvg),
-                        (0.15, (z_mtf + z_fund) * 0.5),
-                    ],
-                )
-                if passed:
-                    entry_target = sweep_h + (0.5 * fvg_size)
-                    sl = max(sweep_l - (0.25 * atr_curr), entry_target * (1.0 - 0.018))
-                    r_dist = entry_target - sl
-                    tp1 = entry_target + (1.5 * r_dist)
-                    tp2 = entry_target + (3.0 * r_dist)
-                    return Candidate(
-                        sig_id=f"S2-LONG-{norm_pair}-{now_ms}",
-                        ts=now_ms,
-                        venue="coindcx",
-                        pair=pair,
-                        dir="LONG",
-                        strat=cls.STRAT_ID,
-                        ver=cls.VERSION,
-                        entry_lo=float(entry_target * 0.999),
-                        entry_hi=float(entry_target * 1.001),
-                        sl=float(sl),
-                        tp=[float(tp1), float(tp2), 0.0],
-                        tp_pct=[0.50, 0.30, 0.20],
-                        risk_pct=0.005,
-                        notional_inr=5000.0,
-                        conf_raw=conf_raw,
-                        sub_scores=SubScores(
-                            setup=0.92,
-                            align=0.90 if regime.trend == "TREND_UP" else 0.75,
-                            regime=0.88,
-                            rail=0.86,
-                            news=0.97,
-                        ),
-                        ttl_s=cls.TTL_S,
-                        max_hold_h=cls.MAX_HOLD_H,
-                        reason=(
-                            f"15m sweep of lows failed (RVOL={rvol_val:.1f}) + displacement "
-                            f"FVG {fvg_size/atr_curr:.2f} ATR"
-                        ),
-                        inval=[f"1H close < {sl * 0.995:.4f}", "funding_z > 3.0 same dir"],
-                        feature_vector=[rvol_val, body_range_ratio, fvg_size, atr_curr],
-                        tier=tier,
-                        is_futures=True,
-                        atr_15=float(atr_curr),
-                        max_chase_px=float(entry_target + 0.25 * atr_curr),
-                    )
+        for d in (1, -1):
+            swept, wick_extreme = detect_sweep_reclaim(d, opens_15m, highs_15m, lows_15m, closes_15m, atr15)
+            if not swept:
+                continue
+            if not ((d * eff_dr >= -0.05) or (-d * eff_z_div >= 1.35)):
+                continue
 
-        # BEARISH SWEEP (Sweep of equal highs / prior resistance)
-        prior_pool_high = float(np.max(highs_15m[-20:-2]))
-        if sweep_h > prior_pool_high and sweep_c < prior_pool_high and disp_c < sweep_l and regime.trend != "TREND_UP":
-            fvg_size = sweep_l - disp_c
-            if fvg_size >= 0.20 * atr_curr and disp_body >= 0.85 * atr_curr:
-                z_core = disp_body / atr_curr
-                z_wick = clip_z((0.50 - body_range_ratio) * 4.0)
-                z_fvg = clip_z((fvg_size / atr_curr) * 2.0)
-                z_mtf = 1.5 if (regime.trend == "TREND_DOWN" or struct_trend == "TREND_DOWN") else 0.4
-                z_fund = clip_z(funding_z * 0.5)
-                passed, conf_raw, tier = scorer.evaluate(
-                    z_core=z_core,
-                    weighted_features=[
-                        (0.35, clip_z(z_core)),
-                        (0.20, max(z_vol, clip_z(rvol_val - 1.0))),
-                        (0.15, z_wick),
-                        (0.15, z_fvg),
-                        (0.15, (z_mtf + z_fund) * 0.5),
-                    ],
-                )
-                if passed:
-                    entry_target = sweep_l - (0.5 * fvg_size)
-                    sl = min(sweep_h + (0.25 * atr_curr), entry_target * (1.0 + 0.018))
-                    r_dist = sl - entry_target
-                    tp1 = entry_target - (1.5 * r_dist)
-                    tp2 = entry_target - (3.0 * r_dist)
-                    return Candidate(
-                        sig_id=f"S2-SHORT-{norm_pair}-{now_ms}",
-                        ts=now_ms,
-                        venue="coindcx",
-                        pair=pair,
-                        dir="SHORT",
-                        strat=cls.STRAT_ID,
-                        ver=cls.VERSION,
-                        entry_lo=float(entry_target * 0.999),
-                        entry_hi=float(entry_target * 1.001),
-                        sl=float(sl),
-                        tp=[float(tp1), float(tp2), 0.0],
-                        tp_pct=[0.50, 0.30, 0.20],
-                        risk_pct=0.005,
-                        notional_inr=5000.0,
-                        conf_raw=conf_raw,
-                        sub_scores=SubScores(
-                            setup=0.92,
-                            align=0.90 if regime.trend == "TREND_DOWN" else 0.75,
-                            regime=0.88,
-                            rail=0.86,
-                            news=0.97,
-                        ),
-                        ttl_s=cls.TTL_S,
-                        max_hold_h=cls.MAX_HOLD_H,
-                        reason=(
-                            f"15m sweep of highs failed (RVOL={rvol_val:.1f}) + displacement "
-                            f"FVG {fvg_size/atr_curr:.2f} ATR"
-                        ),
-                        inval=[f"1H close > {sl * 1.005:.4f}", "funding_z < -3.0 same dir"],
-                        feature_vector=[rvol_val, body_range_ratio, fvg_size, atr_curr],
-                        tier=tier,
-                        is_futures=True,
-                        atr_15=float(atr_curr),
-                        max_chase_px=float(entry_target - 0.25 * atr_curr),
-                    )
+            direction = "LONG" if d == 1 else "SHORT"
+            tier_floor_dist = get_tier_sl_floor_dist(pair, c_t, tier_sl_floor_bps=floor_map)
+            raw_stop_dist = abs(wick_extreme - c_t) + (0.25 * atr15)
+            sl_dist = max(tier_floor_dist, raw_stop_dist)
+            sl = c_t - (d * sl_dist)
+
+            b0 = evaluate_b0_cost_gate(pair, c_t, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
+            if not b0.passed:
+                continue
+
+            tp1 = c_t + d * (1.5 * sl_dist)
+            tp2 = c_t + d * (3.0 * sl_dist)
+
+            z_core = max(1.0, eff_at / 1.5)
+            z_abs = clip_z(eff_at - 1.0)
+            z_flow = clip_z(max(d * eff_dr * 2.5, -d * eff_z_div * 0.7))
+            z_adx = clip_z((34.0 - eff_adx_1h) / 6.0)
+            passed, conf_raw, tier = scorer.evaluate(
+                z_core=z_core,
+                weighted_features=[(0.40, z_abs), (0.35, z_flow), (0.25, z_adx)],
+            )
+            if not passed:
+                continue
+
+            ts_now = now_ms if now_ms is not None else int(time.time() * 1000)
+            norm_pair = pair.replace("/", "").replace(":", "_").replace("-", "_")
+            max_chase = c_t + (d * 0.25 * atr15)
+            return Candidate(
+                sig_id=f"S2-{direction}-{norm_pair}-{ts_now}",
+                ts=ts_now,
+                venue="coindcx",
+                pair=pair,
+                dir=direction,
+                strat=cls.STRAT_ID,
+                ver=cls.VERSION,
+                entry_lo=float(c_t * 0.999),
+                entry_hi=float(c_t * 1.001),
+                sl=float(sl),
+                tp=[float(tp1), float(tp2), 0.0],
+                tp_pct=[0.50, 0.50, 0.0],
+                risk_pct=float(getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005),
+                notional_inr=5000.0,
+                conf_raw=conf_raw,
+                sub_scores=SubScores(
+                    setup=min(1.0, round(0.75 + 0.08 * eff_at, 3)),
+                    align=0.90 if ((d == 1 and reg.trend == "TREND_UP") or (d == -1 and reg.trend == "TREND_DOWN")) else 0.78,
+                    regime=min(1.0, round(0.80 + (34.0 - eff_adx_1h) / 100.0, 3)),
+                    rail=0.88,
+                    news=0.96,
+                ),
+                ttl_s=cls.TTL_S,
+                max_hold_h=cls.MAX_HOLD_H,
+                reason=(
+                    f"S2 Sweep+Reclaim {direction}: A_t={eff_at:.2f}, dr={eff_dr:+.2f}, "
+                    f"Z_div={eff_z_div:+.2f}, ADX_1h={eff_adx_1h:.1f}"
+                ),
+                inval=[f"15m close beyond {sl:.4f}"],
+                feature_vector=[eff_at, eff_dr, eff_z_div, eff_doi_15m, eff_adx_1h, atr15],
+                tier=tier,
+                is_futures=True,
+                atr_15=float(atr15),
+                max_chase_px=float(max_chase),
+            )
 
         return None

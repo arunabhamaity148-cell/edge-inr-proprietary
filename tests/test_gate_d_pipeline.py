@@ -12,6 +12,7 @@ R33–R45, P0-12, P0-16, P0-17, P1-18…P1-22, P1-25, P2-05…P2-17, P2-26, P2-2
   partial exits, funding accrual, Indian VDA tax & TDS receivable, Deflated Sharpe Ratio).
 """
 
+import math
 import time
 
 import numpy as np
@@ -84,8 +85,9 @@ def test_s1_warmup_guard_and_no_synthetic_history():
     )
     assert cand_none is None
 
-    # 3. Sufficient history (>= 5) fires properly
-    valid_history = np.array([-0.005, -0.001, 0.001, 0.002, -0.002], dtype=np.float32)
+    # 3. Valid OU mean-reverting 1m log-basis history (>= 12 bars, beta < 0, 120s <= t_half <= 1800s)
+    b_vals = [12.0 * math.sin(k * 0.35) + 3.0 * math.cos(k * 0.7) for k in range(60)]
+    valid_history = np.array([math.exp(x / 10000.0) - 1.0 for x in b_vals], dtype=np.float64)
     cand_valid = BasisSnapScanner.evaluate(
         pair="B-BTC_USDT",
         coindcx_mid=95200.0,
@@ -175,29 +177,23 @@ def test_dimensionless_cascade_intensity():
 # =====================================================================
 
 def test_s2_sweep_bearish_branch():
-    """Verify S2 Sweep-Fail generates symmetric SHORT candidate on resistance sweep failure (P1-18)."""
-    # 35 candles: ATR ~ 200
-    highs = np.full(35, 95000.0)
-    lows = np.full(35, 94800.0)
-    opens = np.full(35, 94900.0)
-    closes = np.full(35, 94950.0)
+    """Verify S2 Sweep-Fail generates symmetric SHORT candidate under v1.1 Sweep_d + absorption + ADX < 34."""
+    # 35 candles: ATR15 ~ 600
+    highs = np.full(35, 95300.0)
+    lows = np.full(35, 94700.0)
+    opens = np.full(35, 95000.0)
+    closes = np.full(35, 95050.0)
     volumes = np.full(35, 100.0)
 
-    # Prior pool high = 95500
-    highs[15] = 95500.0
+    # Prior H20 = 95500
+    highs[18] = 95500.0
 
-    # Candle [-2]: Sweep candle pierces 95500 up to 95600, closes back down at 95200 (rejection)
-    highs[-2] = 95600.0
-    lows[-2] = 94800.0
-    opens[-2] = 95100.0
-    closes[-2] = 95200.0
-    volumes[-2] = 250.0  # RVOL > 1.5
-
-    # Candle [-1]: Displacement down (strong red body closing below sweep candle low)
-    opens[-1] = 95100.0
-    closes[-1] = 94400.0
-    highs[-1] = 95150.0
-    lows[-1] = 94350.0
+    # Candle [-1]: Sweep_d(-1) on bar t: high 96050 (overshoot +0.92*ATR15), close 95250 (< H20 - 0.05*ATR15),
+    # upper_wick / range = 650/950 = 0.68 >= 0.45, body_ratio = 150/950 = 0.16 <= 0.45
+    opens[-1] = 95400.0
+    closes[-1] = 95250.0
+    highs[-1] = 96050.0
+    lows[-1] = 95100.0
     volumes[-1] = 300.0
 
     regime = RegimeState("TREND_DOWN", "VOL_MED", 94500.0, 94500.0, -0.01, 0.5)
@@ -211,6 +207,12 @@ def test_s2_sweep_bearish_branch():
         volumes_15m=volumes,
         regime=regime,
         funding_z=0.0,
+        absorption_ratio=2.40,
+        dr=-0.40,
+        z_cvd_div=1.80,
+        doi_15m=-0.0030,
+        oi_valid=True,
+        adx_1h=24.0,
     )
 
     assert cand is not None
@@ -221,7 +223,7 @@ def test_s2_sweep_bearish_branch():
 
 
 def test_s3_coil_breakdown_and_compression_filter():
-    """Verify S3 Coil-Release has symmetric SHORT breakdown and enforces BB compression (P1-18, P1-19)."""
+    """Verify S3 Coil-Release has symmetric SHORT breakdown and enforces BBW/KCW compression."""
     # 1. Uncompressed market (wide bandwidth) must be rejected
     highs_wide = np.array([100.0 + (i % 2) * 20.0 for i in range(55)], dtype=np.float64)
     lows_wide = highs_wide - 15.0
@@ -232,38 +234,40 @@ def test_s3_coil_breakdown_and_compression_filter():
 
     cand_uncompressed = CoilReleaseScanner.evaluate(
         pair="B-BTC_USDT",
-        highs_1h=highs_wide,
-        lows_1h=lows_wide,
-        opens_1h=opens_wide,
-        closes_1h=closes_wide,
-        volumes_1h=volumes,
+        highs_15m=highs_wide,
+        lows_15m=lows_wide,
+        opens_15m=opens_wide,
+        closes_15m=closes_wide,
+        volumes_15m=volumes,
+        taker_buy_vols_15m=np.full(55, 10.0),
         regime=regime,
         funding_rate=0.0,
     )
     assert cand_uncompressed is None
 
-    # 2. Tight compression followed by breakdown below coil low triggers SHORT
-    # 54 bars of tight coil with small bar range (highs ~ 100.8, lows ~ 99.2)
-    highs_tight = np.array([100.0 + np.sin(i) * 0.8 for i in range(55)], dtype=np.float64)
-    lows_tight = np.array([100.0 + np.sin(i) * 0.8 - 0.4 for i in range(55)], dtype=np.float64)
-    opens_tight = np.array([100.0 + np.sin(i) * 0.8 - 0.2 for i in range(55)], dtype=np.float64)
-    closes_tight = np.array([100.0 + np.sin(i) * 0.8 - 0.1 for i in range(55)], dtype=np.float64)
+    # 2. Tight BBW/KCW compression followed by breakdown below coil low triggers SHORT
+    highs_tight = np.array([100.5 + np.sin(i) * 0.18 for i in range(55)], dtype=np.float64)
+    lows_tight = np.array([99.5 + np.sin(i) * 0.18 for i in range(55)], dtype=np.float64)
+    opens_tight = np.array([100.0 + np.sin(i) * 0.18 - 0.05 for i in range(55)], dtype=np.float64)
+    closes_tight = np.array([100.0 + np.sin(i) * 0.18 for i in range(55)], dtype=np.float64)
     volumes_tight = np.full(55, 100.0)
+    taker_buys_tight = np.full(55, 50.0)
 
-    # Bar [-1]: Directional breakdown downward
     opens_tight[-1] = 99.0
     closes_tight[-1] = 97.0
     highs_tight[-1] = 99.1
     lows_tight[-1] = 96.9
-    volumes_tight[-1] = 250.0  # RVOL > 1.8
+    volumes_tight[-1] = 250.0
+    taker_buys_tight[-1] = 40.0
 
     cand_short = CoilReleaseScanner.evaluate(
         pair="B-BTC_USDT",
-        highs_1h=highs_tight,
-        lows_1h=lows_tight,
-        opens_1h=opens_tight,
-        closes_1h=closes_tight,
-        volumes_1h=volumes_tight,
+        highs_15m=highs_tight,
+        lows_15m=lows_tight,
+        opens_15m=opens_tight,
+        closes_15m=closes_tight,
+        volumes_15m=volumes_tight,
+        taker_buy_vols_15m=taker_buys_tight,
         regime=regime,
         funding_rate=0.0,
     )
@@ -275,37 +279,52 @@ def test_s3_coil_breakdown_and_compression_filter():
 
 
 def test_s4_positioning_fade_long_sweep_reclaim():
-    """Verify S4 long-fade tests for low-sweep reclaim, not high-sweep failure (P1-22)."""
-    # 30 bars of 1h data
-    highs = np.full(30, 95000.0)
+    """Verify S4 long-fade tests v1.1 Schmitt trigger + Sweep_d(+1) reclaim + squeeze guard."""
+    highs = np.full(30, 93800.0)
     lows = np.full(30, 93000.0)
-    closes = np.full(30, 94000.0)
+    opens = np.full(30, 93350.0)
+    closes = np.full(30, 93400.0)
+    vols = np.full(30, 100.0)
 
-    # Prior 20-bar low = 92000
-    lows[12] = 92000.0
+    # Prior 20-bar low L20 = 92400
+    lows[12] = 92400.0
 
-    # Candle [-2]: Pierced prior low down to 91500, then closed back above 92000 at 92500 (low sweep reclaim)
-    lows[-2] = 91500.0
-    closes[-2] = 92500.0
+    # Candle [-1]: Sweep_d(+1) on bar t: low 91700 (undershoot 700 = 0.88*ATR15), close 92600 (> 92400 + 0.05*ATR15),
+    # lower_wick / range = (92500 - 91700)/1000 = 0.80 >= 0.45
+    opens[-1] = 92500.0
+    closes[-1] = 92600.0
+    highs[-1] = 92700.0
+    lows[-1] = 91700.0
 
     regime = RegimeState("CHOP", "VOL_LOW", 93000.0, 93000.0, 0.0, 0.4)
+    mid_cycle_ms = 1_752_552_000_000  # 2025-07-15 04:00:00 UTC (outside 8h +/-30m settlement)
 
-    # Crowded shorts: funding_z <= -2.0, OI rising >= 5%
     cand_long = PositioningFadeScanner.evaluate(
         pair="B-BTC_USDT",
-        current_px=93000.0,
+        current_px=92600.0,
         funding_z=-2.5,
-        delta_oi_4h_pct=0.08,
-        highs_1h=highs,
-        lows_1h=lows,
-        closes_1h=closes,
+        delta_oi_4h_pct=-0.03,
+        highs_15m=highs,
+        lows_15m=lows,
+        opens_15m=opens,
+        closes_15m=closes,
+        volumes_15m=vols,
         regime=regime,
+        absorption_ratio=2.40,
+        dr=-0.02,
+        z_cvd_div=-1.80,
+        doi_15m=-0.0030,
+        doi_45m=-0.0040,
+        oi_valid=True,
+        er_16=0.20,
+        ts_ms=mid_cycle_ms,
+        schmitt_registry={},
     )
 
     assert cand_long is not None
     assert cand_long.strat == "S4-POSN"
     assert cand_long.dir == "LONG"
-    assert "low sweep reclaim" in cand_long.reason
+    assert "LONG" in cand_long.reason
 
 
 # =====================================================================

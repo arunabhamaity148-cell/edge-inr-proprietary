@@ -44,27 +44,192 @@ class FuturesEVResult:
 
 
 DEFAULT_TIER_FLOORS_BPS: dict[str, float] = {
-    "BTC": 65.0,
-    "XAU": 65.0,
-    "ETH": 75.0,
+    "BTC": 60.0,
+    "XAU": 25.0,
+    "ETH": 60.0,
     "BNB": 75.0,
-    "SOL": 100.0,
-    "XRP": 100.0,
-    "DOGE": 100.0,
-    "LTC": 100.0,
-    "BCH": 100.0,
-    "AVAX": 100.0,
-    "NEAR": 100.0,
-    "LINK": 120.0,
-    "ADA": 120.0,
-    "UNI": 120.0,
-    "AAVE": 120.0,
-    "T1_ALT": 100.0,
-    "T2_ALT": 120.0,
+    "SOL": 75.0,
+    "XRP": 75.0,
+    "DOGE": 75.0,
+    "LTC": 75.0,
+    "BCH": 75.0,
+    "AVAX": 75.0,
+    "NEAR": 75.0,
+    "LINK": 85.0,
+    "ADA": 85.0,
+    "UNI": 85.0,
+    "AAVE": 85.0,
+    "T1_ALT": 75.0,
+    "T2_ALT": 85.0,
 }
 
-_T1_ALTS: frozenset[str] = frozenset({"SOL", "XRP", "DOGE", "LTC", "BCH", "AVAX", "NEAR"})
-_T2_ALTS: frozenset[str] = frozenset({"LINK", "ADA", "UNI", "AAVE"})
+V11_TIER_SL_FLOORS_BPS: dict[str, float] = {
+    "T1": 60.0,
+    "T2": 75.0,
+    "T3": 85.0,
+    "T4_GOLD": 25.0,
+}
+
+V11_RT_COST_BPS: dict[str, float] = {
+    "T1": 11.3,
+    "T2": 13.3,
+    "T3": 15.3,
+    "T4_GOLD": 4.9,
+}
+
+_TIER_T1_COINS: frozenset[str] = frozenset({"BTC", "ETH"})
+_TIER_T2_COINS: frozenset[str] = frozenset({"SOL", "XRP", "DOGE", "BNB", "LTC", "BCH", "AVAX", "NEAR"})
+_TIER_T3_COINS: frozenset[str] = frozenset({"LINK", "ADA", "UNI", "AAVE"})
+_TIER_T4_COINS: frozenset[str] = frozenset({"XAU"})
+
+_T1_ALTS: frozenset[str] = _TIER_T2_COINS
+_T2_ALTS: frozenset[str] = _TIER_T3_COINS
+
+
+def extract_base_coin(symbol: str) -> str:
+    """Normalize any venue pair symbol into canonical base asset ('BTC', 'XAU', etc.)."""
+    raw = (symbol or "").upper().strip()
+    if raw.startswith(("B-", "B_")):
+        raw = raw[2:]
+    if ":" in raw:
+        raw = raw.split(":", 1)[0]
+    for sep in ("/", "-", "_"):
+        if sep in raw:
+            raw = raw.split(sep, 1)[0]
+    for quote in ("USDT", "INR", "USD"):
+        if raw.endswith(quote) and len(raw) > len(quote):
+            raw = raw[: -len(quote)]
+            break
+    return raw
+
+
+def resolve_symbol_tier(symbol: str) -> str:
+    """Map symbol to Indian Futures cost tier: T1, T2, T3, or T4_GOLD."""
+    coin = extract_base_coin(symbol)
+    if coin in _TIER_T1_COINS:
+        return "T1"
+    if coin in _TIER_T4_COINS:
+        return "T4_GOLD"
+    if coin in _TIER_T2_COINS:
+        return "T2"
+    return "T3"
+
+
+def get_tier_sl_floor_bps(
+    symbol: str,
+    tier_sl_floor_bps: dict[str, float] | None = None,
+) -> float:
+    """Return institutional SL floor in bps for symbol (T1=60, T2=75, T3=85, T4_GOLD=25)."""
+    tier = resolve_symbol_tier(symbol)
+    src = tier_sl_floor_bps if tier_sl_floor_bps else V11_TIER_SL_FLOORS_BPS
+    val = float(src.get(tier, V11_TIER_SL_FLOORS_BPS.get(tier, 85.0)))
+    return val if math.isfinite(val) and val > 0.0 else 85.0
+
+
+def get_tier_sl_floor_dist(
+    symbol: str,
+    entry_px: float,
+    tier_sl_floor_bps: dict[str, float] | None = None,
+) -> float:
+    """Convert tier SL floor bps into absolute price distance at entry_px."""
+    if not math.isfinite(entry_px) or entry_px <= 0.0:
+        return 0.0
+    bps = get_tier_sl_floor_bps(symbol, tier_sl_floor_bps=tier_sl_floor_bps)
+    return entry_px * (bps / 10000.0)
+
+
+def get_rt_cost_bps(
+    symbol: str,
+    rt_cost_bps: dict[str, float] | None = None,
+) -> float:
+    """Return default Indian futures round-trip cost in bps for symbol."""
+    tier = resolve_symbol_tier(symbol)
+    src = rt_cost_bps if rt_cost_bps else V11_RT_COST_BPS
+    val = float(src.get(tier, V11_RT_COST_BPS.get(tier, 15.3)))
+    return val if math.isfinite(val) and val >= 0.0 else 15.3
+
+
+@dataclass(frozen=True)
+class B0CostGateResult:
+    """Result of Hard Cost Gate B0: reject if c_R = RT_cost_bps / SL_bps > 0.15."""
+
+    passed: bool
+    tier: str
+    rt_cost_bps: float
+    sl_bps: float
+    c_r: float
+    max_c_r: float
+    rejection_reason: str = ""
+
+
+def evaluate_b0_cost_gate(
+    symbol: str,
+    entry_px: float,
+    sl_px: float,
+    *,
+    max_cost_ratio: float = 0.15,
+    rt_cost_bps_map: dict[str, float] | None = None,
+) -> B0CostGateResult:
+    """Evaluate Hard Cost Gate B0 (c_R = RT_cost_bps / SL_bps <= 0.15)."""
+    tier = resolve_symbol_tier(symbol)
+    rt_bps = get_rt_cost_bps(symbol, rt_cost_bps=rt_cost_bps_map)
+    if (
+        not (math.isfinite(entry_px) and math.isfinite(sl_px) and math.isfinite(max_cost_ratio))
+        or entry_px <= 0.0
+        or sl_px <= 0.0
+        or max_cost_ratio <= 0.0
+    ):
+        return B0CostGateResult(
+            passed=False,
+            tier=tier,
+            rt_cost_bps=rt_bps,
+            sl_bps=0.0,
+            c_r=1.0,
+            max_c_r=max_cost_ratio,
+            rejection_reason="B0_INVALID_PRICE_OR_RATIO",
+        )
+    sl_bps = (abs(entry_px - sl_px) / entry_px) * 10000.0
+    if not math.isfinite(sl_bps) or sl_bps <= 0.0:
+        return B0CostGateResult(
+            passed=False,
+            tier=tier,
+            rt_cost_bps=rt_bps,
+            sl_bps=0.0,
+            c_r=1.0,
+            max_c_r=max_cost_ratio,
+            rejection_reason="B0_ZERO_SL_DISTANCE",
+        )
+    c_r = rt_bps / sl_bps
+    if not math.isfinite(c_r) or c_r > max_cost_ratio + 1e-12:
+        return B0CostGateResult(
+            passed=False,
+            tier=tier,
+            rt_cost_bps=rt_bps,
+            sl_bps=round(sl_bps, 2),
+            c_r=round(c_r, 4) if math.isfinite(c_r) else 999.0,
+            max_c_r=max_cost_ratio,
+            rejection_reason=f"B0_COST_RATIO_EXCEEDED: c_R={c_r:.3f} > {max_cost_ratio:.2f}",
+        )
+    return B0CostGateResult(
+        passed=True,
+        tier=tier,
+        rt_cost_bps=rt_bps,
+        sl_bps=round(sl_bps, 2),
+        c_r=round(c_r, 4),
+        max_c_r=max_cost_ratio,
+    )
+
+
+def check_tp2_feasibility(
+    sl_dist: float,
+    atr_1h: float,
+    tp2_r_mult: float = 3.0,
+    max_atr_1h_mult: float = 2.2,
+) -> bool:
+    """TP2 Feasibility Gate (S3/S6 breakouts): skip if 3.0 * SL_dist > 2.2 * ATR_1h."""
+    if not (math.isfinite(sl_dist) and math.isfinite(atr_1h)) or sl_dist <= 0.0 or atr_1h <= 0.0:
+        return False
+    return (tp2_r_mult * sl_dist) <= (max_atr_1h_mult * atr_1h) + 1e-12
 
 
 def resolve_tier_floor_pct(

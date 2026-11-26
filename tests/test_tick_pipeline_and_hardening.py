@@ -59,9 +59,9 @@ async def test_binance_aggtrade_subscription_and_envelope_parsing() -> None:
     feed = BinanceFeed(symbols=["BTCUSDT", "ETHUSDT"], on_tick_cb=on_tick)
     pub_url = feed.build_public_stream_url()
     assert "btcusdt@depth20@500ms" in pub_url
-    assert "btcusdt@aggTrade" in pub_url
+    assert "btcusdt@aggTrade" not in pub_url
     assert "ethusdt@depth20@500ms" in pub_url
-    assert "ethusdt@aggTrade" in pub_url
+    assert "ethusdt@aggTrade" not in pub_url
 
     # Combined stream envelope with m=True (buyer is maker -> sell) and seconds timestamp
     combined_frame = json.dumps({

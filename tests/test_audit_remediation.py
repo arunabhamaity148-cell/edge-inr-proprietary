@@ -1111,28 +1111,31 @@ def test_p1_7_s3_coil_release_thresholds():
 
     regime = RegimeState(trend="CHOP", vol="VOL_MED", ema50=100.0, ema200=100.0, slope=0.0, rvol_percentile=0.5)
 
-    # 54 bars of tight coil with small bar range (highs ~ 100.8, lows ~ 99.2)
-    highs_tight = np.array([100.0 + np.sin(i) * 0.8 for i in range(55)], dtype=np.float64)
-    lows_tight = np.array([100.0 + np.sin(i) * 0.8 - 0.4 for i in range(55)], dtype=np.float64)
-    opens_tight = np.array([100.0 + np.sin(i) * 0.8 - 0.2 for i in range(55)], dtype=np.float64)
-    closes_tight = np.array([100.0 + np.sin(i) * 0.8 - 0.1 for i in range(55)], dtype=np.float64)
+    # 54 bars of tight BBW/KCW coil (bar range ~ 1.0 => KCW ~ 0.030, tight close std => BBW ~ 0.006 => ratio ~ 0.20 < 1.0)
+    highs_tight = np.array([100.5 + np.sin(i) * 0.18 for i in range(55)], dtype=np.float64)
+    lows_tight = np.array([99.5 + np.sin(i) * 0.18 for i in range(55)], dtype=np.float64)
+    opens_tight = np.array([100.0 + np.sin(i) * 0.18 - 0.05 for i in range(55)], dtype=np.float64)
+    closes_tight = np.array([100.0 + np.sin(i) * 0.18 for i in range(55)], dtype=np.float64)
     volumes_tight = np.full(55, 100.0)
+    taker_buys_tight = np.full(55, 50.0)
 
-    # Bar [-1]: Directional breakdown downward
+    # Bar [-1]: Directional breakdown downward clearing body >= 0.55, opp_wick <= 0.25, RVOL >= 1.8, dr <= -0.25
     opens_tight[-1] = 99.0
     closes_tight[-1] = 97.0
     highs_tight[-1] = 99.1
     lows_tight[-1] = 96.9
-    volumes_tight[-1] = 250.0  # RVOL > 1.8
+    volumes_tight[-1] = 250.0
+    taker_buys_tight[-1] = 40.0
 
-    # Funding rate at 0.0002 (0.02% per 8h, within the new 0.0003 band)
+    # Funding rate at 0.0002 (0.02% per 8h)
     cand = CoilReleaseScanner.evaluate(
         pair="B-BTC_USDT",
-        highs_1h=highs_tight,
-        lows_1h=lows_tight,
-        opens_1h=opens_tight,
-        closes_1h=closes_tight,
-        volumes_1h=volumes_tight,
+        highs_15m=highs_tight,
+        lows_15m=lows_tight,
+        opens_15m=opens_tight,
+        closes_15m=closes_tight,
+        volumes_15m=volumes_tight,
+        taker_buy_vols_15m=taker_buys_tight,
         regime=regime,
         funding_rate=0.0002,
     )

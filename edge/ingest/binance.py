@@ -106,11 +106,8 @@ class BinanceFeed:
         self._depth_stale_until.clear()
 
     def build_public_stream_url(self) -> str:
-        """Streams for /public: depth20@500ms and aggTrade for each symbol."""
-        streams: list[str] = []
-        for sym in self.symbols:
-            streams.append(f"{sym}@depth20@500ms")
-            streams.append(f"{sym}@aggTrade")
+        """Streams for /public: depth20@500ms only (zero-CPU v1.1 eliminates @aggTrade)."""
+        streams: list[str] = [f"{sym}@depth20@500ms" for sym in self.symbols]
         return f"{self.BASE_PUBLIC_WS_URL}?streams={'/'.join(streams)}"
 
     def build_market_stream_url(self) -> str:

@@ -217,8 +217,14 @@ class TradeStateMachine:
                     )
 
             elif cur_st == TradeState.TP1_HIT.value:
-                # Current SL is at Breakeven + epsilon
+                # Current SL is at Breakeven or trailed in profit (+epsilon / +0.15R)
                 if current_price <= current_sl:
+                    in_profit = current_sl > entry_price
+                    msg = (
+                        f"🔒 TRAILING SL HIT (Profit Locked) at {format_price(current_sl)}. Remainder closed in profit."
+                        if in_profit
+                        else "🔒 SL MOVED TO BREAKEVEN. Remainder closed at profit. Capital protected."
+                    )
                     return TransitionResult(
                         transitioned=True,
                         prev_state=cur_st,
@@ -226,7 +232,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=0.0,
-                        alert_message="🔒 SL MOVED TO BREAKEVEN. Remainder closed at profit. Capital protected.",
+                        alert_message=msg,
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
@@ -257,7 +263,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=r_mult,
-                        alert_message=f"🔒 Trailing Stop Triggered at {format_price(current_price)}. Trade fully closed.",
+                        alert_message=f"🔒 TRAILING SL HIT (Profit Locked +{r_mult:.2f}R) at {format_price(current_price)}. Trade fully closed.",
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
@@ -300,8 +306,14 @@ class TradeStateMachine:
                     )
 
             elif cur_st == TradeState.TP1_HIT.value:
-                # Current SL is at Breakeven - epsilon
+                # Current SL is at Breakeven - epsilon or trailed in profit
                 if current_price >= current_sl:
+                    in_profit = 0.0 < current_sl < entry_price
+                    msg = (
+                        f"🔒 TRAILING SL HIT (Profit Locked) at {format_price(current_sl)}. Short remainder closed in profit."
+                        if in_profit
+                        else "🔒 SL MOVED TO BREAKEVEN. Short remainder closed at profit. Capital protected."
+                    )
                     return TransitionResult(
                         transitioned=True,
                         prev_state=cur_st,
@@ -309,7 +321,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=0.0,
-                        alert_message="🔒 SL MOVED TO BREAKEVEN. Short remainder closed at profit. Capital protected.",
+                        alert_message=msg,
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )
@@ -340,7 +352,7 @@ class TradeStateMachine:
                         current_price=current_price,
                         new_sl=current_sl,
                         r_multiple=r_mult,
-                        alert_message=f"🔒 Trailing Stop Triggered at {format_price(current_price)}. Trade fully closed.",
+                        alert_message=f"🔒 TRAILING SL HIT (Profit Locked +{r_mult:.2f}R) at {format_price(current_price)}. Trade fully closed.",
                         is_terminal=True,
                         reduce_only_action="REDUCE_ONLY_MARKET_EXIT",
                     )

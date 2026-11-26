@@ -201,3 +201,93 @@ def compute_adx_pure(
     for dx in dx_vals[period:]:
         adx = ((adx * (period - 1)) + dx) / period
     return round(adx, 2)
+
+
+def compute_candle_geometry(
+    open_px: float,
+    high_px: float,
+    low_px: float,
+    close_px: float,
+) -> tuple[float, float, float, float]:
+    """Return (bar_range, body_ratio, upper_wick_ratio, lower_wick_ratio)."""
+    vals = (open_px, high_px, low_px, close_px)
+    if not all(math.isfinite(v) for v in vals) or high_px < low_px:
+        return 0.0, 0.0, 0.0, 0.0
+    bar_range = max(high_px - low_px, 1e-9)
+    body = abs(close_px - open_px)
+    upper_wick = max(0.0, high_px - max(open_px, close_px))
+    lower_wick = max(0.0, min(open_px, close_px) - low_px)
+    return (
+        bar_range,
+        body / bar_range,
+        upper_wick / bar_range,
+        lower_wick / bar_range,
+    )
+
+
+def detect_sweep_reclaim(
+    direction: int | str,
+    opens: Sequence[float],
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    atr15: float,
+    lookback: int = 20,
+) -> tuple[bool, float]:
+    """Shared v1.1 Sweep + Reclaim (Sweep_d): return (detected, wick_extreme).
+
+    Short (d=-1): 0.10*ATR15 <= H_t - H20 <= 1.0*ATR15 AND C_t < H20 - 0.05*ATR15
+                  AND upper_wick / max(H_t - L_t, 1e-9) >= 0.45.
+    Long  (d=+1): symmetric mirror around L20 = min(L[t-20..t-1]).
+    """
+    if isinstance(direction, str):
+        d = 1 if direction.upper() == "LONG" else (-1 if direction.upper() == "SHORT" else 0)
+    else:
+        d = 1 if direction > 0 else (-1 if direction < 0 else 0)
+    if d == 0 or not math.isfinite(atr15) or atr15 <= 0.0:
+        return False, 0.0
+
+    n = min(len(opens), len(highs), len(lows), len(closes))
+    if n < lookback + 1 or lookback < 1:
+        return False, 0.0
+
+    ref_start = n - lookback - 1
+    ref_end = n - 1
+    h_ref: list[float] = []
+    l_ref: list[float] = []
+    for i in range(ref_start, ref_end):
+        hv = float(highs[i])
+        lv = float(lows[i])
+        if not (math.isfinite(hv) and math.isfinite(lv)):
+            return False, 0.0
+        h_ref.append(hv)
+        l_ref.append(lv)
+
+    o_t = float(opens[-1])
+    h_t = float(highs[-1])
+    l_t = float(lows[-1])
+    c_t = float(closes[-1])
+    if not all(math.isfinite(x) for x in (o_t, h_t, l_t, c_t)) or h_t < l_t:
+        return False, 0.0
+
+    _, _, upper_wick_ratio, lower_wick_ratio = compute_candle_geometry(o_t, h_t, l_t, c_t)
+    tol = 1e-9 * atr15
+
+    if d == -1:
+        h20 = max(h_ref)
+        overshoot = h_t - h20
+        ok = (
+            (0.10 * atr15 - tol) <= overshoot <= (1.0 * atr15 + tol)
+            and c_t < (h20 - 0.05 * atr15)
+            and upper_wick_ratio >= (0.45 - 1e-9)
+        )
+        return ok, h_t
+
+    l20 = min(l_ref)
+    undershoot = l20 - l_t
+    ok = (
+        (0.10 * atr15 - tol) <= undershoot <= (1.0 * atr15 + tol)
+        and c_t > (l20 + 0.05 * atr15)
+        and lower_wick_ratio >= (0.45 - 1e-9)
+    )
+    return ok, l_t

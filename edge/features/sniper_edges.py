@@ -26,6 +26,10 @@ from __future__ import annotations
 
 import logging
 import math
+from array import array
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger("edge.features.sniper_edges")
@@ -572,3 +576,409 @@ def evaluate_i14_adl_tilt(
     preferred_side = "SHORT" if funding_ann > 0.05 else ("LONG" if funding_ann < -0.05 else "NEUTRAL")
     capped_notional = current_notional * 0.50 if adl_top_band else current_notional
     return round(capped_notional, 2), preferred_side
+
+
+# =====================================================================
+# v1.1 Institutional O(1)-Memory Microstructure Primitives
+# =====================================================================
+
+_ALPHA_HL48: float = 1.0 - math.exp(-math.log(2.0) / 48.0)
+_ALPHA_EWMA48: float = 2.0 / 49.0
+_RVOL_TOD_ALPHA: float = 0.08
+_TOD_BUCKETS: int = 96
+_OI_RING_SIZE: int = 64
+
+
+def utc_quarter_hour_bucket(ts_val: int | float) -> int:
+    """Map epoch timestamp (seconds or ms) into UTC 15m bucket [0, 95]."""
+    if not math.isfinite(float(ts_val)) or ts_val <= 0:
+        return 0
+    ts_s = float(ts_val) / 1000.0 if ts_val > 1e11 else float(ts_val)
+    dt = datetime.fromtimestamp(ts_s, tz=UTC)
+    return max(0, min(_TOD_BUCKETS - 1, (dt.hour * 60 + dt.minute) // 15))
+
+
+def compute_bar_delta(taker_buy_vol: float, total_vol: float) -> tuple[float, float]:
+    """Compute Zero-CPU kline delta = 2*V - v and normalized ratio dr in [-1, +1]."""
+    if not (math.isfinite(taker_buy_vol) and math.isfinite(total_vol)) or total_vol <= 0.0:
+        return 0.0, 0.0
+    v_buy = min(max(0.0, taker_buy_vol), total_vol)
+    bar_delta = 2.0 * v_buy - total_vol
+    dr = max(-1.0, min(1.0, bar_delta / max(total_vol, 1e-9)))
+    return bar_delta, dr
+
+
+def compute_absorption_ratio(
+    bar_delta: float,
+    v_tod_baseline: float,
+    close_px: float,
+    open_px: float,
+    atr15: float,
+) -> float:
+    """Compute v1.1 Absorption Ratio A_t with finite/zero-division guards."""
+    vals = (bar_delta, v_tod_baseline, close_px, open_px, atr15)
+    if not all(math.isfinite(x) for x in vals) or v_tod_baseline <= 0.0 or atr15 <= 0.0:
+        return 0.0
+    num = abs(bar_delta) / max(v_tod_baseline, 1e-9)
+    denom = max(abs(close_px - open_px) / max(atr15, 1e-9), 0.15)
+    res = num / denom
+    return res if math.isfinite(res) else 0.0
+
+
+def compute_kaufman_er(closes: Sequence[float] | Any, period: int = 16) -> float:
+    """Compute Kaufman Efficiency Ratio ER_period in [0.0, 1.0]."""
+    n = len(closes)
+    if n < period + 1 or period < 1:
+        return 0.0
+    start_idx = n - period - 1
+    c_start = float(closes[start_idx])
+    c_end = float(closes[-1])
+    if not (math.isfinite(c_start) and math.isfinite(c_end)):
+        return 0.0
+    path = 0.0
+    prev = c_start
+    for idx in range(start_idx + 1, n):
+        cur = float(closes[idx])
+        if not math.isfinite(cur):
+            return 0.0
+        path += abs(cur - prev)
+        prev = cur
+    er = abs(c_end - c_start) / max(path, 1e-9)
+    return max(0.0, min(1.0, er)) if math.isfinite(er) else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class MicrostructureSnapshot:
+    """O(1)-updated microstructure snapshot per closed 15m bar."""
+
+    bar_delta: float
+    dr: float
+    z_cvd_div: float
+    rvol_tod: float
+    v_tod_baseline: float
+    absorption_ratio: float
+    er_16: float
+    doi_15m: float
+    doi_45m: float
+    doi_z: float
+    oi_valid: bool
+
+
+class SymbolMicrostructureState:
+    """Strict O(1) memory per-symbol microstructure state using fixed array('d') buffers."""
+
+    __slots__ = (
+        "_bar_count",
+        "_close_count",
+        "_close_idx",
+        "_closes_17",
+        "_delta3_init",
+        "_delta3_mean",
+        "_delta3_var",
+        "_delta_idx",
+        "_deltas_3",
+        "_doi_init",
+        "_doi_var",
+        "_last_oi_coins",
+        "_last_oi_ts_s",
+        "_oi_15m_bars",
+        "_oi_15m_count",
+        "_oi_15m_idx",
+        "_oi_15m_ts",
+        "_oi_ring_ts",
+        "_oi_ring_val",
+        "_v_48_ewma",
+        "_v_tod",
+        "_v_tod_counts",
+        "last_snapshot",
+    )
+
+    def __init__(self) -> None:
+        self._v_tod: array[float] = array("d", [0.0] * _TOD_BUCKETS)
+        self._v_tod_counts: array[int] = array("I", [0] * _TOD_BUCKETS)
+        self._v_48_ewma: float = 0.0
+        self._bar_count: int = 0
+
+        self._closes_17: array[float] = array("d", [0.0] * 17)
+        self._close_idx: int = 0
+        self._close_count: int = 0
+
+        self._deltas_3: array[float] = array("d", [0.0] * 3)
+        self._delta_idx: int = 0
+        self._delta3_mean: float = 0.0
+        self._delta3_var: float = 0.0
+        self._delta3_init: bool = False
+
+        self._oi_ring_ts: array[float] = array("d", [0.0] * _OI_RING_SIZE)
+        self._oi_ring_val: array[float] = array("d", [0.0] * _OI_RING_SIZE)
+        self._oi_15m_bars: array[float] = array("d", [0.0] * 4)
+        self._oi_15m_ts: array[float] = array("d", [0.0] * 4)
+        self._oi_15m_idx: int = 0
+        self._oi_15m_count: int = 0
+        self._last_oi_ts_s: float = 0.0
+        self._last_oi_coins: float = 0.0
+        self._doi_var: float = 0.0
+        self._doi_init: bool = False
+
+        self.last_snapshot: MicrostructureSnapshot = MicrostructureSnapshot(
+            bar_delta=0.0,
+            dr=0.0,
+            z_cvd_div=0.0,
+            rvol_tod=1.0,
+            v_tod_baseline=0.0,
+            absorption_ratio=0.0,
+            er_16=0.0,
+            doi_15m=0.0,
+            doi_45m=0.0,
+            doi_z=0.0,
+            oi_valid=False,
+        )
+
+    @staticmethod
+    def _to_seconds(ts_val: int | float) -> float:
+        if not math.isfinite(float(ts_val)) or ts_val <= 0:
+            return 0.0
+        return float(ts_val) / 1000.0 if ts_val > 1e11 else float(ts_val)
+
+    def record_oi(self, ts_val: int | float, oi_coins: float, is_15m_close: bool = False) -> None:
+        """Record coin-denominated Open Interest snapshot into O(1) ring."""
+        ts_s = self._to_seconds(ts_val)
+        if ts_s <= 0.0 or not math.isfinite(oi_coins) or oi_coins <= 0.0:
+            return
+        slot = int(ts_s // 60.0) % _OI_RING_SIZE
+        self._oi_ring_ts[slot] = ts_s
+        self._oi_ring_val[slot] = float(oi_coins)
+        if ts_s >= self._last_oi_ts_s:
+            self._last_oi_ts_s = ts_s
+            self._last_oi_coins = float(oi_coins)
+        if is_15m_close:
+            self._oi_15m_ts[self._oi_15m_idx] = ts_s
+            self._oi_15m_bars[self._oi_15m_idx] = float(oi_coins)
+            self._oi_15m_idx = (self._oi_15m_idx + 1) % 4
+            self._oi_15m_count = min(4, self._oi_15m_count + 1)
+
+    def _lookup_oi_at(self, target_ts_s: float, max_tol_s: float = 240.0) -> float:
+        best_val = 0.0
+        best_err = max_tol_s + 1.0
+        for i in range(_OI_RING_SIZE):
+            ts_i = self._oi_ring_ts[i]
+            val_i = self._oi_ring_val[i]
+            if ts_i <= 0.0 or val_i <= 0.0:
+                continue
+            err = abs(ts_i - target_ts_s)
+            if err <= max_tol_s and err < best_err:
+                best_err = err
+                best_val = val_i
+        if best_val > 0.0:
+            return best_val
+        for j in range(4):
+            ts_j = self._oi_15m_ts[j]
+            val_j = self._oi_15m_bars[j]
+            if ts_j <= 0.0 or val_j <= 0.0:
+                continue
+            err = abs(ts_j - target_ts_s)
+            if err <= max_tol_s and err < best_err:
+                best_err = err
+                best_val = val_j
+        return best_val
+
+    def compute_oi_metrics(self, now_ts: int | float) -> tuple[float, float, float, bool]:
+        """Compute (dOI_15m, dOI_45m, dOI_z, oi_valid) in base coin units."""
+        now_s = self._to_seconds(now_ts)
+        if now_s <= 0.0 or self._last_oi_coins <= 0.0 or self._last_oi_ts_s <= 0.0:
+            return 0.0, 0.0, 0.0, False
+        age_s = now_s - self._last_oi_ts_s
+        if age_s > 90.0:
+            return 0.0, 0.0, 0.0, False
+
+        oi_15 = self._lookup_oi_at(now_s - 900.0)
+        oi_45 = self._lookup_oi_at(now_s - 2700.0)
+        doi_15m = ((self._last_oi_coins - oi_15) / oi_15) if oi_15 > 0.0 else 0.0
+        doi_45m = ((self._last_oi_coins - oi_45) / oi_45) if oi_45 > 0.0 else 0.0
+        if not math.isfinite(doi_15m):
+            doi_15m = 0.0
+        if not math.isfinite(doi_45m):
+            doi_45m = 0.0
+
+        sigma_doi = math.sqrt(max(self._doi_var, 1e-8)) if self._doi_init else max(abs(doi_15m), 0.005)
+        doi_z = doi_15m / max(sigma_doi, 1e-6) if oi_15 > 0.0 else 0.0
+        if oi_15 > 0.0 and doi_15m != 0.0:
+            if not self._doi_init:
+                self._doi_var = max(doi_15m * doi_15m, 1e-8)
+                self._doi_init = True
+            else:
+                self._doi_var = (1.0 - _ALPHA_HL48) * self._doi_var + _ALPHA_HL48 * (doi_15m * doi_15m)
+        return doi_15m, doi_45m, doi_z if math.isfinite(doi_z) else 0.0, True
+
+    def on_bar_15m(
+        self,
+        *,
+        open_ts: int | float,
+        open_px: float,
+        close_px: float,
+        volume: float,
+        taker_buy_vol: float,
+        atr15: float,
+        oi_coins: float | None = None,
+        oi_ts: int | float | None = None,
+        now_ts: int | float | None = None,
+    ) -> MicrostructureSnapshot:
+        """Update O(1) state on closed 15m bar and return MicrostructureSnapshot."""
+        if not (
+            math.isfinite(open_px)
+            and math.isfinite(close_px)
+            and math.isfinite(volume)
+            and math.isfinite(taker_buy_vol)
+            and close_px > 0.0
+            and open_px > 0.0
+            and volume >= 0.0
+        ):
+            return self.last_snapshot
+
+        atr_safe = atr15 if math.isfinite(atr15) and atr15 > 0.0 else 0.0
+        bar_delta, dr = compute_bar_delta(taker_buy_vol, volume)
+
+        # 96-bucket Time-of-Day RVOL with 48-bar EWMA cold-start fallback
+        bucket = utc_quarter_hour_bucket(open_ts)
+        b_cnt = self._v_tod_counts[bucket]
+        if b_cnt >= 3 and self._v_tod[bucket] > 0.0:
+            v_baseline = self._v_tod[bucket]
+        elif self._bar_count > 0 and self._v_48_ewma > 0.0:
+            v_baseline = self._v_48_ewma
+        else:
+            v_baseline = volume
+
+        rvol_tod = (volume / max(v_baseline, 1e-9)) if v_baseline > 0.0 else 1.0
+        if not math.isfinite(rvol_tod):
+            rvol_tod = 1.0
+
+        absorption = compute_absorption_ratio(bar_delta, v_baseline, close_px, open_px, atr_safe)
+
+        # Update volume baselines AFTER computing RVOL_tod and A_t to avoid self-dilution
+        if b_cnt == 0:
+            self._v_tod[bucket] = volume
+        else:
+            self._v_tod[bucket] = (1.0 - _RVOL_TOD_ALPHA) * self._v_tod[bucket] + _RVOL_TOD_ALPHA * volume
+        self._v_tod_counts[bucket] = b_cnt + 1
+
+        if self._bar_count == 0:
+            self._v_48_ewma = volume
+        else:
+            self._v_48_ewma = (1.0 - _ALPHA_EWMA48) * self._v_48_ewma + _ALPHA_EWMA48 * volume
+        self._bar_count += 1
+
+        # Circular buffer of 17 closes -> ER_16 and P_t - P_{t-3}
+        self._closes_17[self._close_idx] = close_px
+        self._close_idx = (self._close_idx + 1) % 17
+        self._close_count = min(17, self._close_count + 1)
+
+        er_16 = 0.0
+        if self._close_count >= 17:
+            oldest_pos = self._close_idx
+            c_old = self._closes_17[oldest_pos]
+            path = 0.0
+            prev = c_old
+            for k in range(1, 17):
+                cur = self._closes_17[(oldest_pos + k) % 17]
+                path += abs(cur - prev)
+                prev = cur
+            er_16 = max(0.0, min(1.0, abs(close_px - c_old) / max(path, 1e-9)))
+
+        # Circular buffer of 3 bar_deltas -> Z_cvd_div
+        self._deltas_3[self._delta_idx] = bar_delta
+        self._delta_idx = (self._delta_idx + 1) % 3
+        delta_3 = self._deltas_3[0] + self._deltas_3[1] + self._deltas_3[2]
+
+        z_cvd_div = 0.0
+        if self._close_count >= 4 and atr_safe > 0.0:
+            p_t_minus_3 = self._closes_17[(self._close_idx - 4) % 17]
+            if p_t_minus_3 > 0.0:
+                sigma_3 = math.sqrt(max(self._delta3_var, 1e-9)) if self._delta3_init else max(abs(delta_3), 1e-9)
+                z_cvd_div = ((close_px - p_t_minus_3) / max(atr_safe, 1e-9)) - (delta_3 / max(sigma_3, 1e-9))
+                if not math.isfinite(z_cvd_div):
+                    z_cvd_div = 0.0
+            if not self._delta3_init:
+                self._delta3_mean = delta_3
+                self._delta3_var = max(delta_3 * delta_3, 1e-9)
+                self._delta3_init = True
+            else:
+                diff = delta_3 - self._delta3_mean
+                self._delta3_mean = (1.0 - _ALPHA_HL48) * self._delta3_mean + _ALPHA_HL48 * delta_3
+                self._delta3_var = (1.0 - _ALPHA_HL48) * self._delta3_var + _ALPHA_HL48 * (diff * diff)
+
+        # Coin-denominated OI update & staleness check (> 90s stale -> oi_valid = False)
+        bar_close_s = self._to_seconds(open_ts) + 900.0
+        eval_ts = now_ts if now_ts is not None else bar_close_s
+        if oi_coins is not None and oi_coins > 0.0:
+            rec_ts = oi_ts if oi_ts is not None else eval_ts
+            self.record_oi(rec_ts, oi_coins, is_15m_close=True)
+        doi_15m, doi_45m, doi_z, oi_valid = self.compute_oi_metrics(eval_ts)
+
+        snap = MicrostructureSnapshot(
+            bar_delta=bar_delta,
+            dr=dr,
+            z_cvd_div=z_cvd_div,
+            rvol_tod=rvol_tod,
+            v_tod_baseline=v_baseline,
+            absorption_ratio=absorption,
+            er_16=er_16,
+            doi_15m=doi_15m,
+            doi_45m=doi_45m,
+            doi_z=doi_z,
+            oi_valid=oi_valid,
+        )
+        self.last_snapshot = snap
+        return snap
+
+
+class MicrostructureTracker:
+    """Multi-symbol registry of O(1) SymbolMicrostructureState instances."""
+
+    __slots__ = ("_states",)
+
+    def __init__(self) -> None:
+        self._states: dict[str, SymbolMicrostructureState] = {}
+
+    @staticmethod
+    def _norm(symbol: str) -> str:
+        s = (symbol or "").upper().strip()
+        if s.startswith(("B-", "B_")):
+            s = s[2:]
+        if ":" in s:
+            s = s.split(":", 1)[0]
+        return s.replace("/", "").replace("-", "").replace("_", "")
+
+    def get_state(self, symbol: str) -> SymbolMicrostructureState:
+        key = self._norm(symbol)
+        if key not in self._states:
+            self._states[key] = SymbolMicrostructureState()
+        return self._states[key]
+
+    def record_oi(self, symbol: str, ts_val: int | float, oi_coins: float) -> None:
+        self.get_state(symbol).record_oi(ts_val, oi_coins, is_15m_close=False)
+
+    def on_bar_15m(
+        self,
+        symbol: str,
+        *,
+        open_ts: int | float,
+        open_px: float,
+        close_px: float,
+        volume: float,
+        taker_buy_vol: float,
+        atr15: float,
+        oi_coins: float | None = None,
+        oi_ts: int | float | None = None,
+        now_ts: int | float | None = None,
+    ) -> MicrostructureSnapshot:
+        return self.get_state(symbol).on_bar_15m(
+            open_ts=open_ts,
+            open_px=open_px,
+            close_px=close_px,
+            volume=volume,
+            taker_buy_vol=taker_buy_vol,
+            atr15=atr15,
+            oi_coins=oi_coins,
+            oi_ts=oi_ts,
+            now_ts=now_ts,
+        )

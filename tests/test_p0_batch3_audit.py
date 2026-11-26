@@ -183,9 +183,9 @@ def test_p0_7_fail_closed_nan_guards_and_s6_zero_taker_vol():
     )
     assert ev_nan.approved is False
 
-    # S6 ORB: taker_buy_vol == 0.0 produces neutral or_imb=0.0 (not -1.0!) and never triggers bogus SHORT
+    # S6 ORB: taker_buy_vol == 0.0 produces neutral flow and never triggers bogus SHORT
     scanner = S6ORBScanner()
-    london_open = 1763625600000  # 08:00 UTC
+    london_open = 1763622000000  # 07:00 UTC (v1.1 London session)
     for i in range(2):
         scanner.on_bar_15m(
             pair="DOGEUSDT",
@@ -207,7 +207,7 @@ def test_p0_7_fail_closed_nan_guards_and_s6_zero_taker_vol():
             slope_4h=-0.01,
         )
     st = scanner._get_state("DOGEUSDT", "LONDON", venue="binance")
-    assert st.or_imb_num == 0.0
+    assert st.or_bars == 2
     breakout_short = scanner.on_bar_15m(
         pair="DOGEUSDT",
         bar=Bar(

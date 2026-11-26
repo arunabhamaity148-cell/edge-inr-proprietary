@@ -10,18 +10,20 @@ Blueprint §3.3:
 import asyncio
 import hashlib
 import logging
+import math
 import re
 import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
 
 from edge.bus.schemas import NewsEvent
 from edge.common.errors import fail_closed
-from edge.news.lexer import NewsLexer
+from edge.news.lexer import NewsLexer, classify_news_scope
 
 logger = logging.getLogger("edge.news.harvester")
 
@@ -103,6 +105,7 @@ class NewsHarvester:
             ttl_min=ttl_min,
             title=title,
             raw=title,
+            scope=sentiment.scope,
         )
 
         if self.on_event_cb:
@@ -156,6 +159,7 @@ class NewsHarvester:
                         ttl_min=15,
                         title="EMERGENCY: News feed connection stale (>300s). All trading halted.",
                         raw="NEWS_STALENESS_TRIGGERED_VETO",
+                        scope="GLOBAL_MACRO",
                     )
                     if self.on_event_cb:
                         await self.on_event_cb(stale_event)
@@ -236,6 +240,126 @@ class NewsHarvester:
                                 self._last_successful_poll_ts = time.time()
                 except Exception as e:
                     logger.debug(f"[NEWS_HARVESTER] Feed fetch notice ({domain}): {e}")
+
+    def stop(self) -> None:
+        self._running = False
+
+
+# v1.1 News Scope (S0, Half-Life minutes) parameters
+NEWS_SCOPE_PARAMS: dict[str, tuple[float, float]] = {
+    "GLOBAL_MACRO": (1.00, 18.0),
+    "CRYPTO_SYSTEMIC": (0.95, 22.0),
+    "GOLD_MACRO": (0.90, 15.0),
+    "SINGLE_ASSET": (1.00, 18.0),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ActiveNewsEntry:
+    scope: str
+    asset: str
+    ts_s: float
+    s0: float
+    half_life_min: float
+
+
+def _extract_news_base(symbol_or_asset: str) -> str:
+    s = (symbol_or_asset or "").upper().strip()
+    if s.startswith(("B-", "B_")):
+        s = s[2:]
+    if ":" in s:
+        s = s.split(":", 1)[0]
+    for sep in ("/", "-", "_"):
+        if sep in s:
+            s = s.split(sep, 1)[0]
+    for quote in ("USDT", "INR", "USD"):
+        if s.endswith(quote) and len(s) > len(quote):
+            s = s[: -len(quote)]
+            break
+    return s
+
+
+class NewsIntensityTracker:
+    """O(1)-bounded v1.1 Asset-Scope & Exponential TTL Decay intensity tracker I_news(s, t)."""
+
+    __slots__ = ("_entries",)
+
+    def __init__(self, maxlen: int = 128) -> None:
+        self._entries: deque[_ActiveNewsEntry] = deque(maxlen=maxlen)
+
+    def record_event(self, event: NewsEvent, now_s: float | None = None) -> None:
+        """Record an adverse or macro NewsEvent with scope classification & exponential decay."""
+        imp = str(getattr(event, "impact", "") or "").lower()
+        pol = float(getattr(event, "pol", 0.0) or 0.0)
+        is_relevant = imp in ("structural_adverse", "macro_blackout", "macro_impact", "macro") or pol <= -0.60
+        if not is_relevant:
+            return
+        raw_ts = float(getattr(event, "ts", 0) or 0.0)
+        if raw_ts > 1e11:
+            ts_s = raw_ts / 1000.0
+        elif raw_ts > 0.0:
+            ts_s = raw_ts
+        else:
+            ts_s = now_s if now_s is not None else time.time()
+
+        asset_u = _extract_news_base(str(getattr(event, "asset", "GLOBAL") or "GLOBAL"))
+        raw_scope = str(getattr(event, "scope", "") or "").upper().strip()
+        if raw_scope not in NEWS_SCOPE_PARAMS:
+            raw_text = f"{getattr(event, 'title', '')} {getattr(event, 'raw', '')}"
+            raw_scope = classify_news_scope(raw_text, asset_u, imp)
+
+        s0, hl_min = NEWS_SCOPE_PARAMS.get(raw_scope, (1.00, 18.0))
+        self.record_scoped(scope=raw_scope, asset=asset_u, ts_s=ts_s, s0=s0, half_life_min=hl_min)
+
+    def record_scoped(
+        self,
+        *,
+        scope: str,
+        asset: str = "GLOBAL",
+        ts_s: float | None = None,
+        s0: float | None = None,
+        half_life_min: float | None = None,
+    ) -> None:
+        """Record a scoped news shock directly."""
+        sc = scope.upper().strip()
+        def_s0, def_hl = NEWS_SCOPE_PARAMS.get(sc, (1.00, 18.0))
+        eff_s0 = float(s0) if (s0 is not None and math.isfinite(s0)) else def_s0
+        eff_hl = float(half_life_min) if (half_life_min is not None and math.isfinite(half_life_min) and half_life_min > 0.0) else def_hl
+        eff_ts = float(ts_s) if (ts_s is not None and math.isfinite(ts_s) and ts_s > 0.0) else time.time()
+        self._entries.append(
+            _ActiveNewsEntry(
+                scope=sc,
+                asset=_extract_news_base(asset or "GLOBAL"),
+                ts_s=eff_ts,
+                s0=max(0.0, min(1.0, eff_s0)),
+                half_life_min=max(0.1, eff_hl),
+            )
+        )
+
+    def intensity(self, symbol: str, now_s: float | None = None) -> float:
+        """Compute I_news(s, t) = max(S0 * exp(-ln(2) * (t - t_e) / H)) in [0.0, 1.0]."""
+        if not self._entries:
+            return 0.0
+        t = float(now_s) if (now_s is not None and math.isfinite(now_s)) else time.time()
+        base = _extract_news_base(symbol)
+        is_gold = base == "XAU"
+        best = 0.0
+        for item in self._entries:
+            dt_min = max(0.0, (t - item.ts_s) / 60.0)
+            if item.scope == "GLOBAL_MACRO":
+                applies = True
+            elif item.scope == "CRYPTO_SYSTEMIC":
+                applies = not is_gold
+            elif item.scope == "GOLD_MACRO":
+                applies = is_gold
+            else:  # SINGLE_ASSET
+                applies = base == item.asset
+            if not applies:
+                continue
+            val = item.s0 * math.exp(-math.log(2.0) * dt_min / item.half_life_min)
+            if math.isfinite(val) and val > best:
+                best = val
+        return max(0.0, min(1.0, best))
 
     def stop(self) -> None:
         self._running = False

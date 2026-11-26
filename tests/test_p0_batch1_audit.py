@@ -101,7 +101,7 @@ def test_p0_1_s5_vwap_venue_isolation_and_duplicate_bar_idempotency():
 def test_p0_1_s6_orb_venue_isolation_and_duplicate_bar_idempotency():
     """S6ORBScanner isolates (venue, norm_key, session) and ignores duplicate timestamps."""
     scanner = S6ORBScanner()
-    london_open = 1763625600000  # 2025-11-20 08:00:00 UTC
+    london_open = 1763622000000  # 2025-11-20 07:00:00 UTC (v1.1 London open)
 
     b1 = _make_bar(
         venue="binance",

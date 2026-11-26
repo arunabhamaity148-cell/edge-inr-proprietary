@@ -111,6 +111,23 @@ class RiskLimitsConfig:
     )
     hurdle_fallback_pct: float = 0.010  # 100 bps fallback for unknown tier
     min_expected_move_pct: float = 0.015  # 1.5% legacy static fallback
+    tier_sl_floor_bps: dict[str, float] = field(
+        default_factory=lambda: {
+            "T1": 60.0,
+            "T2": 75.0,
+            "T3": 85.0,
+            "T4_GOLD": 25.0,
+        }
+    )
+    rt_cost_bps: dict[str, float] = field(
+        default_factory=lambda: {
+            "T1": 11.3,
+            "T2": 13.3,
+            "T3": 15.3,
+            "T4_GOLD": 4.9,
+        }
+    )
+    max_cost_ratio: float = 0.15  # Hard Cost Gate B0: reject if RT_cost_bps / SL_bps > 0.15
     max_adv_fraction: float = 0.05  # 5% of 20d median volume (Blueprint §4.1)
     adv_20d_inr: float = 500_000_000.0  # 50 Cr INR (~$5.5M USD) 20d median institutional volume
     default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
@@ -124,7 +141,7 @@ class VetoConfig:
     min_confidence_fire: float = 0.78  # T1 (1.00x base risk) firing threshold
     min_confidence_half_size: float = 0.70  # T2 (0.65x base risk) firing threshold
     min_confidence_watchlist: float = 0.65  # Watchlist/telemetry-only threshold
-    min_combined_multiplier: float = 0.25  # Reject micro-sized trades below 0.25x
+    min_combined_multiplier: float = 0.35  # Hard veto if M_total < 0.35 (v1.1)
     clock_skew_max_s: float = 1.5  # Skew threshold before G0 halt (Blueprint §1.5)
     feed_stale_max_s: float = 60.0  # Feed staleness threshold before G0 halt
     heartbeat_timeout_s: float = 90.0  # Max gap without heartbeat before halt
@@ -142,11 +159,25 @@ class VetoConfig:
     max_c2_same_dir: int = 1
     max_same_dir_crypto: int = 3
     max_net_btc_beta_mult: float = 2.5
+    max_gross_risk_pct: float = 0.035  # Signed G17 gross portfolio risk cap (3.50%)
+    max_net_btc_beta_risk_pct: float = 0.0225  # Signed G17 net BTC-beta cap (2.25%)
+    btc_beta_taper_start_pct: float = 0.016  # Linear taper start (1.60%)
+    budget_q_base: float = 72.0
+    budget_q_min: float = 62.0
+    budget_q_max: float = 88.0
+    budget_target_n24: int = 5
+    budget_dead_zone_q_boost: float = 10.0
+    min_global_spacing_min: int = 45
+    max_strategy_per_24h: int = 2
+    max_symbol_per_4h: int = 1
+    max_symbol_per_24h: int = 2
+    sl_cooldown_mult: float = 2.0
+    pair_consec_sl_lock_hours: float = 24.0
     premium_z_stress: float = 3.2  # Basis stress veto (rail breakdown)
     usdt_inr_prem_stress: float = 0.02  # 2% USDT/INR premium stress
     macro_blackout_min: int = 20  # +/- 20 min around Tier-1 prints
-    dead_zone_start_ist: str = "23:00"  # Dead-zone start IST
-    dead_zone_end_ist: str = "04:00"  # Dead-zone end IST
+    dead_zone_start_ist: str = "02:30"  # Dead-zone start IST (v1.1)
+    dead_zone_end_ist: str = "06:30"  # Dead-zone end IST (v1.1)
 
 
 @dataclass(frozen=True)
@@ -352,6 +383,14 @@ def validate_config(config: EdgeConfig) -> None:
         raise ConfigValidationError("tds_rate must be in [0.0, 1.0)")
     if not (0.0 < risk.win_prob_floor <= 1.0):
         raise ConfigValidationError(f"win_prob_floor ({risk.win_prob_floor}) must be in (0.0, 1.0]")
+    if not (0.0 < risk.max_cost_ratio <= 1.0):
+        raise ConfigValidationError(f"max_cost_ratio ({risk.max_cost_ratio}) must be in (0.0, 1.0]")
+    for tier_k, floor_v in risk.tier_sl_floor_bps.items():
+        if floor_v <= 0.0:
+            raise ConfigValidationError(f"tier_sl_floor_bps[{tier_k}] ({floor_v}) must be > 0")
+    for tier_k, rt_v in risk.rt_cost_bps.items():
+        if rt_v < 0.0:
+            raise ConfigValidationError(f"rt_cost_bps[{tier_k}] ({rt_v}) must be >= 0")
 
     # Veto validation
     veto = config.veto
@@ -389,6 +428,14 @@ def validate_config(config: EdgeConfig) -> None:
         raise ConfigValidationError("Cluster and directional position caps must be >= 1")
     if veto.max_net_btc_beta_mult <= 0.0:
         raise ConfigValidationError("max_net_btc_beta_mult must be > 0")
+    if not (0.0 < veto.max_gross_risk_pct <= 0.25):
+        raise ConfigValidationError("max_gross_risk_pct must be in (0.0, 0.25]")
+    if not (0.0 < veto.btc_beta_taper_start_pct <= veto.max_net_btc_beta_risk_pct <= 0.25):
+        raise ConfigValidationError("btc_beta_taper_start_pct <= max_net_btc_beta_risk_pct must be in (0, 0.25]")
+    if not (0.0 <= veto.budget_q_min <= veto.budget_q_base <= veto.budget_q_max <= 100.0):
+        raise ConfigValidationError("budget_q bounds invalid")
+    if veto.min_global_spacing_min < 0:
+        raise ConfigValidationError("min_global_spacing_min must be >= 0")
     if config.telegram.post_close_delay_sec < 0:
         raise ConfigValidationError("telegram.post_close_delay_sec must be >= 0")
     if config.confluence.ewma_window < 10 or not (0.0 < config.confluence.anchor_t2_z <= config.confluence.anchor_t1_z):

@@ -152,7 +152,7 @@ async def test_strategist_bootstrap_warms_s5_s6_and_seeds_mtf_features(monkeypat
         )
         for i in range(35)
     ]
-    # 34 x 15m bars ending at 08:30 UTC (bars at 08:00 and 08:15 UTC form London OR)
+    # 34 x 15m bars ending at 08:30 UTC (bars at 07:00 and 07:15 UTC form London OR with OR_30m >= 1.10 * ATR15)
     bars_15m = [
         Bar(
             venue="binance",
@@ -161,8 +161,8 @@ async def test_strategist_bootstrap_warms_s5_s6_and_seeds_mtf_features(monkeypat
             open_ts=anchor_ms - (34 - i) * 900_000,
             close_ts=anchor_ms - (34 - i) * 900_000 + 899_999,
             open=2710.0,
-            high=2716.0,
-            low=2706.0,
+            high=2718.0 if 28 <= i <= 29 else 2714.0,
+            low=2704.0 if 28 <= i <= 29 else 2708.0,
             close=2712.0,
             volume=100.0,
             is_closed=True,
@@ -185,14 +185,14 @@ async def test_strategist_bootstrap_warms_s5_s6_and_seeds_mtf_features(monkeypat
     # Zero candidate emissions during silent bootstrap
     assert bus.publish.call_count == 0
 
-    # S5 warmed up from intraday bars on 2026-07-15 (>= 8 bars, imb_hist populated, atr_15 > 0)
+    # S5 warmed up from intraday bars on 2026-07-15 (>= 8 bars, closes_17 populated, atr_15 > 0)
     s5_state = svc.s5_scanner._get_state("XAUUSDT")
     assert s5_state.date_utc == "2026-07-15"
     assert s5_state.bar_count >= 8
-    assert len(s5_state.imb_hist) == 20
+    assert len(s5_state.closes_17) == 17
     assert s5_state.atr_15 > 0.0
 
-    # S6 London OR armed from 08:00-08:30 UTC bars
+    # S6 London OR armed from 07:00-07:30 UTC bars
     s6_london = svc.s6_scanner._get_state("XAUUSDT", "LONDON")
     assert s6_london.day_key == "2026-07-15"
     assert s6_london.armed is True

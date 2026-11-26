@@ -1,34 +1,40 @@
-"""S5: Regime-Gated VWAP Extension + Taker-Flow Exhaustion (15m, O(1) Pure Python).
-
-Pure Python (`__slots__`, `collections.deque`, `math`, zero `pandas`/`numpy`).
-"""
+"""S5: Rotational VWAP Extension Reclaim + Absorption/Delta (v1.1 O(1) Pure Python)."""
 
 from __future__ import annotations
 
 import math
 import time
+from array import array
 from collections import deque
 from datetime import UTC, datetime
 
 from edge.bus.schemas import Bar, Candidate, SubScores
-from edge.execution.cost_model import compute_hybrid_atr_hurdle
+from edge.execution.cost_model import evaluate_b0_cost_gate, get_tier_sl_floor_dist
+from edge.features.sniper_edges import (
+    MicrostructureSnapshot,
+    SymbolMicrostructureState,
+    compute_kaufman_er,
+)
 from edge.strategies.confluence import CoreAnchoredConfluence, clip_z
 
 
 class _VWAPSymbolState:
-    """O(1) per-symbol intraday VWAP & taker-imbalance accumulator."""
+    """O(1) per-symbol intraday VWAP, closes ring, and microstructure accumulator."""
 
     __slots__ = (
         "atr_15",
         "bar_count",
+        "closes_17",
         "date_utc",
-        "imb_hist",
         "last_bar_ts",
+        "micro",
         "p2v_sum",
         "prev_close",
+        "prev_z_vwap",
         "pv_sum",
         "tr_count",
         "v_sum",
+        "vwap_hist",
     )
 
     def __init__(self) -> None:
@@ -37,11 +43,14 @@ class _VWAPSymbolState:
         self.pv_sum: float = 0.0
         self.v_sum: float = 0.0
         self.p2v_sum: float = 0.0
-        self.imb_hist: deque[float] = deque(maxlen=20)
+        self.vwap_hist: deque[float] = deque(maxlen=9)
+        self.closes_17: deque[float] = deque(maxlen=17)
         self.prev_close: float = 0.0
+        self.prev_z_vwap: float = 0.0
         self.atr_15: float = 0.0
         self.tr_count: int = 0
         self.last_bar_ts: int = 0
+        self.micro: SymbolMicrostructureState = SymbolMicrostructureState()
 
     def reset_day(self, new_date: str) -> None:
         self.date_utc = new_date
@@ -49,13 +58,15 @@ class _VWAPSymbolState:
         self.pv_sum = 0.0
         self.v_sum = 0.0
         self.p2v_sum = 0.0
+        self.prev_z_vwap = 0.0
+        self.vwap_hist.clear()
 
 
 class S5VWAPScanner:
-    """Regime-gated VWAP extension fade confirmed by taker-flow exhaustion (15m)."""
+    """v1.1 Rotational VWAP Reclaim scanner (suppresses bars 1-12 / 00:00-03:00 UTC)."""
 
     STRAT_ID = "S5-VWAP"
-    VERSION = "1.0"
+    VERSION = "2.0"
     TTL_S = 600
     MAX_HOLD_H = 12
     __slots__ = ("_confluence", "_states")
@@ -83,26 +94,39 @@ class S5VWAPScanner:
         *,
         pair: str,
         bar: Bar,
-        adx_1h: float,
+        adx_1h: float = 0.0,
         atr_15: float | None = None,
         risk_cfg: object = None,
+        micro_snapshot: MicrostructureSnapshot | None = None,
+        absorption_ratio: float | None = None,
+        dr: float | None = None,
+        er_16: float | None = None,
     ) -> Candidate | None:
-        """Update O(1) VWAP state on closed 15m bar and return Candidate if fade triggers."""
+        """Update O(1) VWAP state on closed 15m bar and return Candidate under v1.1 triggers."""
         if (
             not (
-                math.isfinite(bar.high)
+                math.isfinite(bar.open)
+                and math.isfinite(bar.high)
                 and math.isfinite(bar.low)
                 and math.isfinite(bar.close)
                 and math.isfinite(bar.volume)
             )
             or bar.close <= 0.0
+            or bar.open <= 0.0
             or bar.high < bar.low
             or bar.volume < 0.0
         ):
             return None
 
-        ts_s = (bar.close_ts / 1000.0) if bar.close_ts > 1_000_000_000_000 else float(bar.close_ts or time.time())
-        day_utc = datetime.fromtimestamp(ts_s, tz=UTC).strftime("%Y-%m-%d")
+        close_ts_s = (bar.close_ts / 1000.0) if bar.close_ts > 1_000_000_000_000 else float(bar.close_ts or time.time())
+        open_ts_s = (
+            (bar.open_ts / 1000.0)
+            if bar.open_ts > 1_000_000_000_000
+            else (float(bar.open_ts) if bar.open_ts > 0 else (close_ts_s - 900.0))
+        )
+        open_dt = datetime.fromtimestamp(open_ts_s, tz=UTC)
+        day_utc = open_dt.strftime("%Y-%m-%d")
+
         norm_key = pair.upper().replace("/", "").replace(":", "_").replace("-", "_")
         venue_key = (getattr(bar, "venue", "") or "").strip().lower()
         st = self._get_state(norm_key, venue=venue_key)
@@ -131,7 +155,19 @@ class S5VWAPScanner:
         st.tr_count += 1
         eff_atr = float(atr_15) if (atr_15 is not None and math.isfinite(atr_15) and atr_15 > 0.0) else st.atr_15
 
-        # Update daily UTC VWAP accumulators
+        st.closes_17.append(bar.close)
+
+        # Internal O(1) microstructure fallback when caller doesn't pass MicrostructureSnapshot
+        snap_fallback = st.micro.on_bar_15m(
+            open_ts=bar.open_ts if bar.open_ts > 0 else int(open_ts_s * 1000),
+            open_px=bar.open,
+            close_px=bar.close,
+            volume=bar.volume,
+            taker_buy_vol=getattr(bar, "taker_buy_vol", 0.0) or 0.0,
+            atr15=eff_atr,
+        )
+
+        # Daily UTC VWAP accumulators
         typical_px = (bar.high + bar.low + bar.close) / 3.0
         vol = max(0.0, bar.volume)
         if vol > 0.0:
@@ -140,27 +176,7 @@ class S5VWAPScanner:
             st.p2v_sum += (typical_px * typical_px) * vol
         st.bar_count += 1
 
-        # Update 20-bar taker imbalance deque
-        if vol > 0.0:
-            buy_vol = max(0.0, min(vol, getattr(bar, "taker_buy_vol", 0.0) or 0.0))
-            imb = max(-1.0, min(1.0, (2.0 * buy_vol / vol) - 1.0))
-        else:
-            imb = 0.0
-
-        # Compute z_imb against prior history before appending current observation
-        if len(st.imb_hist) >= 5:
-            mean_imb = sum(st.imb_hist) / len(st.imb_hist)
-            var_imb = sum((x - mean_imb) ** 2 for x in st.imb_hist) / len(st.imb_hist)
-            std_imb = max(0.05, math.sqrt(max(0.0, var_imb)))
-            z_imb = (imb - mean_imb) / std_imb
-        else:
-            z_imb = 0.0
-        st.imb_hist.append(imb)
-
-        # Regime and warm-up gates: >= 8 bars since 00:00 UTC and ADX_1h < 25.0
-        if st.bar_count < 8 or st.v_sum <= 0.0 or not math.isfinite(adx_1h) or adx_1h >= 25.0:
-            return None
-        if eff_atr <= 0.0:
+        if st.v_sum <= 0.0 or eff_atr <= 0.0:
             return None
 
         vwap = st.pv_sum / st.v_sum
@@ -169,62 +185,95 @@ class S5VWAPScanner:
         if sigma_vwap <= 1e-9:
             return None
 
-        z_vwap = (bar.close - vwap) / sigma_vwap
-        if abs(z_vwap) < 2.0:
+        z_vwap_t = (bar.close - vwap) / sigma_vwap
+        prev_z_vwap = st.prev_z_vwap
+        st.prev_z_vwap = z_vwap_t
+        st.vwap_hist.append(vwap)
+
+        # Suppress bars 1-12 after 00:00 UTC reset (00:00-03:00 UTC)
+        if open_dt.hour < 3 or st.bar_count <= 12 or len(st.vwap_hist) < 9:
             return None
 
-        vwap_sign = 1.0 if z_vwap > 0.0 else -1.0
-        if (vwap_sign * z_imb) < 1.4:
-            return None
-
-        direction = "SHORT" if z_vwap > 0.0 else "LONG"
-        stop_dist = min(3.0 * sigma_vwap, 1.2 * eff_atr)
-        if stop_dist < (0.002 * bar.close):
-            return None
-
-        entry_px = bar.close
-        if direction == "SHORT":
-            sl = entry_px + stop_dist
-            tp1 = vwap
-            tp2 = vwap - (0.5 * sigma_vwap)
-            reward_dist = entry_px - tp1
-        else:
-            sl = entry_px - stop_dist
-            tp1 = vwap
-            tp2 = vwap + (0.5 * sigma_vwap)
-            reward_dist = tp1 - entry_px
-
-        if reward_dist <= 0.0 or (reward_dist / stop_dist) < 1.6:
-            return None
-
-        # Clear Hybrid ATR hurdle
-        hurdle_pct = compute_hybrid_atr_hurdle(
-            symbol=pair,
-            timeframe="15m",
-            atr_val=eff_atr,
-            entry_price=entry_px,
-            risk_cfg=risk_cfg,
+        eff_er16 = (
+            float(er_16)
+            if er_16 is not None
+            else (
+                micro_snapshot.er_16
+                if micro_snapshot is not None
+                else compute_kaufman_er(array("d", st.closes_17), period=16)
+            )
         )
-        if (reward_dist / entry_px) < hurdle_pct:
+        eff_at = (
+            float(absorption_ratio)
+            if absorption_ratio is not None
+            else (micro_snapshot.absorption_ratio if micro_snapshot is not None else snap_fallback.absorption_ratio)
+        )
+        eff_dr = (
+            float(dr)
+            if dr is not None
+            else (micro_snapshot.dr if micro_snapshot is not None else snap_fallback.dr)
+        )
+        if not all(math.isfinite(x) for x in (eff_er16, eff_at, eff_dr)):
             return None
 
-        # Core-anchored soft-confluence confidence
-        z_core = abs(z_vwap) / 1.5  # 2.0 sigma -> 1.33 (T1)
-        z_flow = clip_z(vwap_sign * z_imb)
-        z_adx = clip_z((25.0 - adx_1h) / 5.0)
+        # Rotational gate: ER_16 <= 0.35 and abs(VWAP_t - VWAP_{t-8}) / ATR15 <= 0.45
+        vwap_drift = abs(vwap - st.vwap_hist[-9]) / max(eff_atr, 1e-9)
+        if eff_er16 > 0.35 or vwap_drift > 0.45:
+            return None
+
+        # Trigger: |z_vwap_{t-1}| >= 2.20 AND reclaim |z_vwap_t| < 2.00 AND A_t >= 1.80 AND d * dr >= 0
+        if abs(prev_z_vwap) < 2.20 or abs(z_vwap_t) >= 2.00 or eff_at < 1.80:
+            return None
+
+        d = -1 if prev_z_vwap > 0.0 else 1
+        if (d * eff_dr) < 0.0:
+            return None
+
+        direction = "SHORT" if d == -1 else "LONG"
+        entry_px = bar.close
+        rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
+        floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
+        tier_floor_dist = get_tier_sl_floor_dist(pair, entry_px, tier_sl_floor_bps=floor_map)
+
+        if d == -1:
+            bar_ext_dist = max(0.0, bar.high - entry_px) + (0.35 * eff_atr)
+            sl_dist = max(tier_floor_dist, bar_ext_dist)
+            sl = entry_px + sl_dist
+            tp1 = vwap + (0.75 * sigma_vwap)
+            tp2 = vwap
+            reward_tp1 = entry_px - tp1
+            reward_tp2 = entry_px - tp2
+        else:
+            bar_ext_dist = max(0.0, entry_px - bar.low) + (0.35 * eff_atr)
+            sl_dist = max(tier_floor_dist, bar_ext_dist)
+            sl = entry_px - sl_dist
+            tp1 = vwap - (0.75 * sigma_vwap)
+            tp2 = vwap
+            reward_tp1 = tp1 - entry_px
+            reward_tp2 = tp2 - entry_px
+
+        # Require TP1 >= 1.5R and TP2 beyond TP1 in trade direction
+        if reward_tp1 < (1.5 * sl_dist) or reward_tp2 <= reward_tp1:
+            return None
+
+        # Hard Cost Gate B0
+        b0 = evaluate_b0_cost_gate(pair, entry_px, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
+        if not b0.passed:
+            return None
+
+        z_core = abs(prev_z_vwap) / 1.8
+        z_abs = clip_z(eff_at - 0.8)
+        z_rot = clip_z((0.35 - eff_er16) * 4.0)
         passed, conf_raw, tier = self._confluence.evaluate(
             z_core=z_core,
-            weighted_features=[
-                (0.45, clip_z(z_core)),
-                (0.35, z_flow),
-                (0.20, z_adx),
-            ],
+            weighted_features=[(0.45, clip_z(abs(prev_z_vwap))), (0.35, z_abs), (0.20, z_rot)],
         )
         if not passed:
             return None
 
-        now_ms = int(time.time() * 1000)
-        max_chase = (entry_px - 0.25 * eff_atr) if direction == "SHORT" else (entry_px + 0.25 * eff_atr)
+        now_ms = int(bar.close_ts) if bar.close_ts > 0 else int(time.time() * 1000)
+        max_chase = entry_px + (d * 0.25 * eff_atr)
         return Candidate(
             sig_id=f"S5-{direction}-{norm_key}-{now_ms}",
             ts=now_ms,
@@ -237,25 +286,25 @@ class S5VWAPScanner:
             entry_hi=float(entry_px * 1.0005),
             sl=float(sl),
             tp=[float(tp1), float(tp2), 0.0],
-            tp_pct=[0.70, 0.30, 0.0],
+            tp_pct=[0.50, 0.50, 0.0],
             risk_pct=float(getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005),
             notional_inr=5000.0,
             conf_raw=conf_raw,
             sub_scores=SubScores(
-                setup=min(1.0, round(0.75 + 0.08 * abs(z_vwap), 3)),
-                align=min(1.0, round(0.72 + 0.08 * (vwap_sign * z_imb), 3)),
-                regime=min(1.0, round(0.80 + (25.0 - adx_1h) / 100.0, 3)),
+                setup=min(1.0, round(0.75 + 0.08 * abs(prev_z_vwap), 3)),
+                align=0.84,
+                regime=min(1.0, round(0.82 + max(0.0, 0.35 - eff_er16), 3)),
                 rail=0.88,
                 news=0.95,
             ),
             ttl_s=self.TTL_S,
             max_hold_h=self.MAX_HOLD_H,
             reason=(
-                f"S5 VWAP exhaustion fade: z_vwap={z_vwap:+.2f}, z_imb={z_imb:+.2f}, "
-                f"ADX_1h={adx_1h:.1f} < 25, R:R={reward_dist/stop_dist:.2f}"
+                f"S5 VWAP reclaim {direction}: prev_z={prev_z_vwap:+.2f}->z={z_vwap_t:+.2f}, "
+                f"A_t={eff_at:.2f}, dr={eff_dr:+.2f}, ER_16={eff_er16:.2f}"
             ),
-            inval=[f"15m close beyond {sl:.4f}", "ADX_1h >= 25.0"],
-            feature_vector=[z_vwap, z_imb, adx_1h, eff_atr],
+            inval=[f"15m close beyond {sl:.4f}", "ER_16 > 0.35"],
+            feature_vector=[prev_z_vwap, z_vwap_t, eff_at, eff_dr, eff_er16, vwap_drift, eff_atr],
             tier=tier,
             is_futures=True,
             atr_15=float(eff_atr),

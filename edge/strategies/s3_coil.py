@@ -1,26 +1,83 @@
-"""EDGE/INR Strategy 3: COIL-RELEASE.
+"""EDGE/INR Strategy 3: COIL-RELEASE (v1.1 BBW/KCW Squeeze + RVOL_tod + Wick-Zone SL)."""
 
-Blueprint §2:
-- Hypothesis: Realized volatility clusters; sustained low-vol contraction precedes directional expansion.
-- High manual fidelity because entry trigger is timestamped on confirmed closed 1H bars (A1).
-"""
+from __future__ import annotations
 
+import math
 import time
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
 from edge.bus.schemas import Candidate, SubScores
-from edge.features.indicators import atr, bollinger_bandwidth, bollinger_bandwidth_percentile, rvol
+from edge.execution.cost_model import (
+    check_tp2_feasibility,
+    evaluate_b0_cost_gate,
+    extract_base_coin,
+    get_tier_sl_floor_dist,
+)
+from edge.features.indicators import atr, ema
 from edge.features.regime import RegimeState
-from edge.strategies.confluence import CoreAnchoredConfluence, EWMAStandardizer, clip_z
+from edge.features.sniper_edges import MicrostructureSnapshot, compute_bar_delta
+from edge.strategies.confluence import CoreAnchoredConfluence, clip_z, compute_candle_geometry
+
+
+def compute_bbw_kcw_ratios(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    *,
+    bb_period: int = 20,
+    bb_mult: float = 2.0,
+    kc_period: int = 20,
+    kc_mult: float = 1.5,
+) -> tuple[list[float], float, float]:
+    """Compute BBW(20, 2.0)/KCW(20, 1.5) ratios for prior bars ending at [-2], plus BB_upper/BB_lower at [-2]."""
+    n = len(closes)
+    if n < max(bb_period, kc_period) + 6:
+        return [], 0.0, 0.0
+
+    # Prior bars only (exclude current breakout bar [-1])
+    h_pre = highs[:-1]
+    l_pre = lows[:-1]
+    c_pre = closes[:-1]
+    m = len(c_pre)
+
+    atr20_arr = atr(h_pre, l_pre, c_pre, kc_period)
+    ema20_arr = ema(c_pre, kc_period)
+    if len(atr20_arr) != m or len(ema20_arr) != m:
+        return [], 0.0, 0.0
+
+    ratios: list[float] = []
+    start_idx = max(bb_period - 1, kc_period - 1)
+    bb_upper_last = 0.0
+    bb_lower_last = 0.0
+
+    for idx in range(start_idx, m):
+        win = c_pre[idx - bb_period + 1 : idx + 1]
+        sma = float(np.mean(win))
+        std = float(np.std(win, ddof=0))
+        atr_val = float(atr20_arr[idx])
+        ema_val = float(ema20_arr[idx])
+        if sma <= 0.0 or ema_val <= 0.0 or atr_val <= 0.0:
+            ratios.append(999.0)
+            continue
+        bbw = (2.0 * bb_mult * std) / sma
+        kcw = (2.0 * kc_mult * atr_val) / ema_val
+        ratio = bbw / max(kcw, 1e-12)
+        ratios.append(ratio if math.isfinite(ratio) else 999.0)
+        if idx == m - 1:
+            bb_upper_last = sma + bb_mult * std
+            bb_lower_last = sma - bb_mult * std
+
+    return ratios, bb_upper_last, bb_lower_last
 
 
 class CoilReleaseScanner:
-    """Scans for volatility compression coils followed by directional expansion releases (15m + MTF)."""
+    """v1.1 Compression Coil Breakout scanner with BBW/KCW squeeze, RVOL_tod, and TP2 feasibility."""
 
     STRAT_ID = "S3-COIL"
-    VERSION = "2.1"
+    VERSION = "3.0"
     MAX_HOLD_H = 48
     TTL_S = 900
     _CONFLUENCE = CoreAnchoredConfluence(anchor_t1_z=1.2, anchor_t2_z=1.0)
@@ -43,8 +100,18 @@ class CoilReleaseScanner:
         volumes_15m: np.ndarray | None = None,
         regime_1h: RegimeState | None = None,
         confluence_cfg: Any = None,
+        *,
+        taker_buy_vols_15m: Sequence[float] | np.ndarray | None = None,
+        micro_snapshot: MicrostructureSnapshot | None = None,
+        rvol_tod: float | None = None,
+        dr: float | None = None,
+        doi_15m: float | None = None,
+        oi_valid: bool | None = None,
+        atr_1h: float | None = None,
+        risk_cfg: Any = None,
+        now_ms: int | None = None,
     ) -> Candidate | None:
-        """Scan 15m (or 1H legacy) bars for compression coil breakdown or breakout via Soft-Confluence."""
+        """Scan 15m bars for >=4-bar BBW/KCW coil squeeze breakout under v1.1 microstructure gates."""
         highs = highs_15m if highs_15m is not None else highs_1h
         lows = lows_15m if lows_15m is not None else lows_1h
         opens = opens_15m if opens_15m is not None else opens_1h
@@ -52,81 +119,115 @@ class CoilReleaseScanner:
         volumes = volumes_15m if volumes_15m is not None else volumes_1h
         if highs is None or lows is None or opens is None or closes is None or volumes is None:
             return None
-        if len(closes) < 50:
-            return None
-        if regime is None:
-            regime = RegimeState("CHOP", "VOL_MED", float(closes[-1]), float(closes[-1]), 0.0, 0.5)
 
-        if abs(funding_rate) > 0.0005:
+        n = min(len(highs), len(lows), len(opens), len(closes), len(volumes))
+        if n < 30:
             return None
 
-        atr_series = atr(highs, lows, closes, 14)
-        atr_curr = float(atr_series[-1]) if len(atr_series) > 0 else 0.0
-        if atr_curr <= 0.0:
+        h_arr = np.asarray(highs, dtype=np.float64)
+        l_arr = np.asarray(lows, dtype=np.float64)
+        c_arr = np.asarray(closes, dtype=np.float64)
+        atr_series = atr(h_arr, l_arr, c_arr, 14)
+        atr15 = float(atr_series[-1]) if len(atr_series) > 0 else 0.0
+        if not math.isfinite(atr15) or atr15 <= 0.0:
             return None
 
-        coil_high = float(np.max(highs[-21:-1]))
-        coil_low = float(np.min(lows[-21:-1]))
-        coil_height = coil_high - coil_low
-        if coil_height <= 0.0:
+        ratios, bb_upper, bb_lower = compute_bbw_kcw_ratios(h_arr, l_arr, c_arr)
+        if len(ratios) < 4 or not all(r < 1.0 for r in ratios[-4:]):
+            return None
+        if bb_upper <= 0.0 or bb_lower <= 0.0:
             return None
 
-        # Compression criteria: BB bandwidth tight (P1-19, R41)
-        bw = bollinger_bandwidth(closes[:-1], 20)
-        if len(closes) >= 200:
-            bw_pctl = bollinger_bandwidth_percentile(closes[:-1], 200, 20)
-            if bw_pctl > 0.35 or bw > 0.08:
-                return None
-        elif bw > 0.10:
+        # 12-bar coil edge prior to breakout bar
+        coil_high_12 = float(np.max(h_arr[-13:-1]))
+        coil_low_12 = float(np.min(l_arr[-13:-1]))
+        coil_mid = 0.5 * (coil_high_12 + coil_low_12)
+
+        o_t = float(opens[-1])
+        h_t = float(highs[-1])
+        l_t = float(lows[-1])
+        c_t = float(closes[-1])
+        v_t = float(volumes[-1])
+        if not all(math.isfinite(x) for x in (o_t, h_t, l_t, c_t, v_t)) or c_t <= 0.0:
             return None
 
-        rvol_val = rvol(volumes, 20)
-        ewma_win = int(getattr(confluence_cfg, "ewma_window", 100) or 100)
-        z_vol = EWMAStandardizer.zscore_latest(
-            [float(v) for v in volumes[:-1]],
-            float(volumes[-1]),
-            window=ewma_win,
-            sigma_min=1.0,
-        )
+        _, body_ratio, upper_wick_ratio, lower_wick_ratio = compute_candle_geometry(o_t, h_t, l_t, c_t)
 
-        last_o = float(opens[-1])
-        last_c = float(closes[-1])
-        last_body = abs(last_c - last_o)
-
-        if last_c > coil_high:
+        # Breakout beyond both BB and 12-bar coil edge by >= 0.15 * ATR15
+        if c_t >= max(bb_upper, coil_high_12) + (0.15 * atr15):
+            d = 1
             direction = "LONG"
-            entry_lo = last_c * 0.9985
-            entry_hi = last_c * 1.0025
-            sl = max(coil_low, last_c - (1.2 * atr_curr))
-            r_dist = last_c - sl
-            tp1 = last_c + (1.5 * r_dist)
-            tp2 = last_c + (3.0 * r_dist)
-            inval = [f"Close < {coil_high:.4f}", "RVOL < 1.2 on close"]
-            reason_prefix = "Coil release upward"
-        elif last_c < coil_low:
+            opp_wick_ratio = lower_wick_ratio
+        elif c_t <= min(bb_lower, coil_low_12) - (0.15 * atr15):
+            d = -1
             direction = "SHORT"
-            entry_lo = last_c * 0.9975
-            entry_hi = last_c * 1.0015
-            sl = min(coil_high, last_c + (1.2 * atr_curr))
-            r_dist = sl - last_c
-            tp1 = last_c - (1.5 * r_dist)
-            tp2 = last_c - (3.0 * r_dist)
-            inval = [f"Close > {coil_low:.4f}", "RVOL < 1.2 on close"]
-            reason_prefix = "Coil breakdown downward"
+            opp_wick_ratio = upper_wick_ratio
         else:
             return None
 
-        if r_dist <= 0.0 or last_body < (0.85 * atr_curr):
+        # Resolve RVOL_tod, dr, OI
+        if rvol_tod is not None:
+            eff_rvol = float(rvol_tod)
+        elif micro_snapshot is not None:
+            eff_rvol = micro_snapshot.rvol_tod
+        else:
+            win_v = volumes[max(0, n - 49) : n - 1]
+            v_base = float(np.mean(win_v)) if len(win_v) > 0 else v_t
+            eff_rvol = (v_t / max(v_base, 1e-9)) if v_base > 0.0 else 0.0
+
+        if dr is not None:
+            eff_dr = float(dr)
+        elif micro_snapshot is not None:
+            eff_dr = micro_snapshot.dr
+        elif taker_buy_vols_15m is not None and len(taker_buy_vols_15m) == n:
+            _, eff_dr = compute_bar_delta(float(taker_buy_vols_15m[-1]), v_t)
+        else:
             return None
 
-        z_core = (last_body / atr_curr) / 0.85
-        z_comp = clip_z((0.10 - bw) * 30.0)
-        struct_trend = regime_1h.trend if regime_1h is not None else regime.trend
-        if direction == "LONG":
-            z_mtf = 1.5 if (regime.trend == "CHOP" or struct_trend == "TREND_UP") else -0.5
-        else:
-            z_mtf = 1.5 if (regime.trend == "CHOP" or struct_trend == "TREND_DOWN") else -0.5
-        z_fund = clip_z(1.0 - (abs(funding_rate) / 0.0003))
+        eff_doi_15m = float(doi_15m) if doi_15m is not None else (micro_snapshot.doi_15m if micro_snapshot else 0.0)
+        eff_oi_valid = bool(oi_valid) if oi_valid is not None else (micro_snapshot.oi_valid if micro_snapshot else False)
+
+        if not all(math.isfinite(x) for x in (eff_rvol, eff_dr, eff_doi_15m)):
+            return None
+
+        base_coin = extract_base_coin(pair)
+        min_rvol = 1.80 if base_coin in ("BTC", "ETH") else 2.00
+        if eff_rvol < min_rvol:
+            return None
+        if (d * eff_dr) < 0.25:
+            return None
+        if body_ratio < 0.55 or opp_wick_ratio > 0.25:
+            return None
+        if eff_oi_valid and eff_doi_15m < 0.0015:
+            return None
+
+        # Wick-Zone SL
+        rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
+        floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
+        tier_floor_dist = get_tier_sl_floor_dist(pair, c_t, tier_sl_floor_bps=floor_map)
+
+        sl_dist = min(1.65 * atr15, max(tier_floor_dist, 1.30 * atr15, abs(c_t - coil_mid) + 0.35 * atr15))
+        sl = c_t - (d * sl_dist)
+
+        # TP2 Feasibility Gate (when 1h ATR provided or derivable from highs_1h/lows_1h/closes_1h)
+        eff_atr_1h = atr_1h
+        if eff_atr_1h is None and highs_1h is not None and lows_1h is not None and closes_1h is not None and len(closes_1h) >= 15:
+            a1h = atr(np.asarray(highs_1h, dtype=np.float64), np.asarray(lows_1h, dtype=np.float64), np.asarray(closes_1h, dtype=np.float64), 14)
+            eff_atr_1h = float(a1h[-1]) if len(a1h) > 0 else None
+        if eff_atr_1h is not None and not check_tp2_feasibility(sl_dist, eff_atr_1h):
+            return None
+
+        # Hard Cost Gate B0
+        b0 = evaluate_b0_cost_gate(pair, c_t, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
+        if not b0.passed:
+            return None
+
+        tp1 = c_t + d * (1.5 * sl_dist)
+        tp2 = c_t + d * (3.0 * sl_dist)
+
+        reg = regime if regime is not None else RegimeState("CHOP", "VOL_MED", c_t, c_t, 0.0, 0.5)
+        struct_trend = regime_1h.trend if regime_1h is not None else reg.trend
 
         scorer = cls._CONFLUENCE
         if confluence_cfg is not None:
@@ -137,25 +238,26 @@ class CoilReleaseScanner:
                 logistic_mid=float(getattr(confluence_cfg, "logistic_mid", 0.35) or 0.35),
             )
 
+        z_core = max(1.0, (eff_rvol / min_rvol) * 1.1)
+        z_comp = clip_z((1.0 - max(ratios[-4:])) * 5.0)
+        z_flow = clip_z(d * eff_dr * 3.0)
+        z_mtf = 1.4 if (struct_trend == "CHOP" or (d == 1 and struct_trend == "TREND_UP") or (d == -1 and struct_trend == "TREND_DOWN")) else 0.2
         passed, conf_raw, tier = scorer.evaluate(
             z_core=z_core,
-            weighted_features=[
-                (0.40, clip_z(last_body / atr_curr)),
-                (0.25, max(z_vol, clip_z(rvol_val - 1.0))),
-                (0.15, z_comp),
-                (0.10, z_mtf),
-                (0.10, z_fund),
-            ],
+            weighted_features=[(0.35, clip_z(eff_rvol - 0.8)), (0.30, z_flow), (0.20, z_comp), (0.15, z_mtf)],
         )
         if not passed:
             return None
 
-        now_ms = int(time.time() * 1000)
-        norm_pair = pair.replace("/", "").replace(":", "_")
-        max_chase = (last_c + 0.25 * atr_curr) if direction == "LONG" else (last_c - 0.25 * atr_curr)
+        ts_now = now_ms if now_ms is not None else int(time.time() * 1000)
+        norm_pair = pair.replace("/", "").replace(":", "_").replace("-", "_")
+        entry_lo = c_t * 0.9985 if d == 1 else c_t * 0.9975
+        entry_hi = c_t * 1.0025 if d == 1 else c_t * 1.0015
+        max_chase = c_t + (d * 0.25 * atr15)
+
         return Candidate(
-            sig_id=f"S3-{direction}-{norm_pair}-{now_ms}",
-            ts=now_ms,
+            sig_id=f"S3-{direction}-{norm_pair}-{ts_now}",
+            ts=ts_now,
             venue="coindcx",
             pair=pair,
             dir=direction,
@@ -165,24 +267,27 @@ class CoilReleaseScanner:
             entry_hi=float(entry_hi),
             sl=float(sl),
             tp=[float(tp1), float(tp2), 0.0],
-            tp_pct=[0.40, 0.30, 0.30],
-            risk_pct=0.005,
+            tp_pct=[0.50, 0.50, 0.0],
+            risk_pct=float(getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005),
             notional_inr=5000.0,
             conf_raw=conf_raw,
             sub_scores=SubScores(
-                setup=0.92,
-                align=0.85,
-                regime=0.95 if regime.trend == "CHOP" else 0.78,
+                setup=min(1.0, round(0.78 + 0.06 * eff_rvol, 3)),
+                align=0.88,
+                regime=0.92,
                 rail=0.88,
-                news=0.92,
+                news=0.94,
             ),
             ttl_s=cls.TTL_S,
             max_hold_h=cls.MAX_HOLD_H,
-            reason=f"{reason_prefix}: body={last_body/atr_curr:.1f}x ATR, RVOL={rvol_val:.1f}, bw={bw:.4f}",
-            inval=inval,
-            feature_vector=[bw, rvol_val, coil_height, atr_curr],
+            reason=(
+                f"S3 Coil release {direction}: BBW/KCW={ratios[-1]:.2f}, RVOL_tod={eff_rvol:.2f}, "
+                f"dr={eff_dr:+.2f}, body={body_ratio:.2f}"
+            ),
+            inval=[f"15m close back inside coil mid {coil_mid:.4f}"],
+            feature_vector=[ratios[-1], eff_rvol, eff_dr, body_ratio, eff_doi_15m, atr15],
             tier=tier,
             is_futures=True,
-            atr_15=float(atr_curr),
+            atr_15=float(atr15),
             max_chase_px=float(max_chase),
         )

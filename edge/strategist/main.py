@@ -39,7 +39,6 @@ from edge.bus.schemas import (
     Kill,
     MarkPriceEvent,
     OpenInterestEvent,
-    SubScores,
     Tick,
     decode,
 )
@@ -54,11 +53,18 @@ from edge.bus.subjects import (
 from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
-from edge.execution.cost_model import CostModeler, compute_hybrid_atr_hurdle
+from edge.execution.cost_model import (
+    CostModeler,
+    check_tp2_feasibility,
+    compute_hybrid_atr_hurdle,
+    evaluate_b0_cost_gate,
+)
 from edge.features.indicators import atr, ema, realized_volatility, robust_zscore, rsi, rvol
 from edge.features.main import _format_indicator_precision
 from edge.features.regime import RegimeClassifier, RegimeState
 from edge.features.sniper_edges import (
+    MicrostructureSnapshot,
+    MicrostructureTracker,
     calculate_i9_fragility,
     calculate_i12_composite_confidence,
     classify_i2_oi_quadrant,
@@ -86,7 +92,8 @@ from edge.strategies import (
     S6ORBScanner,
     SweepFailScanner,
 )
-from edge.strategies.confluence import compute_adx_pure
+from edge.strategies.confluence import EWMAStandardizer, compute_adx_pure
+from edge.strategies.s4_positioning import SchmittEpisodeState
 
 logger = setup_logger("edge.strategist")
 _S1_COOLDOWN_TS: dict[tuple[int, str], float] = {}
@@ -163,8 +170,11 @@ class StrategistService:
         self._last_backfilled_close_ts: dict[tuple[str, str, str], int] = {}
         self._last_s1_warn_ts: dict[str, float] = {}
         self._last_fx_warn_ts: float = 0.0
+        self.s1_scanner = BasisSnapScanner()
         self.s5_scanner = S5VWAPScanner()
         self.s6_scanner = S6ORBScanner()
+        self.micro_tracker = MicrostructureTracker()
+        self._s4_schmitt: dict[tuple[str, str], SchmittEpisodeState] = {}
         self.kill_funnel = KillFunnelTracker()
 
         self._last_event_ts = time.time()
@@ -353,10 +363,11 @@ class StrategistService:
             self._latest_oi[norm] = oi.open_interest
             if norm not in self._oi_history:
                 self._oi_history[norm] = []
-            now_ms = time.time() * 1000
+            now_ms = float(oi.ts) if getattr(oi, "ts", 0) > 0 else (time.time() * 1000)
             self._oi_history[norm].append((now_ms, oi.open_interest))
             if len(self._oi_history[norm]) > 300:
                 self._oi_history[norm] = self._oi_history[norm][-300:]
+            self.micro_tracker.record_oi(norm, now_ms, oi.open_interest)
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[STRATEGIST] OI decode error: {e}")
@@ -450,12 +461,24 @@ class StrategistService:
         )
         feat_bar = self.get_features(norm_sym, timeframe="15m", venue=bar.venue)
         atr_15_val = feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0
+        snap = self.micro_tracker.on_bar_15m(
+            bar.symbol,
+            open_ts=bar.open_ts,
+            open_px=bar.open,
+            close_px=bar.close,
+            volume=bar.volume,
+            taker_buy_vol=getattr(bar, "taker_buy_vol", 0.0) or 0.0,
+            atr15=atr_15_val if atr_15_val > 0 else (bar.close * 0.009),
+            oi_coins=self._latest_oi.get(norm_sym),
+            now_ts=bar.close_ts or time.time(),
+        )
         self.s5_scanner.on_bar_15m(
             pair=bar.symbol,
             bar=bar,
             adx_1h=adx_1h,
             atr_15=atr_15_val if atr_15_val > 0 else None,
             risk_cfg=self.config.risk,
+            micro_snapshot=snap,
         )
         norm_key = bar.symbol.upper().replace("/", "").replace(":", "_").replace("-", "_")
         eff_atr_15 = atr_15_val if atr_15_val > 0 else self.s5_scanner._get_state(norm_key, venue=bar.venue).atr_15
@@ -472,6 +495,7 @@ class StrategistService:
                 atr_15=eff_atr_15,
                 slope_4h=slope_4h,
                 risk_cfg=self.config.risk,
+                micro_snapshot=snap,
             )
 
     def _seed_feature_from_ring(self, bar: Bar, norm_sym: str) -> None:
@@ -550,8 +574,8 @@ class StrategistService:
                 self._warmup_intraday_scanners(bar, norm)
             return
 
-        # Evaluate strategies on 15m or 1h bar closures
-        if bar.timeframe in ("15m", "1h"):
+        # Evaluate strategies on 1m (S1 OU basis), 15m (S2-S6), or 1h bar closures
+        if bar.timeframe in ("1m", "15m", "1h"):
             await self._evaluate_scanners(bar, norm)
 
     async def on_bar_msg(self, raw_bytes: bytes) -> None:
@@ -642,7 +666,6 @@ class StrategistService:
         feat_4h = self.get_features(norm_sym, timeframe="4h", venue=bar.venue)
         feat_bar = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
         feat_1h = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
-        feat = feat_bar or feat_1h or feat_4h
 
         has_valid_4h_regime = (ring_4h.n >= 200) or (
             ring_4h.n == 0 and feat_4h is not None and feat_4h.ema_200 > 0.0
@@ -693,9 +716,14 @@ class StrategistService:
         )
 
         funding_rate = self._latest_funding.get(norm_sym, 0.0)
-        funding_hist = np.array(self._funding_history.get(norm_sym, []), dtype=np.float64)
-        if len(funding_hist) >= 5:
-            funding_z = robust_zscore(funding_rate, funding_hist, eps=1e-5)
+        funding_hist_list = list(self._funding_history.get(norm_sym, []))
+        if len(funding_hist_list) >= 5:
+            funding_z = EWMAStandardizer.zscore_latest(
+                funding_hist_list[-90:],
+                funding_rate,
+                window=90,
+                sigma_min=1e-5,
+            )
         else:
             funding_z = 0.0
 
@@ -704,9 +732,10 @@ class StrategistService:
         conf_cfg = getattr(self.config, "confluence", None)
 
         candidates: list[Candidate] = []
+        micro_snap: MicrostructureSnapshot | None = None
 
-        # ---------------- S1: BASIS SNAP (1h primary trigger) ----------------
-        if has_valid_4h_regime and bar.timeframe == "1h" and len(tail_1h) >= 20:
+        # ---------------- S1: BASIS SNAP (1m OU fit + 1h fallback trigger) ----------------
+        if has_valid_4h_regime and bar.timeframe in ("1m", "1h") and len(tail_1h) >= 20:
             _is_test_s1 = self.config.env == "test" or "pytest" in sys.modules
             coindcx_mid = self._latest_price.get(
                 f"coindcx:{norm_sym}",
@@ -738,33 +767,65 @@ class StrategistService:
 
             if not skip_s1:
                 effective_fx = usdt_inr_mid if (usdt_inr_mid and usdt_inr_mid > 0) else 90.0
-                prem_ring = self._get_premium_ring(norm_sym)
-                if coindcx_mid > 0 and binance_mid > 0:
-                    fair_val = (binance_mid * effective_fx) if (is_inr_quote and effective_fx > 1.0) else binance_mid
-                    curr_prem = (coindcx_mid / fair_val) - 1.0
-                    prem_ring.push(np.array([curr_prem], dtype=np.float32))
-
-                prem_hist = prem_ring.tail(prem_ring.n).flatten() if prem_ring.n >= 5 else np.array([-0.01, 0.0, 0.01], dtype=np.float32)
-
-                c1 = BasisSnapScanner.evaluate(
-                    pair=bar.symbol,
-                    coindcx_mid=coindcx_mid,
-                    binance_mid=binance_mid,
-                    usdt_inr_mid=effective_fx,
-                    premium_history=prem_hist,
-                    highs_1h=tail_1h[:, 2],
-                    lows_1h=tail_1h[:, 3],
-                    closes_1h=tail_1h[:, 4],
-                    regime=regime,
-                    is_dead_zone=False,
-                    confluence_cfg=conf_cfg,
-                )
+                if bar.timeframe == "1m":
+                    atr_1h_val = feat_1h.atr_14 if (feat_1h and feat_1h.atr_14 > 0) else (bar.close * 0.015)
+                    c1 = self.s1_scanner.on_bar_1m(
+                        pair=bar.symbol,
+                        coindcx_mid=coindcx_mid,
+                        binance_mid=binance_mid,
+                        usdt_inr_mid=effective_fx,
+                        ts_ms=bar.close_ts,
+                        atr_1h=atr_1h_val,
+                        regime=regime,
+                        is_dead_zone=False,
+                        risk_cfg=self.config.risk,
+                        confluence_cfg=conf_cfg,
+                    )
+                else:
+                    prem_ring = self._get_premium_ring(norm_sym)
+                    if coindcx_mid > 0 and binance_mid > 0:
+                        fair_val = (binance_mid * effective_fx) if (is_inr_quote and effective_fx > 1.0) else binance_mid
+                        curr_prem = (coindcx_mid / fair_val) - 1.0
+                        prem_ring.push(np.array([curr_prem], dtype=np.float32))
+                    prem_hist = prem_ring.tail(prem_ring.n).flatten() if prem_ring.n >= 12 else np.array([], dtype=np.float32)
+                    c1 = BasisSnapScanner.evaluate(
+                        pair=bar.symbol,
+                        coindcx_mid=coindcx_mid,
+                        binance_mid=binance_mid,
+                        usdt_inr_mid=effective_fx,
+                        premium_history=prem_hist,
+                        highs_1h=tail_1h[:, 2],
+                        lows_1h=tail_1h[:, 3],
+                        closes_1h=tail_1h[:, 4],
+                        regime=regime,
+                        is_dead_zone=False,
+                        confluence_cfg=conf_cfg,
+                        risk_cfg=self.config.risk,
+                    )
                 if c1:
                     _S1_COOLDOWN_TS[_cd_key] = time.time()
                     candidates.append(c1)
 
         # ---------------- S2, S3, S4, S5, S6 (15m primary triggers on canonical Binance stream + 1H/4H MTF context) ----------------
         if bar.timeframe == "15m" and (bar.venue or "").strip().lower() == "binance":
+            adx_1h = (
+                compute_adx_pure(tail_1h[:, 2].tolist(), tail_1h[:, 3].tolist(), tail_1h[:, 4].tolist(), 14)
+                if len(tail_1h) >= 29
+                else float("nan")
+            )
+            atr_15_val = feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0
+            atr_1h_val = feat_1h.atr_14 if (feat_1h and feat_1h.atr_14 > 0) else None
+            micro_snap = self.micro_tracker.on_bar_15m(
+                bar.symbol,
+                open_ts=bar.open_ts,
+                open_px=bar.open,
+                close_px=bar.close,
+                volume=bar.volume,
+                taker_buy_vol=getattr(bar, "taker_buy_vol", 0.0) or 0.0,
+                atr15=atr_15_val if atr_15_val > 0 else (bar.close * 0.009),
+                oi_coins=self._latest_oi.get(norm_sym),
+                now_ts=bar.close_ts or time.time(),
+            )
             if has_valid_4h_regime and len(tail_15m) >= 30:
                 c2 = SweepFailScanner.evaluate(
                     pair=bar.symbol,
@@ -777,93 +838,37 @@ class StrategistService:
                     funding_z=funding_z,
                     regime_1h=regime_1h,
                     confluence_cfg=conf_cfg,
+                    micro_snapshot=micro_snap,
+                    adx_1h=adx_1h,
+                    risk_cfg=self.config.risk,
+                    now_ms=bar.close_ts if bar.close_ts > 0 else None,
                 )
                 if c2:
-                    prior_swing = float(np.min(tail_15m[-20:-2, 3])) if c2.dir.upper() == "LONG" else float(np.max(tail_15m[-20:-2, 2]))
-                    sweep_idx = -2 if len(tail_15m) >= 2 else -1
-                    i6_trig, i6_score = evaluate_i6_sweep_pattern(
-                        prior_swing=prior_swing,
-                        candle_high=float(tail_15m[sweep_idx, 2]),
-                        candle_low=float(tail_15m[sweep_idx, 3]),
-                        candle_close=float(tail_15m[sweep_idx, 4]),
-                        atr_val=feat.atr_14 if (feat and feat.atr_14 > 0) else bar.close * 0.009,
-                        bar_vol=float(tail_15m[sweep_idx, 5]),
-                        adv_bar_vol=float(np.mean(tail_15m[:, 5])),
-                        is_long_sweep=(c2.dir.upper() == "LONG"),
-                    )
-                    if i6_trig:
-                        upgraded_scores = SubScores(
-                            setup=round(max(c2.sub_scores.setup, i6_score), 3),
-                            align=c2.sub_scores.align,
-                            regime=c2.sub_scores.regime,
-                            rail=c2.sub_scores.rail,
-                            news=c2.sub_scores.news,
-                        )
-                        c2 = Candidate(
-                            sig_id=c2.sig_id,
-                            ts=c2.ts,
-                            venue=c2.venue,
-                            pair=c2.pair,
-                            dir=c2.dir,
-                            strat=c2.strat,
-                            ver=c2.ver,
-                            entry_lo=c2.entry_lo,
-                            entry_hi=c2.entry_hi,
-                            sl=c2.sl,
-                            tp=c2.tp,
-                            tp_pct=c2.tp_pct,
-                            risk_pct=c2.risk_pct,
-                            notional_inr=c2.notional_inr,
-                            conf_raw=round(min(1.0, c2.conf_raw * (1.0 + 0.05 * i6_score)), 3),
-                            sub_scores=upgraded_scores,
-                            ttl_s=c2.ttl_s,
-                            max_hold_h=c2.max_hold_h,
-                            reason=f"{c2.reason} [I6 Validated score={i6_score:.2f}]",
-                            inval=c2.inval,
-                            feature_vector=[*c2.feature_vector, i6_score],
-                            leverage=c2.leverage,
-                            tier=c2.tier,
-                            ev_net=c2.ev_net,
-                            hurdle=c2.hurdle,
-                            is_futures=c2.is_futures,
-                            atr_15=c2.atr_15,
-                            max_chase_px=c2.max_chase_px,
-                        )
                     candidates.append(c2)
 
-                # S4: Positioning Fade on 15m close with 1H/4H context
-                oi_hist = self._oi_history.get(norm_sym, [])
-                delta_oi_4h = 0.0
-                if len(oi_hist) >= 2:
-                    cur_oi = oi_hist[-1][1]
-                    if (oi_hist[-1][0] - oi_hist[0][0]) >= (3.5 * 3600 * 1000):
-                        target_ts = oi_hist[-1][0] - (4 * 3600 * 1000)
-                        old_oi = oi_hist[0][1]
-                        for ts, val in oi_hist:
-                            if ts <= target_ts:
-                                old_oi = val
-                            else:
-                                break
-                        if old_oi > 0:
-                            delta_oi_4h = (cur_oi - old_oi) / old_oi
-
+                # S4: Positioning Fade on 15m close with Schmitt trigger, squeeze guard & settlement suppression
                 c4 = PositioningFadeScanner.evaluate(
                     pair=bar.symbol,
                     current_px=bar.close,
                     funding_z=funding_z,
-                    delta_oi_4h_pct=delta_oi_4h,
+                    delta_oi_4h_pct=0.0,
                     highs_15m=tail_15m[:, 2],
                     lows_15m=tail_15m[:, 3],
                     closes_15m=tail_15m[:, 4],
+                    opens_15m=tail_15m[:, 1],
                     regime=regime,
                     regime_1h=regime_1h,
                     confluence_cfg=conf_cfg,
+                    micro_snapshot=micro_snap,
+                    ts_ms=bar.close_ts if bar.close_ts > 0 else None,
+                    schmitt_registry=self._s4_schmitt,
+                    risk_cfg=self.config.risk,
                 )
                 if c4:
                     candidates.append(c4)
 
             # S3: Coil Release on 15m close aligned with 1H/4H context
-            if has_valid_4h_regime and len(tail_15m) >= 50:
+            if has_valid_4h_regime and len(tail_15m) >= 30:
                 c3 = CoilReleaseScanner.evaluate(
                     pair=bar.symbol,
                     highs_15m=tail_15m[:, 2],
@@ -875,23 +880,25 @@ class StrategistService:
                     funding_rate=funding_rate,
                     regime_1h=regime_1h,
                     confluence_cfg=conf_cfg,
+                    micro_snapshot=micro_snap,
+                    atr_1h=atr_1h_val,
+                    highs_1h=tail_1h[:, 2] if len(tail_1h) >= 15 else None,
+                    lows_1h=tail_1h[:, 3] if len(tail_1h) >= 15 else None,
+                    closes_1h=tail_1h[:, 4] if len(tail_1h) >= 15 else None,
+                    risk_cfg=self.config.risk,
+                    now_ms=bar.close_ts if bar.close_ts > 0 else None,
                 )
                 if c3:
                     candidates.append(c3)
 
-            # S5 & S6: O(1) intraday VWAP Exhaustion & Session ORB Retest on 15m close
-            adx_1h = (
-                compute_adx_pure(tail_1h[:, 2].tolist(), tail_1h[:, 3].tolist(), tail_1h[:, 4].tolist(), 14)
-                if len(tail_1h) >= 29
-                else float("nan")
-            )
-            atr_15_val = feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0
+            # S5 & S6: O(1) intraday VWAP Reclaim & Session ORB Breakout on 15m close
             c5 = self.s5_scanner.on_bar_15m(
                 pair=bar.symbol,
                 bar=bar,
                 adx_1h=adx_1h,
                 atr_15=atr_15_val if atr_15_val > 0 else None,
                 risk_cfg=self.config.risk,
+                micro_snapshot=micro_snap,
             )
             if c5:
                 candidates.append(c5)
@@ -907,6 +914,8 @@ class StrategistService:
                     atr_15=eff_atr_15,
                     slope_4h=slope_4h if has_valid_4h_regime else float("nan"),
                     risk_cfg=self.config.risk,
+                    micro_snapshot=micro_snap,
+                    atr_1h=atr_1h_val,
                 )
                 if c6:
                     candidates.append(c6)
@@ -914,6 +923,8 @@ class StrategistService:
         for raw_cand in candidates:
             if raw_cand.strat != "S1-BASIS" and bar.venue and raw_cand.venue != bar.venue:
                 raw_cand = msgspec.structs.replace(raw_cand, venue=bar.venue)
+            if micro_snap is not None and raw_cand.strat != "S1-BASIS":
+                raw_cand = msgspec.structs.replace(raw_cand, rvol_tod=micro_snap.rvol_tod, bar_dr=micro_snap.dr)
             await self._process_and_publish_candidate(raw_cand, bar, norm_sym, tail_15m, tail_1h)
 
     def calculate_risk_and_notional(
@@ -1223,11 +1234,32 @@ class StrategistService:
         )
         e_i13 = 1.0 if i13_targets.get("valid", False) else 0.0
         strat_u = raw_cand.strat.upper()
-        if ("S5" in strat_u or "S6" in strat_u) and raw_cand.tp and raw_cand.tp[0] > 0.0:
+        if raw_cand.tp and raw_cand.tp[0] > 0.0:
             final_tp = list(raw_cand.tp)
         else:
             final_tp = [i13_targets["tp1"], i13_targets["tp2"], 0.0] if i13_targets.get("valid") else raw_cand.tp
         target_px = final_tp[0] if final_tp and final_tp[0] > 0 else (entry_mid * 1.015)
+
+        # v1.1 Hard Cost Gate B0 & TP2 Feasibility Gate (S3/S6)
+        b0_res = evaluate_b0_cost_gate(
+            raw_cand.pair,
+            entry_mid,
+            raw_cand.sl,
+            max_cost_ratio=float(getattr(self.config.risk, "max_cost_ratio", 0.15) or 0.15),
+            rt_cost_bps_map=getattr(self.config.risk, "rt_cost_bps", None),
+        )
+        if not b0_res.passed:
+            self.kill_funnel.record(raw_cand.strat, "STRAT_B0_COST_GATE")
+            logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by B0 Cost Gate: {b0_res.rejection_reason}")
+            return
+
+        if "S3" in strat_u or "S6" in strat_u:
+            feat_1h_gate = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
+            atr_1h_gate = feat_1h_gate.atr_14 if (feat_1h_gate and feat_1h_gate.atr_14 > 0) else 0.0
+            if atr_1h_gate > 0.0 and not check_tp2_feasibility(abs(entry_mid - raw_cand.sl), atr_1h_gate):
+                self.kill_funnel.record(raw_cand.strat, "STRAT_TP2_FEASIBILITY")
+                logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by TP2 Feasibility Gate (3*SL > 2.2*ATR1h)")
+                return
 
         # I14: Carry Tilt & ADL Queue Directional Bias (w=0.04)
         _, adl_side_pre = evaluate_i14_adl_tilt(
@@ -1428,6 +1460,8 @@ class StrategistService:
                     else (entry_mid - 0.25 * (raw_cand.atr_15 or atr_val))
                 )
             ),
+            rvol_tod=float(getattr(raw_cand, "rvol_tod", 0.0) or 0.0),
+            bar_dr=float(getattr(raw_cand, "bar_dr", 0.0) or 0.0),
         )
         assert cand.quote_currency in ("USDT", "INR", "USD"), f"Invalid quote_currency {cand.quote_currency}"
 

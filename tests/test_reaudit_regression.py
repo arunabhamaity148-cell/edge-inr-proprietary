@@ -263,12 +263,12 @@ async def test_binance_and_coindcx_depth_sub_dollar_precision_and_nan_guard():
 
 
 def test_cost_model_15_pair_default_tier_floors():
-    """resolve_tier_floor_pct & compute_hybrid_atr_hurdle cover all 15 pairs without risk_cfg."""
-    assert resolve_tier_floor_pct("XAUUSDT") == pytest.approx(0.0065)
+    """resolve_tier_floor_pct & compute_hybrid_atr_hurdle cover v1.1 tiers without risk_cfg."""
+    assert resolve_tier_floor_pct("XAUUSDT") == pytest.approx(0.0025)
     assert resolve_tier_floor_pct("BNBUSDT") == pytest.approx(0.0075)
-    assert resolve_tier_floor_pct("UNIUSDT") == pytest.approx(0.0120)
-    assert resolve_tier_floor_pct("AAVEUSDT") == pytest.approx(0.0120)
-    assert compute_hybrid_atr_hurdle("XAUUSDT", "1h", atr_val=None, entry_price=2600.0, risk_cfg=None) == pytest.approx(0.0065)
+    assert resolve_tier_floor_pct("UNIUSDT") == pytest.approx(0.0085)
+    assert resolve_tier_floor_pct("AAVEUSDT") == pytest.approx(0.0085)
+    assert compute_hybrid_atr_hurdle("XAUUSDT", "1h", atr_val=None, entry_price=2600.0, risk_cfg=None) == pytest.approx(0.0025)
 
 
 @pytest.mark.asyncio

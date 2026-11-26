@@ -15,7 +15,7 @@ from edge.config import EdgeConfig, RiskLimitsConfig, TelegramConfig, load_confi
 from edge.features.regime import RegimeState
 from edge.ingest.binance import BinanceFeed
 from edge.store.db import Database, init_db
-from edge.strategies.confluence import CoreAnchoredConfluence, EWMAStandardizer, compute_adx_pure
+from edge.strategies.confluence import CoreAnchoredConfluence, EWMAStandardizer
 from edge.strategies.s1_basis import BasisSnapScanner
 from edge.strategies.s2_sweep import SweepFailScanner
 from edge.strategies.s3_coil import CoilReleaseScanner
@@ -89,16 +89,19 @@ def test_ewma_standardizer_and_core_anchored_confluence() -> None:
 
 
 def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
-    # S1: Basis Snap (1h trigger, CoinDCX discount relative to Binance fair value)
+    import math
+
+    # S1: Basis Snap (v1.1 1m OU log-basis mean-reversion trigger)
     s1 = BasisSnapScanner()
-    prem_hist = np.array([0.0022, -0.0022, 0.0010, -0.0010, 0.0018, -0.0018, 0.0005] * 4, dtype=np.float64)
+    b_vals = [12.0 * math.sin(k * 0.35) + 3.0 * math.cos(k * 0.7) for k in range(60)]
+    prem_hist = np.array([math.exp(x / 10000.0) - 1.0 for x in b_vals], dtype=np.float64)
     h_1h = np.array([60500.0] * 20, dtype=np.float64)
     l_1h = np.array([59500.0] * 20, dtype=np.float64)
     c_1h = np.array([60000.0] * 20, dtype=np.float64)
     reg_chop = RegimeState("CHOP", "VOL_MED", 60000.0, 60000.0, 0.0, 0.5)
     cand_s1 = s1.evaluate(
         pair="B-BTC_USDT",
-        coindcx_mid=59750.0,  # ~ -41.7 bps discount (~ -2.1 sigma) -> LONG snap
+        coindcx_mid=59450.0,  # ~ -92 bps discount -> clears |z_b| >= 2.40 and 1.60 * RT_cost_bps
         binance_mid=60000.0,
         usdt_inr_mid=1.0,
         premium_history=prem_hist,
@@ -111,7 +114,7 @@ def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
     assert cand_s1.dir == "LONG"
     assert cand_s1.tier in ("T1", "T2")
 
-    # S2: Sweep Fail (15m liquidity sweep rejection + displacement FVG + 1h MTF context)
+    # S2: Sweep+Reclaim on bar t (15m trigger + A_t >= 2.0 + ADX_1h < 34)
     s2 = SweepFailScanner()
     base = np.full(32, 100.0, dtype=np.float64)
     opens_15 = base.copy()
@@ -119,20 +122,13 @@ def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
     highs_15 = base + 0.5
     lows_15 = base - 0.5
     vols_15 = np.full(32, 100.0, dtype=np.float64)
-    # Bar [-3]: prior swing reference; Bar [-2]: sharp long lower wick sweep; Bar [-1]: bullish displacement leaving FVG
-    lows_15[-10] = 98.5
-    highs_15[-3] = 99.6
-    lows_15[-3] = 98.8
-    opens_15[-2] = 99.1
-    closes_15[-2] = 99.5
-    highs_15[-2] = 99.6
-    lows_15[-2] = 96.0  # Deep sweep wick (< swing_low) closing back inside body
-    opens_15[-1] = 99.6
-    closes_15[-1] = 101.6  # Strong displacement close > sweep_high
-    highs_15[-1] = 101.7
-    lows_15[-1] = 99.9  # Gap vs highs_15[-3] (99.6 < 99.9 -> bullish FVG!)
-    vols_15[-2] = 180.0
-    vols_15[-1] = 260.0
+    lows_15[-10] = 98.5  # L20
+    # Bar [-1]: Sweep_d(+1) overshoot 98.5 - 97.6 = 0.90 (~0.9*ATR15), close 99.6 (> L20 + 0.05*ATR15), lower wick >= 0.45 range
+    opens_15[-1] = 99.4
+    closes_15[-1] = 99.6
+    highs_15[-1] = 99.9
+    lows_15[-1] = 97.6
+    vols_15[-1] = 300.0
     reg_up = RegimeState("TREND_UP", "VOL_MED", 100.5, 99.0, 0.002, 0.55)
     cand_s2 = s2.evaluate(
         pair="SOL_USDT",
@@ -144,27 +140,28 @@ def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
         regime=reg_up,
         funding_z=-1.0,
         regime_1h=reg_up,
+        absorption_ratio=2.30,
+        dr=0.35,
+        z_cvd_div=-1.80,
+        doi_15m=-0.0025,
+        oi_valid=True,
+        adx_1h=22.0,
     )
     assert cand_s2 is not None
     assert cand_s2.dir == "LONG"
 
-    # S3: Coil Release (15m breakout after tight BB coil with 1h alignment)
+    # S3: Coil Release (BBW/KCW < 1.0 for >= 4 bars + RVOL_tod >= 1.8 + dr >= 0.25)
     s3 = CoilReleaseScanner()
-    # Start with wide volatility then compress tightly for the last 22 bars before breakout
-    c_s3 = np.concatenate(
-        [
-            np.array([100.0 + (2.0 if i % 2 == 0 else -2.0) for i in range(30)], dtype=np.float64),
-            np.array([100.0 + (0.08 if i % 2 == 0 else -0.08) for i in range(29)], dtype=np.float64),
-            np.array([102.2], dtype=np.float64),
-        ]
-    )
-    o_s3 = np.concatenate([c_s3[:-1] - 0.04, np.array([100.0], dtype=np.float64)])
-    h_s3 = c_s3 + 0.35
-    l_s3 = c_s3 - 0.35
-    h_s3[-1] = 102.4
-    l_s3[-1] = 99.9
+    c_s3 = np.array([100.0 + (0.12 if i % 2 == 0 else -0.12) for i in range(59)] + [102.2], dtype=np.float64)
+    o_s3 = np.concatenate([c_s3[:-1] - 0.04, np.array([100.2], dtype=np.float64)])
+    h_s3 = c_s3 + 0.50
+    l_s3 = c_s3 - 0.50
+    h_s3[-1] = 102.3
+    l_s3[-1] = 100.1
     v_s3 = np.full(60, 100.0, dtype=np.float64)
     v_s3[-1] = 240.0
+    tb_s3 = np.full(60, 50.0, dtype=np.float64)
+    tb_s3[-1] = 200.0
     cand_s3 = s3.evaluate(
         pair="ETH_USDT",
         highs_15m=h_s3,
@@ -172,6 +169,7 @@ def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
         opens_15m=o_s3,
         closes_15m=c_s3,
         volumes_15m=v_s3,
+        taker_buy_vols_15m=tb_s3,
         regime=RegimeState("TREND_UP", "VOL_LOW", 100.2, 99.5, 0.002, 0.25),
         funding_rate=0.0001,
         regime_1h=reg_up,
@@ -180,22 +178,37 @@ def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
     assert cand_s3.dir == "LONG"
     assert cand_s3.atr_15 > 0.0
 
-    # S4: Positioning Fade (15m primary trigger with crowded funding & OI surge)
+    # S4: Positioning Fade (Schmitt ARMED + Sweep_d(-1) + A_t >= 2.20)
     s4 = PositioningFadeScanner()
-    h_s4 = np.full(30, 0.505, dtype=np.float64)
-    l_s4 = np.full(30, 0.495, dtype=np.float64)
-    c_s4 = np.full(30, 0.500, dtype=np.float64)
+    h_s4 = np.full(30, 0.504, dtype=np.float64)
+    l_s4 = np.full(30, 0.496, dtype=np.float64)
+    o_s4 = np.full(30, 0.500, dtype=np.float64)
+    c_s4 = np.full(30, 0.501, dtype=np.float64)
+    h_s4[12] = 0.506
+    h_s4[-1] = 0.511
+    l_s4[-1] = 0.500
+    o_s4[-1] = 0.502
+    c_s4[-1] = 0.501
     cand_s4 = s4.evaluate(
         pair="XRP_USDT",
-        current_px=0.500,
+        current_px=0.501,
         funding_z=2.4,
-        delta_oi_4h_pct=0.09,
+        delta_oi_4h_pct=-0.02,
         highs_15m=h_s4,
         lows_15m=l_s4,
+        opens_15m=o_s4,
         closes_15m=c_s4,
+        volumes_15m=np.full(30, 100.0),
         regime=RegimeState("CHOP", "VOL_MED", 0.50, 0.50, 0.0, 0.5),
-        sweep_failure=True,
-        regime_1h=RegimeState("CHOP", "VOL_MED", 0.50, 0.50, 0.0, 0.5),
+        absorption_ratio=2.50,
+        dr=-0.10,
+        z_cvd_div=1.90,
+        doi_15m=-0.0030,
+        doi_45m=-0.0040,
+        oi_valid=True,
+        er_16=0.20,
+        ts_ms=1_752_552_000_000,
+        schmitt_registry={},
     )
     assert cand_s4 is not None
     assert cand_s4.dir == "SHORT"
@@ -234,12 +247,12 @@ def test_config_15_pairs_and_stream_count() -> None:
     pub_url = feed.build_public_stream_url()
     mkt_url = feed.build_market_stream_url()
     assert "depth20@500ms" in pub_url
-    assert "@aggTrade" in pub_url
+    assert "@aggTrade" not in pub_url  # v1.1 eliminates @aggTrade
     assert "!markPrice@arr@1s" in mkt_url
     assert "@markPrice@1s" not in mkt_url
     pub_streams = pub_url.split("streams=", 1)[1].split("/")
     mkt_streams = mkt_url.split("streams=", 1)[1].split("/")
-    assert len(pub_streams) == len(expected_15) * 2  # 15*depth20@500ms + 15*aggTrade
+    assert len(pub_streams) == len(expected_15)  # 15*depth20@500ms only
     assert len(mkt_streams) == (len(expected_15) * 2 + 2)  # 15*2 klines + !markPrice@arr@1s + !forceOrder@arr
     assert (len(pub_streams) + len(mkt_streams)) < 200
 
@@ -271,22 +284,24 @@ async def test_mark_price_array_frame_filters_15_symbols_and_xau_safely() -> Non
 
 
 def test_cluster_and_net_btc_beta_risk_caps() -> None:
-    assert get_cluster_id("BTC_USDT") == "C1"
-    assert get_cluster_id("XAUUSDT") == "C6"
-    assert get_cluster_id("AAVE_USDT") == "C4"
+    assert get_cluster_id("BTC_USDT") == "C1_MAJORS"
+    assert get_cluster_id("XAUUSDT") == "C4_GOLD"
+    assert get_cluster_id("AAVE_USDT") == "C3_DEFI"
+    assert get_cluster_id("SOL_USDT") == "C2_HIGHBETA"
 
-    tracker = EWMABetaTracker(span=20)
+    tracker = EWMABetaTracker()
     btc_p, eth_p, xau_p = 90000.0, 3000.0, 2700.0
-    for i in range(1, 20):
+    for i in range(1, 30):
         btc_p *= 1.005 if i % 2 == 0 else 0.996
         eth_p *= 1.006 if i % 2 == 0 else 0.995
         tracker.update("BTC", btc_p)
         tracker.update("ETH", eth_p, btc_price=btc_p)
         tracker.update("XAU", xau_p, btc_price=btc_p)
-    assert tracker.get_beta("XAU") == pytest.approx(0.02)
-    assert 0.5 < tracker.get_beta("ETH") < 2.0
+    assert tracker.get_beta("XAU") == pytest.approx(0.0)
+    assert 0.5 < tracker.get_beta("ETH") <= 2.20
 
-    base_r = 0.005
+    base_r = 0.008
+    # C2_HIGHBETA net cap = 1.50%: SOL(0.008) + XRP(0.008) LONG = 1.60% > 1.50%
     breaches_c2 = evaluate_portfolio_caps(
         cand_pair="XRP_USDT",
         cand_dir="LONG",
@@ -294,8 +309,9 @@ def test_cluster_and_net_btc_beta_risk_caps() -> None:
         open_positions=[OpenPositionRisk("SOL_USDT", "LONG", base_r)],
         base_risk_pct=base_r,
     )
-    assert any(code == "G17_C2_SAME_DIR_CAP" for code, _ in breaches_c2)
+    assert any("C2_HIGHBETA_NET" in msg for _, msg in breaches_c2)
 
+    # Opposite direction in C2_HIGHBETA reduces net exposure to 0% (< 1.50%) -> allowed if gross <= 2.00%
     breaches_c2_opp = evaluate_portfolio_caps(
         cand_pair="XRP_USDT",
         cand_dir="SHORT",
@@ -305,27 +321,10 @@ def test_cluster_and_net_btc_beta_risk_caps() -> None:
     )
     assert breaches_c2_opp == []
 
-    three_longs = [
-        OpenPositionRisk("BTC_USDT", "LONG", 0.002),
-        OpenPositionRisk("SOL_USDT", "LONG", 0.002),
-        OpenPositionRisk("LINK_USDT", "LONG", 0.002),
-    ]
-    assert any(
-        code == "G17_SAME_DIR_CRYPTO_CAP"
-        for code, _ in evaluate_portfolio_caps(
-            cand_pair="LTC_USDT", cand_dir="LONG", cand_risk_pct=0.002, open_positions=three_longs, base_risk_pct=base_r
-        )
-    )
-    assert (
-        evaluate_portfolio_caps(
-            cand_pair="XAU_USDT", cand_dir="LONG", cand_risk_pct=0.002, open_positions=three_longs, base_risk_pct=base_r
-        )
-        == []
-    )
-
+    # Signed Net BTC-beta cap <= 2.25%
     beta_heavy = [
-        OpenPositionRisk("BTC_USDT", "LONG", 0.005),  # +0.005 * 1.00 = 0.0050
-        OpenPositionRisk("SOL_USDT", "LONG", 0.005),  # +0.005 * 1.35 = 0.00675 -> sum 0.01175
+        OpenPositionRisk("BTC_USDT", "LONG", 0.009),  # 0.009 * 1.0 = 0.009
+        OpenPositionRisk("SOL_USDT", "LONG", 0.008),  # 0.008 * 1.35 = 0.0108 -> sum 0.0198
     ]
     cand_avax = Candidate(
         sig_id="CAP-TEST-1",
@@ -334,13 +333,13 @@ def test_cluster_and_net_btc_beta_risk_caps() -> None:
         pair="AVAX_USDT",
         dir="LONG",
         strat="S3-COIL",
-        ver="2.0",
+        ver="3.0",
         entry_lo=30.0,
         entry_hi=30.2,
         sl=29.0,
         tp=[32.0, 34.0, 0.0],
         tp_pct=[0.5, 0.5, 0.0],
-        risk_pct=0.005,
+        risk_pct=0.005,  # +0.005 * 1.35 = 0.00675 -> total 0.02655 > 0.0225!
         notional_inr=1000.0,
         conf_raw=0.88,
         sub_scores=SubScores(0.85, 0.85, 0.85, 0.85, 0.90),
@@ -366,15 +365,11 @@ def test_cluster_and_net_btc_beta_risk_caps() -> None:
 def test_s5_vwap_exhaustion_regime_and_reset() -> None:
     s5 = S5VWAPScanner()
     cfg = EdgeConfig()
-    hi_seq = [100.5 + (0.2 if i % 2 == 0 else -0.2) for i in range(40)]
-    lo_seq = [99.5 + (0.2 if i % 2 == 0 else -0.2) for i in range(40)]
-    cl_seq = [100.0 + (0.1 if i % 2 == 0 else -0.1) for i in range(40)]
-    adx_val = compute_adx_pure(hi_seq, lo_seq, cl_seq)
-    assert adx_val < 25.0
 
+    # Start at 00:00 UTC: bars 1-12 (00:00-03:00 UTC) must be suppressed
     day1_base = int(datetime(2026, 7, 15, 0, 0, tzinfo=UTC).timestamp() * 1000)
-    for i in range(9):
-        px = 100.0 + (0.12 if i % 2 == 0 else -0.12)
+    for i in range(12):
+        px = 100.0 + (0.15 if i % 2 == 0 else -0.15)
         res = s5.on_bar_15m(
             pair="BTC_USDT",
             bar=_make_bar(
@@ -387,40 +382,70 @@ def test_s5_vwap_exhaustion_regime_and_reset() -> None:
                 volume=100.0,
                 taker_buy_vol=50.0,
             ),
-            adx_1h=adx_val,
-            atr_15=2.0,
+            adx_1h=18.0,
+            atr_15=1.0,
             risk_cfg=cfg.risk,
         )
         assert res is None
 
-    blocked_bar = _make_bar(
-        open_ts_ms=day1_base + 9 * 900_000,
-        close_ts_ms=day1_base + 10 * 900_000,
-        open_px=100.2,
-        high_px=104.5,
-        low_px=100.0,
-        close_px=104.0,
-        volume=10.0,
-        taker_buy_vol=9.8,
-    )
-    assert s5.on_bar_15m(pair="BTC_USDT", bar=blocked_bar, adx_1h=28.0, atr_15=2.0, risk_cfg=cfg.risk) is None
+    # Bar 13-18 (03:00-04:15 UTC): wide balanced oscillation (sigma_vwap ~ 1.4) so +0.75 sigma TP1 clears 1.5R & B0
+    for j in range(12, 18):
+        px = 102.5 if j % 2 == 0 else 97.5
+        s5.on_bar_15m(
+            pair="BTC_USDT",
+            bar=_make_bar(
+                open_ts_ms=day1_base + j * 900_000,
+                close_ts_ms=day1_base + (j + 1) * 900_000,
+                open_px=px,
+                high_px=px + 0.3,
+                low_px=px - 0.3,
+                close_px=px,
+                volume=100.0,
+                taker_buy_vol=50.0,
+            ),
+            atr_15=1.0,
+            risk_cfg=cfg.risk,
+            er_16=0.20,
+        )
 
     ext_bar = _make_bar(
-        open_ts_ms=day1_base + 10 * 900_000,
-        close_ts_ms=day1_base + 11 * 900_000,
-        open_px=102.0,
-        high_px=105.2,
-        low_px=101.8,
-        close_px=105.0,
-        volume=8.0,
-        taker_buy_vol=7.9,
+        open_ts_ms=day1_base + 18 * 900_000,
+        close_ts_ms=day1_base + 19 * 900_000,
+        open_px=100.2,
+        high_px=104.8,
+        low_px=100.2,
+        close_px=104.5,
+        volume=20.0,
+        taker_buy_vol=16.0,
     )
-    cand = s5.on_bar_15m(pair="BTC_USDT", bar=ext_bar, adx_1h=18.5, atr_15=2.0, risk_cfg=cfg.risk)
+    assert s5.on_bar_15m(pair="BTC_USDT", bar=ext_bar, atr_15=1.0, risk_cfg=cfg.risk, er_16=0.20) is None
+
+    # Bar 20 (reclaim back inside |z_vwap_t| < 2.00) with A_t >= 1.80, d * dr >= 0 (SHORT -> dr <= 0), SL clears B0 (>= 75.3 bps)
+    reclaim_bar = _make_bar(
+        open_ts_ms=day1_base + 19 * 900_000,
+        close_ts_ms=day1_base + 20 * 900_000,
+        open_px=102.7,
+        high_px=102.95,
+        low_px=102.3,
+        close_px=102.5,
+        volume=80.0,
+        taker_buy_vol=20.0,
+    )
+    cand = s5.on_bar_15m(
+        pair="BTC_USDT",
+        bar=reclaim_bar,
+        atr_15=1.0,
+        risk_cfg=cfg.risk,
+        absorption_ratio=2.10,
+        dr=-0.30,
+        er_16=0.20,
+    )
     assert cand is not None
     assert cand.strat == "S5-VWAP"
     assert cand.dir == "SHORT"
-    assert cand.atr_15 == pytest.approx(2.0)
+    assert cand.atr_15 == pytest.approx(1.0)
 
+    # New UTC day reset suppresses early bars again
     day2_base = int(datetime(2026, 7, 16, 0, 0, tzinfo=UTC).timestamp() * 1000)
     res_day2 = s5.on_bar_15m(
         pair="BTC_USDT",
@@ -435,7 +460,7 @@ def test_s5_vwap_exhaustion_regime_and_reset() -> None:
             taker_buy_vol=9.9,
         ),
         adx_1h=18.5,
-        atr_15=2.0,
+        atr_15=1.0,
         risk_cfg=cfg.risk,
     )
     assert res_day2 is None
@@ -444,15 +469,15 @@ def test_s5_vwap_exhaustion_regime_and_reset() -> None:
 def test_s6_orb_dst_london_and_ny_retest() -> None:
     s6 = S6ORBScanner()
     cfg = EdgeConfig()
-    lon_bst_open = int(datetime(2026, 7, 15, 7, 0, tzinfo=UTC).timestamp() * 1000)
+    lon_open = int(datetime(2026, 7, 15, 7, 0, tzinfo=UTC).timestamp() * 1000)
     assert (
         s6.on_bar_15m(
             pair="ETH_USDT",
             bar=_make_bar(
-                open_ts_ms=lon_bst_open,
-                close_ts_ms=lon_bst_open + 900_000,
+                open_ts_ms=lon_open,
+                close_ts_ms=lon_open + 900_000,
                 open_px=100.0,
-                high_px=100.5,
+                high_px=100.6,
                 low_px=99.5,
                 close_px=100.2,
                 volume=100.0,
@@ -468,8 +493,8 @@ def test_s6_orb_dst_london_and_ny_retest() -> None:
         s6.on_bar_15m(
             pair="ETH_USDT",
             bar=_make_bar(
-                open_ts_ms=lon_bst_open + 900_000,
-                close_ts_ms=lon_bst_open + 1_800_000,
+                open_ts_ms=lon_open + 900_000,
+                close_ts_ms=lon_open + 1_800_000,
                 open_px=100.2,
                 high_px=100.8,
                 low_px=99.9,
@@ -487,32 +512,37 @@ def test_s6_orb_dst_london_and_ny_retest() -> None:
     cand_lon = s6.on_bar_15m(
         pair="ETH_USDT",
         bar=_make_bar(
-            open_ts_ms=lon_bst_open + 1_800_000,
-            close_ts_ms=lon_bst_open + 2_700_000,
+            open_ts_ms=lon_open + 1_800_000,
+            close_ts_ms=lon_open + 2_700_000,
             open_px=100.6,
             high_px=101.4,
             low_px=100.5,
             close_px=101.3,
-            volume=150.0,
-            taker_buy_vol=110.0,
+            volume=220.0,
+            taker_buy_vol=170.0,
         ),
         atr_15=1.0,
         slope_4h=0.001,
         risk_cfg=cfg.risk,
+        rvol_tod=2.20,
+        dr=0.54,
+        vwap_px=100.5,
+        atr_1h=2.5,
     )
     assert cand_lon is not None
     assert "LONDON-LONG" in cand_lon.sig_id
-    assert cand_lon.sl == pytest.approx((99.5 + 100.8) / 2.0)
+    # London s_cap=1.35: OR_30m = 1.3 -> min(1.35, 1.3 + 0.2) = 1.35 * ATR15 -> SL = 101.3 - 1.35
+    assert cand_lon.sl == pytest.approx(101.3 - 1.35)
 
-    ny_est_open = int(datetime(2026, 1, 15, 14, 30, tzinfo=UTC).timestamp() * 1000)
+    ny_open = int(datetime(2026, 1, 15, 13, 30, tzinfo=UTC).timestamp() * 1000)
     assert (
         s6.on_bar_15m(
             pair="SOL_USDT",
             bar=_make_bar(
-                open_ts_ms=ny_est_open,
-                close_ts_ms=ny_est_open + 900_000,
+                open_ts_ms=ny_open,
+                close_ts_ms=ny_open + 900_000,
                 open_px=150.0,
-                high_px=151.0,
+                high_px=151.3,
                 low_px=149.8,
                 close_px=149.9,
                 volume=100.0,
@@ -527,18 +557,22 @@ def test_s6_orb_dst_london_and_ny_retest() -> None:
     cand_ny = s6.on_bar_15m(
         pair="SOL_USDT",
         bar=_make_bar(
-            open_ts_ms=ny_est_open + 1_800_000,
-            close_ts_ms=ny_est_open + 2_700_000,
+            open_ts_ms=ny_open + 1_800_000,
+            close_ts_ms=ny_open + 2_700_000,
             open_px=149.9,
             high_px=150.0,
-            low_px=149.2,
-            close_px=149.4,
-            volume=120.0,
-            taker_buy_vol=30.0,
+            low_px=149.0,
+            close_px=149.2,
+            volume=230.0,
+            taker_buy_vol=40.0,
         ),
         atr_15=1.0,
         slope_4h=-0.001,
         risk_cfg=cfg.risk,
+        rvol_tod=2.30,
+        dr=-0.65,
+        vwap_px=150.0,
+        atr_1h=2.5,
     )
     assert cand_ny is not None
     assert "NY-SHORT" in cand_ny.sig_id
@@ -734,11 +768,12 @@ async def test_t15s_post_close_delay_and_execution_audit(tmp_path: Path, monkeyp
 
 @pytest.mark.asyncio
 async def test_forensic_fixes_s6_dst_s5_nan_custom_tps_cohort_and_forceorder() -> None:
-    # 1. S6 DST spring-forward Sunday (2026-03-08 01:00 UTC -> must still resolve NY EDT 13:30 UTC, not yesterday's EST!)
-    s6 = S6ORBScanner()
-    early_sunday = datetime(2026, 3, 8, 1, 0, tzinfo=UTC)
-    s6._get_utc_session_minutes(early_sunday)
-    assert s6._tz_day_cache["2026-03-08"][1] == (13 * 60 + 30)
+    # 1. S6 Asia 00:00 / London 07:00 / NY 13:30 UTC schedule check
+    from edge.strategies.s6_orb import _SESSION_SPECS
+
+    assert _SESSION_SPECS["ASIA"][0] == 0
+    assert _SESSION_SPECS["LONDON"][0] == 7 * 60
+    assert _SESSION_SPECS["NY"][0] == (13 * 60 + 30)
 
     # 2. S5 rejects NaN high/low cleanly without poisoning internal accumulators
     s5 = S5VWAPScanner()
@@ -822,16 +857,16 @@ async def test_forensic_fixes_s6_dst_s5_nan_custom_tps_cohort_and_forceorder() -
     emitted_s6 = bus.publish.call_args[0][1]
     assert emitted_s6.tp == [50900.0, 51100.0, 0.0]
 
-    # S5/S6 must always get Cohort B + honor RiskLimitsConfig.default_risk_pct for beta cap
+    # S5/S6 must always get Cohort B + honor RiskLimitsConfig.default_risk_pct and v1.1 C1_MAJORS cap
     custom_cfg = EdgeConfig(
         risk=RiskLimitsConfig(default_risk_pct=0.010, max_concurrent_positions=5),
     )
     engine = VetoEngine(custom_cfg)
     dec_s6 = engine.evaluate(
         emitted_s6,
-        GateContext.create_valid(open_position_risks=[OpenPositionRisk("ETH_USDT", "LONG", 0.010)]),
+        GateContext.create_valid(open_position_risks=[OpenPositionRisk("ETH_USDT", "LONG", 0.007)]),
     )
-    assert dec_s6.passed is True  # |0.011 + 0.005| = 0.016 <= 2.5 * 0.010 = 0.025 (uses default_risk_pct!)
+    assert dec_s6.passed is True
     assert dec_s6.cohort == "B"
 
     # 4. Malformed forceOrder frame does not raise

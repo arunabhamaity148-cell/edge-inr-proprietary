@@ -1,29 +1,91 @@
-"""EDGE/INR Strategy 4: POSN-FADE.
+"""EDGE/INR Strategy 4: POSN-FADE (v1.1 Squeeze Guard + Schmitt Trigger + Sweep Confirmation)."""
 
-Blueprint §2:
-- Hypothesis: Extreme funding + rising Open Interest (OI) with stalling price signals stacked leverage.
-- Forced liquidations and unwinds trigger sharp mean reversion.
-"""
+from __future__ import annotations
 
+import math
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from edge.bus.schemas import Candidate, SubScores
+from edge.execution.cost_model import evaluate_b0_cost_gate, extract_base_coin, get_tier_sl_floor_dist
 from edge.features.indicators import atr
 from edge.features.regime import RegimeState
-from edge.strategies.confluence import CoreAnchoredConfluence, EWMAStandardizer, clip_z
+from edge.features.sniper_edges import (
+    MicrostructureSnapshot,
+    compute_absorption_ratio,
+    compute_bar_delta,
+    compute_kaufman_er,
+)
+from edge.strategies.confluence import CoreAnchoredConfluence, clip_z, detect_sweep_reclaim
+
+
+@dataclass(slots=True)
+class SchmittEpisodeState:
+    """Per-(symbol, side) Schmitt Trigger state: ARMED <-> CONSUMED."""
+
+    status: str = "ARMED"
+    below_one_streak: int = 0
+    last_bar_ts: int = 0
+
+
+def is_near_funding_settlement(ts_val: int | float, symbol: str, window_s: float = 1800.0) -> bool:
+    """Return True if timestamp lies within +/- window_s (default 30m) of funding settlement."""
+    if not math.isfinite(float(ts_val)) or ts_val <= 0:
+        return False
+    ts_s = float(ts_val) / 1000.0 if ts_val > 1e11 else float(ts_val)
+    coin = extract_base_coin(symbol)
+    interval_s = 14400.0 if coin == "XAU" else 28800.0  # 4h XAUUSDT, 8h default
+    rem = ts_s % interval_s
+    dist_s = min(rem, interval_s - rem)
+    return dist_s <= window_s
 
 
 class PositioningFadeScanner:
-    """Scans for extreme leverage crowding divergences to fade overextended positions (15m + MTF)."""
+    """v1.1 Positioning Fade with Squeeze/Trend Veto, Schmitt Episode Lock & Sweep Confirmation."""
 
     STRAT_ID = "S4-POSN"
-    VERSION = "1.6"
+    VERSION = "2.0"
     MAX_HOLD_H = 24
     TTL_S = 600
     _CONFLUENCE = CoreAnchoredConfluence(anchor_t1_z=1.2, anchor_t2_z=1.0)
+    _DEFAULT_SCHMITT: dict[tuple[str, str], SchmittEpisodeState] = {}
+
+    @classmethod
+    def reset_default_state(cls) -> None:
+        cls._DEFAULT_SCHMITT.clear()
+
+    @classmethod
+    def _update_schmitt_rearm(
+        cls,
+        registry: dict[tuple[str, str], SchmittEpisodeState],
+        norm_sym: str,
+        side: str,
+        abs_fz: float,
+        bar_ts: int = 0,
+    ) -> SchmittEpisodeState:
+        key = (norm_sym, side)
+        st = registry.get(key)
+        if st is None:
+            st = SchmittEpisodeState()
+            registry[key] = st
+        if bar_ts > 0 and bar_ts <= st.last_bar_ts:
+            return st
+        if bar_ts > 0:
+            st.last_bar_ts = bar_ts
+
+        if st.status == "CONSUMED":
+            if abs_fz < 1.0:
+                st.below_one_streak += 1
+                if st.below_one_streak >= 2:
+                    st.status = "ARMED"
+                    st.below_one_streak = 0
+            else:
+                st.below_one_streak = 0
+        return st
 
     @classmethod
     def evaluate(
@@ -31,63 +93,151 @@ class PositioningFadeScanner:
         pair: str,
         current_px: float,
         funding_z: float,
-        delta_oi_4h_pct: float,
+        delta_oi_4h_pct: float = 0.0,
         highs_1h: np.ndarray | None = None,
         lows_1h: np.ndarray | None = None,
         closes_1h: np.ndarray | None = None,
         regime: RegimeState | None = None,
         sweep_failure: bool = True,
-        highs_15m: np.ndarray | None = None,
-        lows_15m: np.ndarray | None = None,
-        closes_15m: np.ndarray | None = None,
+        highs_15m: np.ndarray | Sequence[float] | None = None,
+        lows_15m: np.ndarray | Sequence[float] | None = None,
+        closes_15m: np.ndarray | Sequence[float] | None = None,
         regime_1h: RegimeState | None = None,
         confluence_cfg: Any = None,
+        *,
+        opens_15m: np.ndarray | Sequence[float] | None = None,
+        volumes_15m: np.ndarray | Sequence[float] | None = None,
+        taker_buy_vols_15m: np.ndarray | Sequence[float] | None = None,
+        micro_snapshot: MicrostructureSnapshot | None = None,
+        absorption_ratio: float | None = None,
+        dr: float | None = None,
+        z_cvd_div: float | None = None,
+        doi_15m: float | None = None,
+        doi_45m: float | None = None,
+        oi_valid: bool | None = None,
+        er_16: float | None = None,
+        ts_ms: int | float | None = None,
+        schmitt_registry: dict[tuple[str, str], SchmittEpisodeState] | None = None,
+        risk_cfg: Any = None,
     ) -> Candidate | None:
-        """Scan positioning parameters for crowding exhaustion fade via Soft-Confluence."""
+        """Scan S4 Positioning Fade with Hard Veto, Schmitt Trigger, Settlement Suppression, and Sweep_d."""
         highs = highs_15m if highs_15m is not None else highs_1h
         lows = lows_15m if lows_15m is not None else lows_1h
         closes = closes_15m if closes_15m is not None else closes_1h
-        if current_px <= 0.0 or highs is None or lows is None or closes is None or len(closes) < 5:
+        if (
+            not (math.isfinite(current_px) and math.isfinite(funding_z))
+            or current_px <= 0.0
+            or highs is None
+            or lows is None
+            or closes is None
+            or opens_15m is None
+        ):
             return None
-        if regime is None:
-            regime = RegimeState("CHOP", "VOL_MED", current_px, current_px, 0.0, 0.5)
 
-        atr_series = atr(highs, lows, closes, 14)
-        atr_curr = float(atr_series[-1]) if len(atr_series) > 0 else (current_px * 0.01)
-        if atr_curr <= 0.0:
-            atr_curr = current_px * 0.01
-
-        short_sweep_failure = sweep_failure
-        long_sweep_failure = sweep_failure
-        if len(closes) >= 22:
-            prior_20_high = float(np.max(highs[-22:-2]))
-            prev_high = float(highs[-2])
-            prev_close = float(closes[-2])
-            short_sweep_failure = (prev_high > prior_20_high and prev_close < prior_20_high)
-
-            prior_20_low = float(np.min(lows[-22:-2]))
-            prev_low = float(lows[-2])
-            long_sweep_failure = (prev_low < prior_20_low and prev_close > prior_20_low)
-
-        # Core anchor: |funding_z| / 1.5 (>= 1.5 sigma -> 1.0 T2, >= 1.8 sigma -> 1.2 T1)
-        if abs(funding_z) < 1.5:
+        n = min(len(opens_15m), len(highs), len(lows), len(closes))
+        if n < 21:
             return None
-        direction = "SHORT" if funding_z > 0.0 else "LONG"
-        has_sweep = short_sweep_failure if direction == "SHORT" else long_sweep_failure
 
-        z_core = abs(funding_z) / 1.5
-        z_oi = clip_z(delta_oi_4h_pct * 25.0)
-        z_sweep = 2.0 if has_sweep else -0.3
-        ewma_win = int(getattr(confluence_cfg, "ewma_window", 100) or 100)
-        z_px = EWMAStandardizer.zscore_latest(
-            [float(c) for c in closes[:-1]],
-            float(current_px),
-            window=ewma_win,
-            sigma_min=max(1e-6, atr_curr * 0.25),
-            directional_sign=1.0 if direction == "SHORT" else -1.0,
+        if not math.isfinite(funding_z) or funding_z == 0.0:
+            return None
+
+        c_sign = 1 if funding_z > 0.0 else -1
+        d = -c_sign
+        direction = "LONG" if d == 1 else "SHORT"
+        norm_sym = extract_base_coin(pair) or pair.upper()
+        reg_store = schmitt_registry if schmitt_registry is not None else cls._DEFAULT_SCHMITT
+        bar_ts_int = int(ts_ms) if ts_ms is not None else 0
+
+        # Always advance Schmitt re-arm logic on each bar for both sides when funding_z < 1.0
+        opp_side = "SHORT" if direction == "LONG" else "LONG"
+        cls._update_schmitt_rearm(reg_store, norm_sym, opp_side, abs(funding_z), bar_ts=bar_ts_int)
+        st = cls._update_schmitt_rearm(reg_store, norm_sym, direction, abs(funding_z), bar_ts=bar_ts_int)
+
+        # Suppress within 30m of funding settlement (4h XAUUSDT, 8h default)
+        if ts_ms is not None and is_near_funding_settlement(ts_ms, pair, window_s=1800.0):
+            return None
+
+        if st.status != "ARMED" or abs(funding_z) < 2.0:
+            return None
+
+        h_arr = np.asarray(highs, dtype=np.float64)
+        l_arr = np.asarray(lows, dtype=np.float64)
+        c_arr = np.asarray(closes, dtype=np.float64)
+        atr_series = atr(h_arr, l_arr, c_arr, 14)
+        atr15 = float(atr_series[-1]) if len(atr_series) > 0 else 0.0
+        if not math.isfinite(atr15) or atr15 <= 0.0:
+            return None
+
+        # Resolve microstructure
+        if dr is not None:
+            eff_dr = float(dr)
+        elif micro_snapshot is not None:
+            eff_dr = micro_snapshot.dr
+        elif taker_buy_vols_15m is not None and volumes_15m is not None and len(volumes_15m) == n:
+            _, eff_dr = compute_bar_delta(float(taker_buy_vols_15m[-1]), float(volumes_15m[-1]))
+        else:
+            return None
+
+        if absorption_ratio is not None:
+            eff_at = float(absorption_ratio)
+        elif micro_snapshot is not None:
+            eff_at = micro_snapshot.absorption_ratio
+        elif taker_buy_vols_15m is not None and volumes_15m is not None and len(volumes_15m) == n:
+            win_v = volumes_15m[max(0, n - 49) : n - 1]
+            v_base = float(np.mean(win_v)) if len(win_v) > 0 else float(volumes_15m[-1])
+            b_delta, _ = compute_bar_delta(float(taker_buy_vols_15m[-1]), float(volumes_15m[-1]))
+            eff_at = compute_absorption_ratio(b_delta, v_base, float(closes[-1]), float(opens_15m[-1]), atr15)
+        else:
+            return None
+
+        eff_z_div = float(z_cvd_div) if z_cvd_div is not None else (micro_snapshot.z_cvd_div if micro_snapshot else 0.0)
+        eff_doi_15m = float(doi_15m) if doi_15m is not None else (micro_snapshot.doi_15m if micro_snapshot else 0.0)
+        eff_doi_45m = float(doi_45m) if doi_45m is not None else (micro_snapshot.doi_45m if micro_snapshot else 0.0)
+        eff_oi_valid = bool(oi_valid) if oi_valid is not None else (micro_snapshot.oi_valid if micro_snapshot else False)
+        eff_er16 = (
+            float(er_16)
+            if er_16 is not None
+            else (micro_snapshot.er_16 if micro_snapshot is not None else compute_kaufman_er(closes, 16))
         )
-        struct_trend = regime_1h.trend if regime_1h is not None else regime.trend
-        z_mtf = 1.2 if struct_trend == "CHOP" else 0.5
+
+        if not all(math.isfinite(x) for x in (eff_dr, eff_at, eff_z_div, eff_doi_15m, eff_doi_45m, eff_er16)):
+            return None
+
+        # Hard Veto (Squeeze / Trend)
+        if eff_oi_valid and (eff_doi_15m > 0.0035 or eff_doi_45m > 0.0080) and ((c_sign * eff_dr) > 0.18):
+            return None
+        if eff_er16 >= 0.45 and len(closes) >= 17:
+            c_diff = float(closes[-1]) - float(closes[-17])
+            trend_sign = 1 if c_diff > 0.0 else (-1 if c_diff < 0.0 else 0)
+            if trend_sign == c_sign:
+                return None
+
+        # Mandatory Confirmation: Sweep_d(t) + OI deceleration/absorption + Flow exhaustion/CVD div
+        swept, wick_extreme = detect_sweep_reclaim(d, opens_15m, highs, lows, closes, atr15)
+        if not swept:
+            return None
+
+        oi_confirm = (not eff_oi_valid) or (eff_doi_15m <= -0.0025) or (eff_doi_15m <= 0.0015 and eff_at >= 2.20)
+        if not oi_confirm:
+            return None
+
+        flow_confirm = ((c_sign * eff_dr) <= 0.05) or ((c_sign * eff_z_div) >= 1.50)
+        if not flow_confirm:
+            return None
+
+        rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
+        floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
+        tier_floor_dist = get_tier_sl_floor_dist(pair, current_px, tier_sl_floor_bps=floor_map)
+        sl_dist = max(tier_floor_dist, abs(wick_extreme - current_px) + (0.25 * atr15))
+        sl = current_px - (d * sl_dist)
+
+        b0 = evaluate_b0_cost_gate(pair, current_px, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
+        if not b0.passed:
+            return None
+
+        tp1 = current_px + d * (1.5 * sl_dist)
+        tp2 = current_px + d * (3.0 * sl_dist)
 
         scorer = cls._CONFLUENCE
         if confluence_cfg is not None:
@@ -98,49 +248,30 @@ class PositioningFadeScanner:
                 logistic_mid=float(getattr(confluence_cfg, "logistic_mid", 0.35) or 0.35),
             )
 
+        z_core = abs(funding_z) / 1.6
+        z_sweep = 1.6
+        z_flow = clip_z(max(-c_sign * eff_dr * 3.0, c_sign * eff_z_div))
+        z_oi = clip_z((-eff_doi_15m * 200.0) if eff_oi_valid else 0.5)
         passed, conf_raw, tier = scorer.evaluate(
             z_core=z_core,
-            weighted_features=[
-                (0.40, clip_z(abs(funding_z))),
-                (0.25, z_oi),
-                (0.20, z_sweep),
-                (0.15, (z_px + z_mtf) * 0.5),
-            ],
+            weighted_features=[(0.40, clip_z(abs(funding_z))), (0.25, z_sweep), (0.20, z_flow), (0.15, z_oi)],
         )
         if not passed:
             return None
 
-        now_ms = int(time.time() * 1000)
-        norm_pair = pair.replace("/", "").replace(":", "_")
-        entry_px = current_px
-        if direction == "SHORT":
-            entry_lo, entry_hi = entry_px * 0.999, entry_px * 1.002
-            sl = entry_px + (1.5 * atr_curr)
-            r_dist = sl - entry_px
-            tp1 = entry_px - (1.5 * r_dist)
-            tp2 = entry_px - (3.0 * r_dist)
-            reason = (
-                f"Positioning fade short: funding_z={funding_z:.2f}, "
-                f"delta_OI_4h={delta_oi_4h_pct*100:.1f}%, high sweep failure={has_sweep}"
-            )
-            inval = ["funding_z < 0.5", f"1H close > {sl:.4f}"]
-            max_chase = entry_px - (0.25 * atr_curr)
-        else:
-            entry_lo, entry_hi = entry_px * 0.998, entry_px * 1.001
-            sl = entry_px - (1.5 * atr_curr)
-            r_dist = entry_px - sl
-            tp1 = entry_px + (1.5 * r_dist)
-            tp2 = entry_px + (3.0 * r_dist)
-            reason = (
-                f"Positioning fade long: funding_z={funding_z:.2f}, "
-                f"delta_OI_4h={delta_oi_4h_pct*100:.1f}%, low sweep reclaim={has_sweep}"
-            )
-            inval = ["funding_z > -0.5", f"1H close < {sl:.4f}"]
-            max_chase = entry_px + (0.25 * atr_curr)
+        # Consume Schmitt trigger episode only when trade fires
+        st.status = "CONSUMED"
+        st.below_one_streak = 0
+
+        now_ms_out = int(ts_ms) if (ts_ms is not None and ts_ms > 0) else int(time.time() * 1000)
+        norm_pair = pair.replace("/", "").replace(":", "_").replace("-", "_")
+        entry_lo = current_px * 0.998 if d == 1 else current_px * 0.999
+        entry_hi = current_px * 1.001 if d == 1 else current_px * 1.002
+        max_chase = current_px + (d * 0.25 * atr15)
 
         return Candidate(
-            sig_id=f"S4-{direction}-{norm_pair}-{now_ms}",
-            ts=now_ms,
+            sig_id=f"S4-{direction}-{norm_pair}-{now_ms_out}",
+            ts=now_ms_out,
             venue="coindcx",
             pair=pair,
             dir=direction,
@@ -150,18 +281,21 @@ class PositioningFadeScanner:
             entry_hi=float(entry_hi),
             sl=float(sl),
             tp=[float(tp1), float(tp2), 0.0],
-            tp_pct=[0.50, 0.30, 0.20],
-            risk_pct=0.005,
+            tp_pct=[0.50, 0.50, 0.0],
+            risk_pct=float(getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005),
             notional_inr=5000.0,
             conf_raw=conf_raw,
-            sub_scores=SubScores(setup=0.91, align=0.88, regime=0.85, rail=0.90, news=0.95),
+            sub_scores=SubScores(setup=0.92, align=0.88, regime=0.86, rail=0.90, news=0.95),
             ttl_s=cls.TTL_S,
             max_hold_h=cls.MAX_HOLD_H,
-            reason=reason,
-            inval=inval,
-            feature_vector=[funding_z, delta_oi_4h_pct, atr_curr],
+            reason=(
+                f"S4 Schmitt fade {direction}: fz={funding_z:+.2f}, A_t={eff_at:.2f}, "
+                f"dr={eff_dr:+.2f}, ER_16={eff_er16:.2f}"
+            ),
+            inval=[f"15m close beyond {sl:.4f}"],
+            feature_vector=[funding_z, eff_at, eff_dr, eff_z_div, eff_doi_15m, eff_er16, atr15],
             tier=tier,
             is_futures=True,
-            atr_15=float(atr_curr),
+            atr_15=float(atr15),
             max_chase_px=float(max_chase),
         )

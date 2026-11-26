@@ -220,6 +220,8 @@ class Candidate(msgspec.Struct, frozen=True):
     version: str = SCHEMA_VERSION
     atr_15: float = 0.0  # 15m ATR for max-chase ceiling calculation
     max_chase_px: float = 0.0  # Hard max-chase ceiling price
+    rvol_tod: float = 0.0  # v1.1 UTC quarter-hour Time-of-Day RVOL
+    bar_dr: float = 0.0  # v1.1 kline normalized bar delta ratio in [-1, +1]
 
 
 class VetoDecision(msgspec.Struct, frozen=True):
@@ -266,6 +268,7 @@ class NewsEvent(msgspec.Struct, frozen=True):
     ttl_min: int  # TTL in minutes
     title: str = ""  # Headline / title
     raw: str = ""  # Raw text snippet for ledger audit
+    scope: str = ""  # v1.1 scope: GLOBAL_MACRO | CRYPTO_SYSTEMIC | GOLD_MACRO | SINGLE_ASSET
     version: str = SCHEMA_VERSION
 
 

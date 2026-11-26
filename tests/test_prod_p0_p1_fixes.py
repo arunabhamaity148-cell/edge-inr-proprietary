@@ -49,7 +49,7 @@ async def test_p0_1_and_p0_2_conf_weighted_final_tp_ev_and_win_prob_floor() -> N
             timeframe="15m",
             ts=now_ms,
             close=100.0,
-            atr_14=0.50,
+            atr_14=1.0,
             rvol_20=1.5,
             rsi_14=55.0,
             ema_50=99.0,
@@ -59,7 +59,7 @@ async def test_p0_1_and_p0_2_conf_weighted_final_tp_ev_and_win_prob_floor() -> N
         ),
     )
 
-    # TP1 move is only 0.75% (below 0.90% ATR hurdle), while final TP[1] is 1.50% (above hurdle)
+    # TP1 move is 1.50% (below 1.80% ATR hurdle), while final TP[1] is 2.50% (above hurdle) & clears B0 + EV hurdle
     raw_cand = Candidate(
         sig_id="sig-p0-12",
         ts=now_ms,
@@ -70,8 +70,8 @@ async def test_p0_1_and_p0_2_conf_weighted_final_tp_ev_and_win_prob_floor() -> N
         ver="3.1",
         entry_lo=100.0,
         entry_hi=100.0,
-        sl=99.5,
-        tp=[100.75, 101.50, 0.0],
+        sl=99.0,
+        tp=[101.50, 102.50, 0.0],
         tp_pct=[0.70, 0.30, 0.0],
         risk_pct=0.005,
         notional_inr=10000.0,
@@ -114,7 +114,7 @@ async def test_p0_1_and_p0_2_conf_weighted_final_tp_ev_and_win_prob_floor() -> N
     await svc._process_and_publish_candidate(raw_cand, bar, norm_sym, tail_15m, tail_1h)
 
     assert len(ev_calls) == 1
-    expected_weighted_tp = 100.75 * 0.70 + 101.50 * 0.30
+    expected_weighted_tp = 101.50 * 0.70 + 102.50 * 0.30
     assert ev_calls[0]["target_price"] == pytest.approx(expected_weighted_tp, rel=1e-6)
     assert ev_calls[0]["win_prob"] >= 0.55
 
@@ -395,7 +395,7 @@ async def test_p0_2_tp_weight_renormalization_excludes_zero_tp3_leg() -> None:
         ver="3.1",
         entry_lo=100.0,
         entry_hi=100.0,
-        sl=99.5,
+        sl=99.0,
         tp=[100.75, 101.50, 0.0],
         tp_pct=[0.50, 0.30, 0.20],
         risk_pct=0.005,

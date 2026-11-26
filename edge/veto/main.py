@@ -62,6 +62,7 @@ from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.features.indicators import robust_zscore
 from edge.health.watchdog import normalize_proc_name
+from edge.news.harvester import NewsIntensityTracker
 from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import KillFunnelTracker, get_db_connection
 from edge.veto.gates import GateContext, VetoEngine
@@ -125,15 +126,17 @@ class VetoService:
         self._has_adverse_news: bool = False
         self._news_clearance_ts: float = 0.0
         self._macro_blackout_until: float = 0.0
+        self._news_tracker = NewsIntensityTracker()
         self._btc_prices: deque[tuple[float, float]] = deque(maxlen=240)
         self._last_btc_sample_ts: float = 0.0
+        self._last_beta_sample_ts: dict[str, float] = {}
 
         # Health & killswitch tracking
         self._agent_heartbeats: dict[str, float] = {}  # proc -> last_beat_ts_s
         self._start_time: float = time.time()
         self._kill_switch_active: bool = False
         self.paused: bool = False
-        self._beta_tracker = EWMABetaTracker(span=60)
+        self._beta_tracker = EWMABetaTracker()
 
         self._last_event_ts: float = time.time()
         if not getattr(self.engine.config.veto, "news_guard_enabled", True):
@@ -537,7 +540,10 @@ class VetoService:
                 self._basis_history[(venue, norm)].append(mark.basis_bps)
                 self._last_basis_sample_ts[(venue, norm)] = now
             btc_px = self._latest_price.get(("binance", "btc_usdt"), self._latest_price.get("btc_usdt"))
-            self._beta_tracker.update(norm, mark.mark_price, btc_px)
+            last_beta_ts = self._last_beta_sample_ts.get(norm, 0.0)
+            if (now - last_beta_ts) >= 3600.0:
+                self._beta_tracker.update(norm, mark.mark_price, btc_px)
+                self._last_beta_sample_ts[norm] = now
             if "btc" in norm:
                 self._record_btc_price(now, mark.mark_price)
             self._last_event_ts = now
@@ -550,6 +556,11 @@ class VetoService:
             norm = _norm_sym(feat.symbol, venue=feat.venue)
             tf = feat.timeframe
             self._latest_features[(norm, tf)] = feat
+            if tf == "1h" and math.isfinite(feat.close) and feat.close > 0.0:
+                btc_1h = self._latest_features.get(("btc_usdt", "1h"))
+                btc_px = btc_1h.close if btc_1h and btc_1h.close > 0.0 else self._latest_price.get(("binance", "btc_usdt"))
+                self._beta_tracker.update(norm, feat.close, btc_px)
+                self._last_beta_sample_ts[norm] = time.time()
             # Maintain rolling RVOL history per (norm_sym, timeframe)
             key = (norm, tf)
             if key not in self._rvol_history:
@@ -565,6 +576,7 @@ class VetoService:
         try:
             news = decode(raw_bytes, NewsEvent)
             now = time.time()
+            self._news_tracker.record_event(news, now_s=now)
             asset = str(getattr(news, "asset", "GLOBAL")).upper()
             if news.impact == "structural_adverse" or news.pol <= -0.60:
                 self._has_adverse_news = True
@@ -634,14 +646,27 @@ class VetoService:
         norm = _norm_sym(candidate.pair, venue=exec_venue)
         base = _extract_base_asset(candidate.pair)
 
-        # 1. IST Dead Zone (23:00 - 04:00 IST) & Weekend UTC trough (Sat-Sun)
+        # 1. IST Dead Zone (v1.1 default 02:30 - 06:30 IST) & Weekend UTC trough (Sat-Sun)
         IST = timezone(timedelta(hours=5, minutes=30))
         now_ist = datetime.now(IST)
-        is_dead_zone = (now_ist.hour >= 23 or now_ist.hour < 4)
+        now_ist_min = now_ist.hour * 60 + now_ist.minute
+        dz_start_str = str(getattr(self.engine.config.veto, "dead_zone_start_ist", "02:30") or "02:30")
+        dz_end_str = str(getattr(self.engine.config.veto, "dead_zone_end_ist", "06:30") or "06:30")
+        try:
+            sh, sm = (int(x) for x in dz_start_str.split(":", 1))
+            eh, em = (int(x) for x in dz_end_str.split(":", 1))
+            s_min, e_min = sh * 60 + sm, eh * 60 + em
+        except ValueError:
+            s_min, e_min = 2 * 60 + 30, 6 * 60 + 30
+        if s_min <= e_min:
+            is_dead_zone = s_min <= now_ist_min < e_min
+        else:
+            is_dead_zone = now_ist_min >= s_min or now_ist_min < e_min
         is_weekend_utc = datetime.now(UTC).weekday() >= 5
 
-        # 2. Macro blackout check & Asset-scoped News Guard (P1-12)
+        # 2. v1.1 Asset-Scoped Exponential TTL Decay & Legacy News Guard
         news_guard_enabled = getattr(self.engine.config.veto, "news_guard_enabled", True)
+        i_news_val: float | None = None
         if news_guard_enabled:
             is_macro_blackout = (now < self._macro_blackout_until)
             pair_u = candidate.pair.upper()
@@ -653,9 +678,15 @@ class VetoService:
             adverse_news_active = any(
                 now < ts for a, ts in self._adverse_news_assets.items() if a in adverse_assets
             )
+            tracker_i = self._news_tracker.intensity(candidate.pair, now_s=now)
+            if tracker_i > 0.0:
+                i_news_val = tracker_i
+            elif not (is_macro_blackout or adverse_news_active):
+                i_news_val = 0.0
         else:
             is_macro_blackout = False
             adverse_news_active = False
+            i_news_val = 0.0
 
         # 3. Agent heartbeats check (90s threshold for critical processes, fail closed past startup grace)
         hb_timeout = float(getattr(self.engine.config.veto, "heartbeat_timeout_s", 90.0) or 90.0)
@@ -1037,6 +1068,10 @@ class VetoService:
             is_counter_trend=is_counter_trend,
             open_position_risks=open_position_risks_list,
             beta_tracker=self._beta_tracker,
+            news_intensity=i_news_val,
+            rvol_tod=float(getattr(candidate, "rvol_tod", 0.0) or 0.0),
+            directional_delta_ratio=(1.0 if candidate.dir.upper() == "LONG" else -1.0) * float(getattr(candidate, "bar_dr", 0.0) or 0.0),
+            now_s=now,
         )
 
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
@@ -1095,6 +1130,12 @@ class VetoService:
 
             if decision.passed:
                 self.kill_funnel.record(cand.strat, decision.action)
+                self.engine.budget_controller.record_signal(
+                    cand.pair,
+                    cand.dir,
+                    cand.strat,
+                    ts_s=decision.ts / 1000.0,
+                )
             elif decision.action == "WATCHLIST":
                 self.kill_funnel.record(cand.strat, "WATCHLIST")
             else:

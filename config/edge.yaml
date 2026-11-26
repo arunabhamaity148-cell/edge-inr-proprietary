@@ -91,6 +91,17 @@ risk:
     AAVE: 120.0
   hurdle_fallback_pct: 0.010
   min_expected_move_pct: 0.015 # Legacy static fallback
+  tier_sl_floor_bps:
+    T1: 60.0
+    T2: 75.0
+    T3: 85.0
+    T4_GOLD: 25.0
+  rt_cost_bps:
+    T1: 11.3
+    T2: 13.3
+    T3: 15.3
+    T4_GOLD: 4.9
+  max_cost_ratio: 0.15 # B0 gate: reject if RT_cost_bps / SL_bps > 0.15
   max_adv_fraction: 0.05
   adv_20d_inr: 500000000.0 # 50 Cr INR (~$5.5M USD) 20d median institutional volume
   default_usdt_inr: 90.0 # Live fallback USDT/INR FX rate (P1-13)
@@ -101,7 +112,7 @@ veto:
   min_confidence_fire: 0.78
   min_confidence_half_size: 0.70
   min_confidence_watchlist: 0.65
-  min_combined_multiplier: 0.25
+  min_combined_multiplier: 0.35
   clock_skew_max_s: 1.5
   feed_stale_max_s: 60.0
   heartbeat_timeout_s: 90.0
@@ -119,11 +130,25 @@ veto:
   max_c2_same_dir: 1
   max_same_dir_crypto: 3
   max_net_btc_beta_mult: 2.5
+  max_gross_risk_pct: 0.035
+  max_net_btc_beta_risk_pct: 0.0225
+  btc_beta_taper_start_pct: 0.016
+  budget_q_base: 72.0
+  budget_q_min: 62.0
+  budget_q_max: 88.0
+  budget_target_n24: 5
+  budget_dead_zone_q_boost: 10.0
+  min_global_spacing_min: 45
+  max_strategy_per_24h: 2
+  max_symbol_per_4h: 1
+  max_symbol_per_24h: 2
+  sl_cooldown_mult: 2.0
+  pair_consec_sl_lock_hours: 24.0
   premium_z_stress: 3.2
   usdt_inr_prem_stress: 0.02
   macro_blackout_min: 20
-  dead_zone_start_ist: "23:00"
-  dead_zone_end_ist: "04:00"
+  dead_zone_start_ist: "02:30"
+  dead_zone_end_ist: "06:30"
 
 confluence:
   ewma_window: 100
