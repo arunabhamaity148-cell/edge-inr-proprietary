@@ -46,7 +46,6 @@ from edge.config import EdgeConfig
 from edge.health.watchdog import CANONICAL_PROCESSES, normalize_proc_name
 from edge.store.db import Database, get_db_connection
 from edge.tg.eval_curator import EvalCurator, format_price
-from edge.tracker.tracker import resolve_trade_tranches
 from edge.veto.ledger import VetoLedger
 
 logger = logging.getLogger("edge.tg.bot")
@@ -1090,6 +1089,8 @@ class TelegramBridge:
                 direction, _pair, _venue = await _resolve_sig_info(sig_id)
                 exit_side = "BUY" if direction == "SHORT" else "SELL"
                 sig_row = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
+                from edge.tracker.tracker import resolve_trade_tranches
+
                 tp1_frac, tp2_frac, tp3_frac, is_two_tranche = resolve_trade_tranches(sig_row)
                 stage = int(target_num) if str(target_num).isdigit() else 1
                 qty_fraction = tp1_frac if stage == 1 else (tp2_frac if stage == 2 else tp3_frac)

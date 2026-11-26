@@ -691,3 +691,14 @@ async def test_p1_10_nats_on_disconnected_updates_is_connected_and_tg_status(tmp
     msg.reply.reset_mock()
     await cmd_status(msg)
     assert "NATS Tunnel: Connected" in msg.reply.call_args[0][0]
+
+
+def test_tracker_main_import_no_circular_import() -> None:
+    """Verify edge.tracker.main imports cleanly in a fresh Python process without circular imports."""
+    proc = subprocess.run(
+        [sys.executable, "-c", "import edge.tracker.main"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
