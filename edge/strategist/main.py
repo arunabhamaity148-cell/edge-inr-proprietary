@@ -555,12 +555,8 @@ class StrategistService:
             await self._evaluate_scanners(bar, norm)
 
     async def on_bar_msg(self, raw_bytes: bytes) -> None:
-        """On closed bar, update history and evaluate S1-S4 scanners."""
+        """On closed bar, update history and evaluate scanners (silent warm-up when paused)."""
         try:
-            if self.paused:
-                logger.debug("[STRATEGIST] Candidate scanning paused due to killswitch.")
-                return
-
             bar = decode(raw_bytes, Bar)
             self._last_event_ts = time.time()
 
@@ -571,7 +567,7 @@ class StrategistService:
                 self._pending_live_bars.append(bar)
                 return
 
-            await self._process_bar(bar, silent_mode=False)
+            await self._process_bar(bar, silent_mode=self.paused)
 
         except Exception as exc:
             logger.error(f"[STRATEGIST] Error in bar processing: {exc}", exc_info=True)
@@ -1264,10 +1260,11 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: no confirming quantitative edges (score=0.0) (P2-29)")
             return
 
-        # Combine calibrated setup confidence (raw_cand.conf_raw ~0.78-0.95) with normalized edge confirmation.
-        # Clean normalization without artificial / 0.60 inflation (M-2 & 4.2).
-        norm_edge_score = min(1.0, max(0.0, weighted_edge_score))
-        conf_weighted = round(min(0.95, max(0.0, 0.50 * raw_cand.conf_raw + 0.50 * norm_edge_score)), 3)
+        # Scalar edge-confirmation multiplier so realistic edge scores reach T1/T2 thresholds (P0 #1)
+        conf_weighted = round(
+            min(0.95, raw_cand.conf_raw * (0.80 + 0.20 * min(1.0, weighted_edge_score / 0.55))),
+            3,
+        )
 
         # Log candidate evaluation and edge score
         logger.info(f"[DEBUG] Candidate score: {raw_cand.pair} - Edge Score: {conf_weighted}")
@@ -1280,9 +1277,10 @@ class StrategistService:
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: stop loss too tight ({d_sl:.4f})")
             return
 
-        # P1-6: Conservative calibrated win probability (~0.50 + bounded edge) until live empirical hit-rate data exists
+        # P0 #2: Floor win_prob_conservative at configurable floor (default 0.55) until empirical hit-rate data exists
+        win_prob_floor = float(getattr(self.config.risk, "win_prob_floor", 0.55))
         bounded_edge = (conf_weighted - 0.50) * 0.15
-        win_prob_conservative = round(min(0.65, max(0.45, 0.50 + bounded_edge)), 3)
+        win_prob_conservative = round(min(0.65, max(win_prob_floor, 0.50 + bounded_edge)), 3)
 
         sizing = self.risk_manager.calculate_size(
             equity_inr=equity,
@@ -1311,7 +1309,7 @@ class StrategistService:
             base_risk_pct=sizing.risk_pct,
         )
 
-        # 3. Hybrid Cost-Floored ATR Expected-Move Hurdle (Phase 1 Deliverable 1)
+        # 3. Hybrid Cost-Floored ATR Expected-Move Hurdle (P0 #2: evaluate using final TP, not TP1)
         atr_tf = feat.timeframe if feat else bar.timeframe
         hurdle_pct = compute_hybrid_atr_hurdle(
             symbol=norm_sym,
@@ -1320,7 +1318,12 @@ class StrategistService:
             entry_price=entry_mid,
             risk_cfg=self.config.risk,
         )
-        expected_move_pct = (abs(target_px - entry_mid) / entry_mid) if entry_mid > 0 else 0.0
+        final_target_px = (
+            final_tp[1]
+            if (final_tp and len(final_tp) > 1 and final_tp[1] > 0)
+            else target_px
+        )
+        expected_move_pct = (abs(final_target_px - entry_mid) / entry_mid) if entry_mid > 0 else 0.0
         if expected_move_pct < hurdle_pct:
             self.kill_funnel.record(raw_cand.strat, "STRAT_HYBRID_HURDLE")
             logger.info(
@@ -1330,19 +1333,30 @@ class StrategistService:
             )
             return
 
-        # 4. Institutional EV Hurdle Math (Strict Rejection)
+        # 4. Institutional EV Hurdle Math (P0 #2: tp_pct-weighted target price)
         funding_rate_val = self._latest_funding.get(norm_sym)
         if raw_cand.is_futures and funding_rate_val is None:
             self.kill_funnel.record(raw_cand.strat, "STRAT_MISSING_FUNDING")
             logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected: missing funding rate for futures")
             return
 
+        weighted_tp_pairs = [
+            (float(px), float(w))
+            for px, w in zip(final_tp or [], raw_cand.tp_pct or [], strict=False)
+            if px > 0 and w > 0
+        ]
+        if weighted_tp_pairs:
+            w_total = sum(w for _, w in weighted_tp_pairs)
+            ev_target_px = sum(px * w for px, w in weighted_tp_pairs) / w_total
+        else:
+            ev_target_px = final_target_px
+
         eff_funding = funding_rate_val if funding_rate_val is not None else 0.0001
         funding_interval_h = InstrumentRegistry.get_funding_interval_h(norm_sym, venue=raw_cand.venue)
         ev_eval = self.cost_modeler.evaluate_futures_ev(
             side=raw_cand.dir,
             entry_price=entry_mid,
-            target_price=target_px,
+            target_price=ev_target_px,
             stop_price=raw_cand.sl,
             win_prob=win_prob_conservative,
             funding_rate_8h=eff_funding,

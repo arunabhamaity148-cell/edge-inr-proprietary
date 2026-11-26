@@ -11,7 +11,8 @@ import logging
 import os
 import random
 import sys
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -325,7 +326,34 @@ class AsyncNatsBus:
                         js_kwargs["queue"] = queue
                     if stream:
                         js_kwargs["stream"] = stream
-                    return await self.js.subscribe(subject, cb=_msg_handler, **js_kwargs)
+
+                    # Deduplicate brief dual delivery between JetStream replay/push and Core NATS fallback
+                    recent_payloads: deque[tuple[bytes, float]] = deque(maxlen=32)
+
+                    async def _dedup_msg_handler(msg: Any) -> None:
+                        data_bytes = bytes(getattr(msg, "data", b"") or b"")
+                        now_m = time.monotonic()
+                        # Ack JS message even if duplicate
+                        reply = getattr(msg, "reply", "") or ""
+                        for prev_bytes, prev_ts in recent_payloads:
+                            if prev_bytes == data_bytes and (now_m - prev_ts) < 0.5:
+                                if hasattr(msg, "ack") and isinstance(reply, str) and reply.startswith("$JS.ACK."):
+                                    try:
+                                        await msg.ack()
+                                    except (NotJSMessageError, MsgAlreadyAckdError) as ack_err:
+                                        logger.debug(f"[NATS] Msg already acked or non-JS: {ack_err}")
+                                    except Exception as err:
+                                        logger.debug(f"[NATS] JetStream ack failed on {getattr(msg, 'subject', subject)}: {err}")
+                                return
+                        recent_payloads.append((data_bytes, now_m))
+                        await _msg_handler(msg)
+
+                    js_sub = await self.js.subscribe(subject, cb=_dedup_msg_handler, **js_kwargs)
+                    if queue:
+                        await self.nc.subscribe(subject, queue=queue, cb=_dedup_msg_handler)
+                    else:
+                        await self.nc.subscribe(subject, cb=_dedup_msg_handler)
+                    return js_sub
                 except Exception as e:
                     logger.warning(
                         f"[NATS] JetStream subscribe with deliver_policy failed on {subject}: {e}. Falling back to core subscribe."

@@ -129,8 +129,8 @@ async def test_p1_4_market_context_calculations(base_candidate):
     svc._btc_prices.append((now - 7200.0, 60000.0))  # 2h ago high
     svc._btc_prices.append((now, 54000.0))  # current price (10% drawdown)
 
-    # 2. Basis history
-    svc._basis_history[("coindcx", norm)] = deque([1.0, 1.2, 0.9, 1.1, 1.0, 1.3], maxlen=500)
+    # 2. Basis history (minimum 30 samples required for P0 #3 basis_ann_z)
+    svc._basis_history[("coindcx", norm)] = deque([1.0, 1.2, 0.9, 1.1, 1.0, 1.3] * 5, maxlen=500)
     svc._latest_basis_bps[("coindcx", norm)] = 5.0  # high basis spike
 
     # 3. Counter-trend feature

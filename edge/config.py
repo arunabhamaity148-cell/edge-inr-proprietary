@@ -115,6 +115,7 @@ class RiskLimitsConfig:
     adv_20d_inr: float = 500_000_000.0  # 50 Cr INR (~$5.5M USD) 20d median institutional volume
     default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
     max_depth_fraction: float = 0.10  # 10% of ADV 1h depth @ 0.5%
+    win_prob_floor: float = 0.55  # Conservative hit-rate floor until empirical calibration exists
 
 
 @dataclass(frozen=True)
@@ -349,6 +350,8 @@ def validate_config(config: EdgeConfig) -> None:
         raise ConfigValidationError("tax_drag_rate must be in [0.0, 1.0)")
     if not (0.0 <= risk.tds_rate < 1.0):
         raise ConfigValidationError("tds_rate must be in [0.0, 1.0)")
+    if not (0.0 < risk.win_prob_floor <= 1.0):
+        raise ConfigValidationError(f"win_prob_floor ({risk.win_prob_floor}) must be in (0.0, 1.0]")
 
     # Veto validation
     veto = config.veto

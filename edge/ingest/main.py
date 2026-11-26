@@ -73,7 +73,10 @@ async def main() -> None:
             breaker_p1.check_or_exit()
             breaker_p2.check_or_exit()
             try:
-                await asyncio.to_thread(parquet_writer.flush_all)
+                try:
+                    await asyncio.to_thread(parquet_writer.flush_all)
+                except Exception as flush_err:
+                    logger.error(f"[INGEST] Parquet flush_all failed (heartbeats continuing): {flush_err}", exc_info=True)
                 now_s = time.time()
                 now_ms = int(now_s * 1000)
                 dt = max(0.001, now_s - last_hb_sample_ts)

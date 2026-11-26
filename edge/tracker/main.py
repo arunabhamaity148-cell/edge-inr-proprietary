@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
 import signal
 import time
 from collections import deque
@@ -367,7 +368,17 @@ async def main() -> None:
         default_max_mb=320,
         env_var="EDGE_TRACKER_MEMORY_MAX_MB",
     )
-    tracker_kill_ratio = float(getattr(getattr(cfg, "resources", None), "memory_kill_ratio", 0.85))
+    tracker_kill_ratio = 0.74
+    for ratio_env in ("EDGE_TRACKER_MEMORY_KILL_RATIO", "EDGE_MEMORY_KILL_RATIO"):
+        raw_ratio = os.getenv(ratio_env, "").strip()
+        if raw_ratio:
+            try:
+                parsed_ratio = float(raw_ratio)
+                if 0.50 < parsed_ratio <= 1.0:
+                    tracker_kill_ratio = parsed_ratio
+                    break
+            except ValueError as exc:
+                logger.warning(f"[TRACKER] Ignoring invalid {ratio_env}='{raw_ratio}': {exc}")
     breaker = MemoryBreaker(
         memory_max_mb=tracker_max_mb,
         kill_ratio=tracker_kill_ratio,

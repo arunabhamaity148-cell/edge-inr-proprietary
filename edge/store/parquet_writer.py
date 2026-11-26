@@ -35,9 +35,10 @@ except ImportError:
 class ParquetDailyWriter:
     """Buffers bars/ticks in memory and writes daily float32 parquet shards."""
 
-    def __init__(self, base_dir: str | Path = "data/parquet", batch_size: int = 1000):
+    def __init__(self, base_dir: str | Path = "data/parquet", batch_size: int = 1000, max_buffer_rows: int = 5000):
         self.base_dir = Path(base_dir)
         self.batch_size = batch_size
+        self.max_buffer_rows = max(1, int(max_buffer_rows))
         self._buffers: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
         self._writers: dict[tuple[str, str, str, str], Any] = {}
         self._lock = threading.Lock()
@@ -98,9 +99,12 @@ class ParquetDailyWriter:
                 "volume": np.float32(volume),
                 "stale": bool(stale),
             }
-            self._buffers[key].append(row)
+            buf = self._buffers[key]
+            buf.append(row)
+            if len(buf) > self.max_buffer_rows:
+                del buf[: len(buf) - self.max_buffer_rows]
 
-            if len(self._buffers[key]) >= self.batch_size:
+            if len(buf) >= self.batch_size:
                 self._flush_locked(key)
 
     def flush(self, key: tuple[str, str, str, str] | None = None) -> None:

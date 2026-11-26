@@ -36,8 +36,8 @@ async def main() -> None:
     except Exception as e:
         logger.warning(f"[WATCHDOG] DB init note: {e}")
 
-    # Wire P9 memory breaker (90 MB systemd cap -> 76.5 MB kill threshold)
-    breaker = MemoryBreaker(memory_max_mb=90, proc_name="P9:watchdog")
+    # Wire P9 memory breaker (90 MB systemd cap, kill_ratio=0.80 -> 72 MB < MemoryHigh=75M)
+    breaker = MemoryBreaker(memory_max_mb=90, kill_ratio=0.80, proc_name="P9:watchdog")
 
     watchdog = Watchdog(
         emit_kill_cb=emit_kill,

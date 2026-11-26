@@ -113,6 +113,7 @@ class VetoService:
         self._latest_depth_mult: dict[Any, float] = {}
         self._latest_depth_notional: dict[Any, float] = {}
         self._basis_history: dict[Any, deque[float]] = {}
+        self._last_basis_sample_ts: dict[tuple[str, str], float] = {}
         self._latest_features: dict[tuple[str, str], FeatureEvent] = {}
         self._rvol_history: dict[tuple[str, str], list[float]] = {}
         self._processed_sig_ids: deque[str] = deque(maxlen=500)
@@ -526,16 +527,20 @@ class VetoService:
             mark = decode(raw_bytes, MarkPriceEvent)
             venue = mark.venue.lower()
             norm = _norm_sym(mark.symbol, venue=venue)
+            now = time.time()
             self._latest_basis_bps[(venue, norm)] = mark.basis_bps
             self._latest_basis_bps[norm] = mark.basis_bps
             if (venue, norm) not in self._basis_history:
-                self._basis_history[(venue, norm)] = deque(maxlen=200)
-            self._basis_history[(venue, norm)].append(mark.basis_bps)
+                self._basis_history[(venue, norm)] = deque(maxlen=500)
+            last_sample = self._last_basis_sample_ts.get((venue, norm), 0.0)
+            if (now - last_sample >= 60.0) or len(self._basis_history[(venue, norm)]) == 0:
+                self._basis_history[(venue, norm)].append(mark.basis_bps)
+                self._last_basis_sample_ts[(venue, norm)] = now
             btc_px = self._latest_price.get(("binance", "btc_usdt"), self._latest_price.get("btc_usdt"))
             self._beta_tracker.update(norm, mark.mark_price, btc_px)
             if "btc" in norm:
-                self._record_btc_price(time.time(), mark.mark_price)
-            self._last_event_ts = time.time()
+                self._record_btc_price(now, mark.mark_price)
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[VETO] Mark decode error: {e}")
 
@@ -784,11 +789,11 @@ class VetoService:
         basis_bps = self._latest_basis_bps.get((exec_venue, norm), self._latest_basis_bps.get(("binance", norm), self._latest_basis_bps.get(norm)))
         spread_bps = self._latest_spread_bps.get((exec_venue, norm), self._latest_spread_bps.get(norm))
 
-        # P1-4: basis_ann_z calculation
+        # P0 #3: basis_ann_z calculation (60s cadence, min 30 samples, eps=0.5)
         basis_ann_z = 0.0
         b_hist = self._basis_history.get((exec_venue, norm), self._basis_history.get(("binance", norm)))
-        if b_hist is not None and len(b_hist) >= 5 and basis_bps is not None:
-            basis_ann_z = round(float(robust_zscore(basis_bps, np.array(b_hist, dtype=np.float32))), 2)
+        if b_hist is not None and len(b_hist) >= 30 and basis_bps is not None:
+            basis_ann_z = round(float(robust_zscore(basis_bps, np.array(b_hist, dtype=np.float32), eps=0.5)), 2)
 
         # P2-3: Fix adv_ratio unit mismatch and compute real effective_leverage
         usdt_rate = (
@@ -1168,7 +1173,7 @@ async def main() -> None:
     await pnl_ledger.initialize()
     svc = VetoService(engine, ledger, bus, pnl_ledger=pnl_ledger)
     await svc.load_killswitch_state()
-    breaker = MemoryBreaker(memory_max_mb=125, proc_name="P7:veto")
+    breaker = MemoryBreaker(memory_max_mb=125, kill_ratio=0.80, proc_name="P7:veto")
 
     async def heartbeat_loop() -> None:
         logger.info("[VETO] Heartbeat loop started (proc=P7:veto).")

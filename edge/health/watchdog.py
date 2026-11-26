@@ -122,6 +122,8 @@ class Watchdog:
         self._proc_rss: dict[str, int] = {}
         self._proc_tick_rates: dict[str, tuple[float, float]] = {}
         self._kill_active: bool = False
+        self._kill_publish_pending: bool = False
+        self._pending_kill: Kill | None = None
         self._running: bool = False
         self._start_time: float = time.time()
         self._resume_grace_until: float = 0.0
@@ -172,6 +174,8 @@ class Watchdog:
                 if action and action not in ("RESUME", "UNPAUSE", "START", "NORMAL", "CLEAR"):
                     return
                 self._kill_active = False
+                self._kill_publish_pending = False
+                self._pending_kill = None
                 self._resume_grace_until = time.time() + self.HEARTBEAT_TIMEOUT_S
                 logger.info(f"[WATCHDOG] Killswitch cleared/resumed via NATS: {kill.reason}")
                 if self.db and hasattr(self.db, "set_config"):
@@ -330,6 +334,36 @@ class Watchdog:
 
         return metrics
 
+    async def _publish_kill_command(self, kill: Kill) -> bool:
+        """Attempt to publish a Watchdog Kill command via callback or NATS; return True if published."""
+        kill_already_published = False
+        cb_succeeded = False
+        if self.emit_kill_cb:
+            try:
+                prev_call_count = getattr(getattr(self.bus, "publish", None), "call_count", None)
+                await self.emit_kill_cb(kill)
+                cb_succeeded = True
+                if prev_call_count is not None and getattr(self.bus.publish, "call_count", 0) > prev_call_count:
+                    kill_already_published = True
+                elif getattr(self.emit_kill_cb, "__name__", "") in ("emit_kill", "_emit_kill"):
+                    kill_already_published = True
+            except Exception as e:
+                logger.error(f"[WATCHDOG] emit_kill_cb exception: {e}")
+
+        if kill_already_published:
+            return True
+
+        if self.bus and hasattr(self.bus, "publish"):
+            try:
+                await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
+                logger.critical(f"[WATCHDOG] Killswitch command published to {SUBJECT_CMD_KILLSWITCH}")
+                return True
+            except Exception as exc:
+                logger.error(f"[WATCHDOG] Failed to publish kill to {SUBJECT_CMD_KILLSWITCH}: {exc}")
+                return False
+
+        return cb_succeeded
+
     async def _trigger_kill(self, reason: str) -> None:
         """Emit emergency kill-switch command and halt all operations (P1-48)."""
         self._kill_active = True
@@ -339,6 +373,8 @@ class Watchdog:
             actor="watchdog",
             ts=int(time.time() * 1000),
         )
+        self._pending_kill = kill
+        self._kill_publish_pending = True
         logger.critical(f"[WATCHDOG_KILL] Global kill activated: {reason}")
         if self.db and hasattr(self.db, "set_config"):
             try:
@@ -346,24 +382,8 @@ class Watchdog:
             except Exception as e:
                 logger.error(f"[WATCHDOG] Failed to persist killswitch state: {e}")
 
-        kill_already_published = False
-        if self.emit_kill_cb:
-            try:
-                prev_call_count = getattr(getattr(self.bus, "publish", None), "call_count", None)
-                await self.emit_kill_cb(kill)
-                if prev_call_count is not None and getattr(self.bus.publish, "call_count", 0) > prev_call_count:
-                    kill_already_published = True
-                elif getattr(self.emit_kill_cb, "__name__", "") in ("emit_kill", "_emit_kill"):
-                    kill_already_published = True
-            except Exception as e:
-                logger.error(f"[WATCHDOG] emit_kill_cb exception: {e}")
-
-        if not kill_already_published and self.bus and hasattr(self.bus, "publish"):
-            try:
-                await self.bus.publish(SUBJECT_CMD_KILLSWITCH, kill)
-                logger.critical(f"[WATCHDOG] Killswitch command published to {SUBJECT_CMD_KILLSWITCH}")
-            except Exception as exc:
-                logger.error(f"[WATCHDOG] Failed to publish kill to {SUBJECT_CMD_KILLSWITCH}: {exc}")
+        if await self._publish_kill_command(kill):
+            self._kill_publish_pending = False
 
     def check_heartbeat_timeouts(self, now: float | None = None) -> list[str]:
         """Check critical processes for >=3 missed heartbeats (>90s)."""
@@ -391,6 +411,11 @@ class Watchdog:
             try:
                 await asyncio.sleep(self.check_interval_s)
                 now = time.time()
+
+                # 0. Retry unpublished watchdog-originated kill command until NATS publish succeeds (P1 #7)
+                if self._kill_active and self._kill_publish_pending and self._pending_kill is not None:
+                    if await self._publish_kill_command(self._pending_kill):
+                        self._kill_publish_pending = False
 
                 # 1. Local watchdog memory check
                 local_rss = get_process_rss_kb()
