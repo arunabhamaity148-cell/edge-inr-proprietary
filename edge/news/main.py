@@ -32,7 +32,7 @@ async def main() -> None:
     except Exception as e:
         logger.debug(f"[NEWS] DB init note: {e}")
 
-    breaker = MemoryBreaker(memory_max_mb=110, kill_ratio=0.95, proc_name="P6:news")
+    breaker = MemoryBreaker(memory_max_mb=110, kill_ratio=0.80, proc_name="P6:news")
     last_news_event_ts = time.time()
 
     async def on_news_event(event: NewsEvent) -> None:

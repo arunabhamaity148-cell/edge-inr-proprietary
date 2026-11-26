@@ -4,6 +4,8 @@ __pycache__/
 *.so
 .env
 *.env
+.ssh/
+repo_audit_bundle.txt
 .venv/
 env/
 venv/

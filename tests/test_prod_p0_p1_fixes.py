@@ -322,6 +322,123 @@ async def test_p1_7_watchdog_retries_unpublished_kill_in_supervisor_loop(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_p1_7_watchdog_resume_clears_pending_kill_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify /resume clears _kill_publish_pending and _pending_kill so old kills never re-fire."""
+    bus = MagicMock()
+    bus.publish = AsyncMock(side_effect=RuntimeError("tunnel down"))
+    wd = Watchdog(check_interval_s=0.01, bus=bus)
+
+    await wd._trigger_kill("MISSED_3_HEARTBEATS_P1")
+    assert wd._kill_active is True
+    assert wd._kill_publish_pending is True
+    assert wd._pending_kill is not None
+
+    # /resume arrives before NATS retry succeeds
+    await wd.on_killswitch_msg(Kill(state=False, reason="manual_resume", actor="human", ts=int(time.time() * 1000), action="RESUME"))
+    assert wd._kill_active is False
+    assert wd._kill_publish_pending is False
+    assert wd._pending_kill is None
+
+    # Subsequent supervisor loop tick must NOT attempt to publish the old kill
+    bus.publish.reset_mock()
+    bus.publish.side_effect = None
+    wd._running = True
+    monkeypatch.setattr(wd, "check_heartbeat_timeouts", lambda _now=None: [])
+    task = asyncio.create_task(wd._supervisor_loop())
+    await asyncio.sleep(0.04)
+    wd.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    bus.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_p0_2_tp_weight_renormalization_excludes_zero_tp3_leg() -> None:
+    """Verify tp_pct-weighted target ignores 0.0 TP3 leg even if tp3 weight > 0 and renormalizes weights."""
+    cfg = load_config()
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    svc = StrategistService(bus, cfg)
+
+    norm_sym = "btc_usdt"
+    now_ms = int(time.time() * 1000)
+    svc._latest_funding[norm_sym] = 0.0001
+    svc._latest_price[norm_sym] = 100.0
+    svc._latest_price[("coindcx", "usdt_inr")] = 90.0
+
+    from edge.bus.schemas import FeatureEvent
+
+    svc._latest_features[("binance", norm_sym, "15m")] = (
+        time.time(),
+        FeatureEvent(
+            venue="binance",
+            symbol="BTCUSDT",
+            timeframe="15m",
+            ts=now_ms,
+            close=100.0,
+            atr_14=0.50,
+            rvol_20=1.5,
+            rsi_14=55.0,
+            ema_50=99.0,
+            ema_200=95.0,
+            trend_state="TREND_UP",
+            vol_state="VOL_MED",
+        ),
+    )
+
+    raw_cand = Candidate(
+        sig_id="sig-tp-renorm",
+        ts=now_ms,
+        venue="coindcx",
+        pair="BTC_USDT",
+        dir="LONG",
+        strat="S5-VWAP",
+        ver="3.1",
+        entry_lo=100.0,
+        entry_hi=100.0,
+        sl=99.5,
+        tp=[100.75, 101.50, 0.0],
+        tp_pct=[0.50, 0.30, 0.20],
+        risk_pct=0.005,
+        notional_inr=10000.0,
+        conf_raw=0.88,
+        sub_scores=SubScores(setup=0.85, align=0.85, regime=0.80, rail=0.90, news=1.0),
+        ttl_s=300,
+        max_hold_h=24,
+        reason="test",
+        is_futures=True,
+    )
+    bar = Bar(
+        venue="binance",
+        symbol="BTCUSDT",
+        timeframe="15m",
+        open_ts=now_ms - 900_000,
+        close_ts=now_ms,
+        open=99.5,
+        high=100.2,
+        low=99.4,
+        close=100.0,
+        volume=100.0,
+        is_closed=True,
+    )
+    tail_15m = np.tile(np.array([now_ms, 99.5, 100.2, 99.4, 100.0, 100.0], dtype=np.float64), (20, 1))
+    tail_1h = np.tile(np.array([now_ms, 99.0, 100.5, 98.8, 100.0, 400.0], dtype=np.float64), (20, 1))
+
+    ev_targets: list[float] = []
+    real_eval = svc.cost_modeler.evaluate_futures_ev
+
+    def _spy_eval(**kwargs: object) -> object:
+        ev_targets.append(float(kwargs["target_price"]))  # type: ignore[arg-type]
+        return real_eval(**kwargs)  # type: ignore[arg-type]
+
+    svc.cost_modeler.evaluate_futures_ev = _spy_eval  # type: ignore[method-assign]
+    await svc._process_and_publish_candidate(raw_cand, bar, norm_sym, tail_15m, tail_1h)
+
+    assert len(ev_targets) == 1
+    expected_renorm = (100.75 * 0.50 + 101.50 * 0.30) / 0.80
+    assert ev_targets[0] == pytest.approx(expected_renorm, rel=1e-6)
+
+
+@pytest.mark.asyncio
 async def test_p1_8_strategist_on_bar_msg_warms_rings_while_paused() -> None:
     """P1 #8: StrategistService.on_bar_msg calls _process_bar(..., silent_mode=True) when paused."""
     cfg = load_config()
@@ -360,6 +477,6 @@ def test_p1_10_memory_breaker_kill_ratios_calibrated() -> None:
 
     assert "memory_max_mb=125, kill_ratio=0.80" in veto_src
     assert "memory_max_mb=90, kill_ratio=0.80" in health_src
-    assert "memory_max_mb=110, kill_ratio=0.95" in news_src
+    assert "memory_max_mb=110, kill_ratio=0.80" in news_src
     assert "memory_max_mb=250, kill_ratio=0.78" in tg_src
     assert "tracker_kill_ratio = 0.74" in tracker_src
