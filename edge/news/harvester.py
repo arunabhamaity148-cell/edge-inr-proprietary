@@ -207,15 +207,6 @@ class NewsHarvester:
                 if t:
                     titles.append(t)
 
-        if not titles:
-            all_titles = re.findall(
-                r"<title[\s>](?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", feed_text, re.DOTALL | re.IGNORECASE
-            )
-            for raw_t in all_titles:
-                t = re.sub(r"<!\[CDATA\[|\]\]>", "", raw_t).strip()
-                if t:
-                    titles.append(t)
-
         return titles
 
     async def _poll_feeds(self) -> None:

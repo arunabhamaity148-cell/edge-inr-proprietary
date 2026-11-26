@@ -16,6 +16,8 @@ from typing import Any
 
 import numpy as np
 
+from edge.common.logger import register_exit_hook, unregister_exit_hook
+
 logger = logging.getLogger("edge.parquet")
 
 try:
@@ -25,11 +27,14 @@ try:
 except ImportError:
     HAVE_PYARROW = False
 
-try:
-    import polars as pl
-    HAVE_POLARS = True
-except ImportError:
-    HAVE_POLARS = False
+HAVE_POLARS = False
+pl: Any = None
+if not HAVE_PYARROW:
+    try:
+        import polars as pl  # type: ignore[no-redef]
+        HAVE_POLARS = True
+    except ImportError:
+        HAVE_POLARS = False
 
 
 class ParquetDailyWriter:
@@ -41,7 +46,9 @@ class ParquetDailyWriter:
         self.max_buffer_rows = max(1, int(max_buffer_rows))
         self._buffers: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
         self._writers: dict[tuple[str, str, str, str], Any] = {}
+        self._part_seq: int = 0
         self._lock = threading.Lock()
+        register_exit_hook(self.close)
 
     def _get_shard_path(self, venue: str, symbol: str, dt: datetime, timeframe: str = "1m") -> Path:
         """Construct deterministic shard path: data/parquet/{venue}/{symbol}/{timeframe}/{yyyy}/{mmdd}.parquet."""
@@ -112,6 +119,17 @@ class ParquetDailyWriter:
         with self._lock:
             self._flush_locked(key)
 
+    def _next_chunk_path(self, shard_path: Path) -> Path:
+        """Return shard_path if unused, else a collision-free lightweight part file path."""
+        if not shard_path.exists():
+            return shard_path
+        while True:
+            seq = self._part_seq
+            self._part_seq += 1
+            candidate = shard_path.parent / f"{shard_path.stem}_part_{int(time.time() * 1000)}_{seq}.parquet"
+            if not candidate.exists():
+                return candidate
+
     def _flush_locked(self, key: tuple[str, str, str, str] | None = None) -> None:
         """Flush buffer(s) to parquet on disk (caller holds self._lock)."""
         keys_to_flush = [key] if key else list(self._buffers.keys())
@@ -137,32 +155,28 @@ class ParquetDailyWriter:
                     ("stale", pa.bool_()),
                 ])
                 table = pa.Table.from_pylist(rows, schema=schema)
-                # P1-42: Append row groups directly via ParquetWriter to avoid O(n^2) table rewrites
-                writer = self._writers.get(k)
-                if writer is None:
-                    # Avoid overwriting existing same-day .parquet shards on restart
-                    target_path = shard_path
-                    if target_path.exists():
-                        target_path = shard_path.parent / f"{shard_path.stem}_part_{int(time.time())}.parquet"
-                    writer = pq.ParquetWriter(target_path, schema=schema, compression="zstd")
-                    self._writers[k] = writer
-                writer.write_table(table)
+                # Write lightweight chunk file and close immediately so zstd buffers are not pinned in RAM
+                target_path = self._next_chunk_path(shard_path)
+                writer = pq.ParquetWriter(target_path, schema=schema, compression="zstd")
+                try:
+                    writer.write_table(table)
+                finally:
+                    writer.close()
             elif HAVE_POLARS:
-                df = pl.DataFrame(rows).with_columns([
-                    pl.col("ts").cast(pl.Int64),
-                    pl.col("timeframe").cast(pl.Utf8),
-                    pl.col("open").cast(pl.Float32),
-                    pl.col("high").cast(pl.Float32),
-                    pl.col("low").cast(pl.Float32),
-                    pl.col("close").cast(pl.Float32),
-                    pl.col("volume").cast(pl.Float32),
-                    pl.col("stale").cast(pl.Boolean),
+                polars_mod = pl
+                if polars_mod is None:
+                    import polars as polars_mod
+                df = polars_mod.DataFrame(rows).with_columns([
+                    polars_mod.col("ts").cast(polars_mod.Int64),
+                    polars_mod.col("timeframe").cast(polars_mod.Utf8),
+                    polars_mod.col("open").cast(polars_mod.Float32),
+                    polars_mod.col("high").cast(polars_mod.Float32),
+                    polars_mod.col("low").cast(polars_mod.Float32),
+                    polars_mod.col("close").cast(polars_mod.Float32),
+                    polars_mod.col("volume").cast(polars_mod.Float32),
+                    polars_mod.col("stale").cast(polars_mod.Boolean),
                 ])
-                if shard_path.exists():
-                    part_path = shard_path.parent / f"{shard_path.stem}_part_{int(time.time())}.parquet"
-                    df.write_parquet(part_path, compression="zstd")
-                else:
-                    df.write_parquet(shard_path, compression="zstd")
+                df.write_parquet(self._next_chunk_path(shard_path), compression="zstd")
             else:
                 # Standalone fallback if neither is loaded: append JSONL representation
                 alt_path = shard_path.with_suffix(".jsonl")
@@ -179,6 +193,7 @@ class ParquetDailyWriter:
 
     def close(self) -> None:
         """Flush and close all open Parquet writers (P1-42)."""
+        unregister_exit_hook(self.close)
         with self._lock:
             self._flush_locked(None)
             for w in self._writers.values():

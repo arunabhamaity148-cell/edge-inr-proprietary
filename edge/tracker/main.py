@@ -55,7 +55,7 @@ from edge.config import load_config
 from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import Database, init_db
 from edge.tracker.state_machine import TradeStateMachine
-from edge.tracker.tracker import TradeTracker
+from edge.tracker.tracker import TradeTracker, resolve_trade_tranches
 
 if TYPE_CHECKING:
     pass
@@ -124,6 +124,7 @@ class TrackerService:
             app_notional = getattr(decision, "approved_notional", c.notional_inr * decision.size_multiplier)
             app_risk_pct = getattr(decision, "approved_risk_pct", c.risk_pct * decision.size_multiplier)
 
+            tp_pct_list = [float(x) for x in (getattr(c, "tp_pct", None) or [])]
             sig_dict = {
                 "sig_id": c.sig_id,
                 "ts_utc": c.ts,
@@ -139,6 +140,7 @@ class TrackerService:
                 "tp1": float(tp1),
                 "tp2": float(tp2),
                 "tp3": float(tp3),
+                "tp_pct": json.dumps(tp_pct_list) if tp_pct_list else "",
                 "r_multiple": 0.0,
                 "size_pct": float(app_risk_pct),
                 "approved_notional": float(app_notional),
@@ -221,9 +223,13 @@ class TrackerService:
                 trade = self.tracker._active_trades.get(sig_id)
                 if trade is None:
                     trade = self.tracker._pending_trades.get(sig_id)
+                trade_meta = trade
+                if trade_meta is None and hasattr(self.db, "get_signal"):
+                    trade_meta = await self.db.get_signal(sig_id)
 
+                tp1_frac, tp2_frac, tp3_frac, is_two_tranche = resolve_trade_tranches(trade_meta)
                 exit_px = ack.price if ack.price > 0 else (
-                    float(trade.get(f"tp{stage}") or 0.0) if trade else 0.0
+                    float(trade_meta.get(f"tp{stage}") or 0.0) if trade_meta else 0.0
                 )
 
                 if stage == 1:
@@ -239,7 +245,7 @@ class TrackerService:
                             trade["current_sl"] = new_sl
                         trade["state"] = "TP1_HIT"
                     await self.db.update_signal_state(sig_id, "TP1_HIT", sl=new_sl)
-                elif stage == 2:
+                elif stage == 2 and not is_two_tranche:
                     new_sl_2: float | None = None
                     if trade:
                         tp1_val = float(trade.get("tp1") or 0.0)
@@ -262,10 +268,22 @@ class TrackerService:
                     base_qty = float(
                         trade.get("qty") or (round(_app_not / entry_px, 8) if (_app_not > 0 and entry_px > 0) else 1.0)
                     )
-                    frac = 0.5 if stage == 1 else (0.3 if stage == 2 else 0.2)
-                    tp_qty = float(ack.qty) if (ack.qty and ack.qty > 0) else round(base_qty * frac, 8)
-                    cur_rem = float(trade.get("remaining_qty") or base_qty)
-                    trade["remaining_qty"] = max(0.0, round(cur_rem - tp_qty, 8))
+                    cur_rem = float(trade["remaining_qty"] if trade.get("remaining_qty") is not None else base_qty)
+                    if stage == 1:
+                        frac = tp1_frac
+                        tp_qty = float(ack.qty) if (ack.qty and ack.qty > 0) else round(base_qty * frac, 8)
+                        trade["remaining_qty"] = max(0.0, round(cur_rem - tp_qty, 8))
+                    elif stage == 2 and is_two_tranche:
+                        tp_qty = float(ack.qty) if (ack.qty and ack.qty > 0) else cur_rem
+                        trade["remaining_qty"] = 0.0
+                    elif stage == 2:
+                        frac = tp2_frac
+                        tp_qty = float(ack.qty) if (ack.qty and ack.qty > 0) else round(base_qty * frac, 8)
+                        trade["remaining_qty"] = max(0.0, round(cur_rem - tp_qty, 8))
+                    else:
+                        frac = tp3_frac
+                        tp_qty = float(ack.qty) if (ack.qty and ack.qty > 0) else cur_rem
+                        trade["remaining_qty"] = 0.0
                     dir_str = str(trade.get("dir", "LONG"))
                     sym = str(trade.get("pair") or trade.get("symbol") or "BTC_USDT")
                     venue = str(trade.get("venue", "coindcx"))
@@ -285,8 +303,34 @@ class TrackerService:
                 if trade is None:
                     trade = self.tracker._pending_trades.pop(sig_id, None)
 
-                # Fix P1-04: ack.price instead of ack.px (keep signals.sl intact)
-                exit_px = ack.price if ack.price > 0 else (trade.get("current_sl", 0.0) if trade else 0.0)
+                # Fix P1-04 & P0 #5: /close uses live/cached mid price instead of current_sl when price == 0.0
+                if ack.price > 0:
+                    exit_px = float(ack.price)
+                elif action == "SL":
+                    exit_px = float(trade.get("current_sl", 0.0) if trade else 0.0)
+                else:
+                    exit_px = 0.0
+                    trade_meta = trade
+                    if trade_meta is None and hasattr(self.db, "get_signal"):
+                        trade_meta = await self.db.get_signal(sig_id)
+                    if trade_meta:
+                        sym_fb = str(trade_meta.get("pair") or trade_meta.get("symbol") or "")
+                        venue_fb = str(trade_meta.get("venue") or "coindcx")
+                        if sym_fb and hasattr(self.tracker, "get_cached_mid_price"):
+                            exit_px = float(self.tracker.get_cached_mid_price(sym_fb, venue_fb) or 0.0)
+                        if exit_px <= 0.0 and sym_fb and getattr(self.tracker, "ccxt", None) is not None:
+                            try:
+                                ticker = await asyncio.wait_for(self.tracker.ccxt.get_ticker(sym_fb, venue_fb), timeout=1.5)
+                                if isinstance(ticker, dict):
+                                    bid = float(ticker.get("bid") or 0.0)
+                                    ask = float(ticker.get("ask") or 0.0)
+                                    if bid > 0.0 and ask > 0.0:
+                                        exit_px = (bid + ask) / 2.0
+                                    else:
+                                        exit_px = float(ticker.get("price") or 0.0)
+                            except Exception as exc:
+                                logger.debug(f"[TRACKER] Live mid lookup failed for #{sig_id} close: {exc}")
+
                 await self.db.update_signal_state(sig_id, "CLOSED")
                 logger.info(f"[TRACKER] Trade #{sig_id} marked CLOSED via journal ack (exit_px={exit_px:,.2f}).")
 

@@ -39,7 +39,6 @@ JETSTREAM_STREAM_NAME: Final[str] = "EDGE"
 JETSTREAM_SUBJECTS: Final[list[str]] = [
     "edge.signal.>",
     "edge.veto.>",
-    "edge.cmd.>",
     "edge.news.>",
     "edge.tracker.>",
     "edge.execution.>",
@@ -55,6 +54,14 @@ JETSTREAM_SUBJECTS: Final[list[str]] = [
 ]
 JETSTREAM_MAX_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MB cap
 JETSTREAM_MAX_AGE_DEFAULT_S: Final[int] = 86400  # 24 hours max age default
+
+# Dedicated JetStream stream for operator commands (killswitch/risk override) with 7-day retention
+JETSTREAM_CMD_STREAM_NAME: Final[str] = "EDGE_CMD"
+JETSTREAM_CMD_SUBJECTS: Final[list[str]] = [
+    "edge.cmd.>",
+]
+JETSTREAM_CMD_MAX_BYTES: Final[int] = 4 * 1024 * 1024  # 4 MB cap
+JETSTREAM_CMD_MAX_AGE_S: Final[int] = 604800  # 7 days max age
 
 
 @dataclass(frozen=True)

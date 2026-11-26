@@ -14,6 +14,7 @@ Emits TrackerEvent structs over NATS to A9 (Eval Curator / Telegram).
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 from collections.abc import Callable, Coroutine
@@ -27,9 +28,50 @@ from edge.bus.subjects import SUBJECT_TRACKER_EVENT
 from edge.common.instruments import InstrumentRegistry
 from edge.mcp.ccxt_client import MCPCCXTClient
 from edge.store.db import Database
+from edge.tg.eval_curator import format_price
 from edge.tracker.state_machine import TradeState, TradeStateMachine
 
 logger = structlog.get_logger("tracker.agent")
+
+
+def resolve_trade_tranches(trade: dict[str, Any] | None) -> tuple[float, float, float, bool]:
+    """Return (tp1_frac, tp2_frac, tp3_frac, is_two_tranche) from persisted tp_pct or strategy fallback."""
+    if not trade:
+        return (0.50, 0.30, 0.20, False)
+
+    strat_u = str(trade.get("strat_id") or trade.get("strat") or "").upper().strip()
+    strat_prefix = strat_u.split("-", 1)[0].split("_", 1)[0]
+    is_two_tranche_strat = strat_prefix in ("S1", "S5", "S6")
+    tp3_raw = trade.get("tp3")
+    tp3_val = float(tp3_raw) if tp3_raw is not None else 0.0
+
+    raw_tp_pct = trade.get("tp_pct")
+    parsed: list[Any] = []
+    if isinstance(raw_tp_pct, str):
+        raw_s = raw_tp_pct.strip()
+        if raw_s:
+            try:
+                loaded = json.loads(raw_s)
+                if isinstance(loaded, list):
+                    parsed = loaded
+            except (ValueError, TypeError) as exc:
+                logger.debug("tp_pct_json_parse_failed", raw=raw_s, error=str(exc))
+    elif isinstance(raw_tp_pct, (list, tuple)):
+        parsed = list(raw_tp_pct)
+
+    if len(parsed) >= 2:
+        p1 = float(parsed[0])
+        p2 = float(parsed[1])
+        p3 = float(parsed[2]) if len(parsed) > 2 else 0.0
+        is_two = (p3 <= 0.0) or (is_two_tranche_strat and tp3_val <= 0.0)
+        return (p1, p2, p3, is_two)
+
+    if is_two_tranche_strat and tp3_val <= 0.0:
+        if strat_prefix == "S6":
+            return (0.60, 0.40, 0.0, True)
+        return (0.70, 0.30, 0.0, True)
+
+    return (0.50, 0.30, 0.20, False)
 
 
 def _normalize_key(sym: str, venue: str | None = None) -> str:
@@ -195,10 +237,13 @@ class TradeTracker:
                 r["entry_price"] = float(r.get("entry_price") if r.get("entry_price") is not None else (r["entry_lo"] + r["entry_hi"]) / 2.0)
                 _app_not = float(r.get("approved_notional") or 0.0)
                 r["qty"] = round(_app_not / r["entry_price"], 8) if (_app_not > 0 and r["entry_price"] > 0) else float(r.get("qty") or 1.0)
+                tp1_frac, _tp2_frac, tp3_frac, is_two_tranche = resolve_trade_tranches(r)
                 if state == TradeState.TP1_HIT.value:
-                    r["remaining_qty"] = float(r.get("remaining_qty") if r.get("remaining_qty") is not None else round(r["qty"] * 0.5, 8))
+                    rem_frac = max(0.0, 1.0 - tp1_frac)
+                    r["remaining_qty"] = float(r.get("remaining_qty") if r.get("remaining_qty") is not None else round(r["qty"] * rem_frac, 8))
                 elif state == TradeState.TP2_HIT.value:
-                    r["remaining_qty"] = float(r.get("remaining_qty") if r.get("remaining_qty") is not None else round(r["qty"] * 0.2, 8))
+                    rem_frac = 0.0 if is_two_tranche else tp3_frac
+                    r["remaining_qty"] = float(r.get("remaining_qty") if r.get("remaining_qty") is not None else round(r["qty"] * rem_frac, 8))
                 else:
                     r["remaining_qty"] = float(r.get("remaining_qty") if r.get("remaining_qty") is not None else r["qty"])
 
@@ -329,33 +374,49 @@ class TradeTracker:
                 )
 
                 if res.transitioned:
+                    tp1_frac, tp2_frac, _tp3_frac, is_two_tranche = resolve_trade_tranches(trade)
+                    final_state = res.new_state
+                    is_terminal = res.is_terminal
+                    alert_msg = res.alert_message
+                    persist_sl: float | None = res.new_sl
+
+                    if res.new_state == TradeState.TP2_HIT.value and is_two_tranche:
+                        final_state = TradeState.CLOSED.value
+                        is_terminal = True
+                        persist_sl = None
+                        alert_msg = (
+                            f"🚀 TP2 HIT (+{res.r_multiple:.1f}R)! Book final {round(tp2_frac * 100)}% tranche. "
+                            f"Trade fully closed at {format_price(res.current_price)}."
+                        )
+
                     logger.info(
                         "trade_state_transition",
                         sig_id=sig_id,
                         prev=res.prev_state,
-                        new=res.new_state,
+                        new=final_state,
                         price=res.current_price,
                         new_sl=res.new_sl,
                         r=res.r_multiple,
                     )
-                    trade["state"] = res.new_state
-                    trade["current_sl"] = res.new_sl
+                    trade["state"] = final_state
+                    if persist_sl is not None:
+                        trade["current_sl"] = persist_sl
 
-                    await self.db.update_signal_state(sig_id, res.new_state, sl=res.new_sl)
+                    await self.db.update_signal_state(sig_id, final_state, sl=persist_sl)
                     await self.db.insert_transition(
                         sig_id=sig_id,
                         prev_state=res.prev_state,
-                        new_state=res.new_state,
+                        new_state=final_state,
                         price=res.current_price,
                         sl=res.new_sl,
                         r_multiple=res.r_multiple,
-                        message=res.alert_message,
+                        message=alert_msg,
                         ts=now_ms,
                     )
 
                     evt = TrackerEvent(
                         sig_id=sig_id,
-                        state=res.new_state,
+                        state=final_state,
                         symbol=symbol,
                         dir=direction,
                         current_price=res.current_price,
@@ -364,7 +425,7 @@ class TradeTracker:
                         tp1=tp1,
                         tp2=tp2,
                         r_multiple=res.r_multiple,
-                        message=res.alert_message,
+                        message=alert_msg,
                         ts=now_ms,
                     )
                     events.append(evt)
@@ -391,9 +452,15 @@ class TradeTracker:
                     )
 
                     if res.new_state in (TradeState.TP1_HIT.value, TradeState.TP2_HIT.value):
-                        _frac = 0.5 if res.new_state == TradeState.TP1_HIT.value else 0.3
-                        _leg_qty = min(_cur_rem, round(_base_qty * _frac, 8))
-                        trade["remaining_qty"] = max(0.0, round(_cur_rem - _leg_qty, 8))
+                        if res.new_state == TradeState.TP1_HIT.value:
+                            _leg_qty = min(_cur_rem, round(_base_qty * tp1_frac, 8))
+                            trade["remaining_qty"] = max(0.0, round(_cur_rem - _leg_qty, 8))
+                        elif is_two_tranche:
+                            _leg_qty = _cur_rem
+                            trade["remaining_qty"] = 0.0
+                        else:
+                            _leg_qty = min(_cur_rem, round(_base_qty * tp2_frac, 8))
+                            trade["remaining_qty"] = max(0.0, round(_cur_rem - _leg_qty, 8))
                         if self.pnl_ledger is not None and _leg_qty > 0.0 and res.current_price > 0.0:
                             try:
                                 await self.pnl_ledger.record_trade(
@@ -410,15 +477,15 @@ class TradeTracker:
                                 logger.error(
                                     "pnl_ledger_partial_tp_record_failed",
                                     sig_id=sig_id,
-                                    state=res.new_state,
+                                    state=final_state,
                                     error=str(ledger_err),
                                 )
 
-                    if res.is_terminal:
+                    if is_terminal:
                         trade["remaining_qty"] = 0.0
                         if (
                             self.pnl_ledger is not None
-                            and res.new_state in (TradeState.SL_HIT.value, TradeState.BE_HIT.value)
+                            and final_state in (TradeState.SL_HIT.value, TradeState.BE_HIT.value)
                             and _cur_rem > 0.0
                             and res.current_price > 0.0
                         ):
@@ -437,7 +504,7 @@ class TradeTracker:
                                 logger.error(
                                     "pnl_ledger_auto_exit_record_failed",
                                     sig_id=sig_id,
-                                    state=res.new_state,
+                                    state=final_state,
                                     error=str(ledger_err),
                                 )
                         self._active_trades.pop(sig_id, None)
@@ -504,6 +571,20 @@ class TradeTracker:
             except Exception:
                 logger.error("trade_tracker_loop_error", exc_info=True)
                 await asyncio.sleep(3.0)
+
+    def get_cached_mid_price(self, symbol: str, venue: str = "coindcx") -> float:
+        """Return cached mid/last price for symbol if available and positive, else 0.0."""
+        clean_sym = _normalize_key(symbol, venue=venue)
+        raw_sym = symbol.upper().replace("/", "").replace(":", "").replace("-", "")
+        cached = self._tick_cache.get(clean_sym) or self._tick_cache.get(raw_sym)
+        if not cached:
+            return 0.0
+        bid = float(cached.get("bid") or 0.0)
+        ask = float(cached.get("ask") or 0.0)
+        if bid > 0.0 and ask > 0.0:
+            return (bid + ask) / 2.0
+        px = float(cached.get("price") or 0.0)
+        return px if px > 0.0 else 0.0
 
     def stop(self) -> None:
         self._running = False

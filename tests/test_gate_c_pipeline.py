@@ -30,6 +30,9 @@ from edge.bus.schemas import (
     TrackerEvent,
 )
 from edge.bus.subjects import (
+    JETSTREAM_CMD_MAX_AGE_S,
+    JETSTREAM_CMD_STREAM_NAME,
+    JETSTREAM_CMD_SUBJECTS,
     JETSTREAM_MAX_AGE_DEFAULT_S,
     JETSTREAM_SUBJECTS,
 )
@@ -48,15 +51,19 @@ from edge.veto.gates import GateContext, VetoEngine
 # ==============================================================================
 
 def test_jetstream_explicit_subjects_and_max_age():
-    """Verify JETSTREAM_SUBJECTS has no wildcard and specifies 24h retention."""
+    """Verify JETSTREAM_SUBJECTS has no wildcard and edge.cmd.> lives in dedicated EDGE_CMD stream."""
     assert "edge.>" not in JETSTREAM_SUBJECTS
     assert "edge.signal.>" in JETSTREAM_SUBJECTS
     assert "edge.veto.>" in JETSTREAM_SUBJECTS
-    assert "edge.cmd.>" in JETSTREAM_SUBJECTS
+    assert "edge.cmd.>" not in JETSTREAM_SUBJECTS
     assert "edge.news.>" in JETSTREAM_SUBJECTS
     assert "edge.tracker.>" in JETSTREAM_SUBJECTS
     assert "edge.execution.>" in JETSTREAM_SUBJECTS
     assert "edge.journal.>" in JETSTREAM_SUBJECTS
+
+    assert JETSTREAM_CMD_STREAM_NAME == "EDGE_CMD"
+    assert "edge.cmd.>" in JETSTREAM_CMD_SUBJECTS
+    assert JETSTREAM_CMD_MAX_AGE_S == 604800  # 7 days in seconds
 
     # Core high-throughput ticks/bars/heartbeats must NOT be in durable JetStream
     assert "v2.tick.>" not in JETSTREAM_SUBJECTS

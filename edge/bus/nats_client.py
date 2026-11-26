@@ -27,6 +27,10 @@ except (ImportError, RuntimeError, AttributeError) as exc:
 
 from edge.bus.schemas import encode
 from edge.bus.subjects import (
+    JETSTREAM_CMD_MAX_AGE_S,
+    JETSTREAM_CMD_MAX_BYTES,
+    JETSTREAM_CMD_STREAM_NAME,
+    JETSTREAM_CMD_SUBJECTS,
     JETSTREAM_MAX_AGE_DEFAULT_S,
     JETSTREAM_MAX_BYTES,
     JETSTREAM_STREAM_NAME,
@@ -174,40 +178,66 @@ class AsyncNatsBus:
             logger.critical(f"[NATS] Connect failed: Exhausted {self.max_reconnect_attempts} reconnect attempts in {self.env}. Failing closed.")
             sys.exit(1)
 
-    async def _ensure_stream(self) -> None:
-        """Ensure JetStream EDGE stream exists and stays synced with JETSTREAM_SUBJECTS (Blueprint §1.6)."""
+    async def _ensure_single_stream(
+        self,
+        name: str,
+        subjects: list[str],
+        max_bytes: int,
+        max_age: int,
+    ) -> None:
+        """Create or update a single JetStream stream to match expected subjects and retention."""
         if not self.js:
             return
         try:
-            info = await self.js.stream_info(JETSTREAM_STREAM_NAME)
+            info = await self.js.stream_info(name)
             cfg = getattr(info, "config", None)
             existing_subjects = list(getattr(cfg, "subjects", None) or [])
             existing_max_bytes = getattr(cfg, "max_bytes", None)
             existing_max_age = getattr(cfg, "max_age", None)
             if (
-                set(existing_subjects) != set(JETSTREAM_SUBJECTS)
-                or existing_max_bytes != JETSTREAM_MAX_BYTES
-                or existing_max_age != JETSTREAM_MAX_AGE_DEFAULT_S
+                set(existing_subjects) != set(subjects)
+                or existing_max_bytes != max_bytes
+                or existing_max_age != max_age
             ):
-                logger.info("[NATS] Updating JetStream stream '%s' config for subject/retention drift.", JETSTREAM_STREAM_NAME)
+                logger.info(
+                    "[NATS] Updating JetStream stream '%s' config for subject/retention drift.",
+                    name,
+                )
                 await self.js.update_stream(
-                    name=JETSTREAM_STREAM_NAME,
-                    subjects=JETSTREAM_SUBJECTS,
-                    max_bytes=JETSTREAM_MAX_BYTES,
-                    max_age=JETSTREAM_MAX_AGE_DEFAULT_S,
+                    name=name,
+                    subjects=subjects,
+                    max_bytes=max_bytes,
+                    max_age=max_age,
                     storage="file",
                 )
         except Exception:
             try:
                 await self.js.add_stream(
-                    name=JETSTREAM_STREAM_NAME,
-                    subjects=JETSTREAM_SUBJECTS,
-                    max_bytes=JETSTREAM_MAX_BYTES,
-                    max_age=JETSTREAM_MAX_AGE_DEFAULT_S,
+                    name=name,
+                    subjects=subjects,
+                    max_bytes=max_bytes,
+                    max_age=max_age,
                     storage="file",
                 )
             except Exception as e:
-                logger.debug(f"[NATS] Stream check/create notice: {e}")
+                logger.debug(f"[NATS] Stream check/create notice for {name}: {e}")
+
+    async def _ensure_stream(self) -> None:
+        """Ensure JetStream EDGE and EDGE_CMD streams exist and stay synced (Blueprint §1.6)."""
+        if not self.js:
+            return
+        await self._ensure_single_stream(
+            name=JETSTREAM_STREAM_NAME,
+            subjects=JETSTREAM_SUBJECTS,
+            max_bytes=JETSTREAM_MAX_BYTES,
+            max_age=JETSTREAM_MAX_AGE_DEFAULT_S,
+        )
+        await self._ensure_single_stream(
+            name=JETSTREAM_CMD_STREAM_NAME,
+            subjects=JETSTREAM_CMD_SUBJECTS,
+            max_bytes=JETSTREAM_CMD_MAX_BYTES,
+            max_age=JETSTREAM_CMD_MAX_AGE_S,
+        )
 
     async def publish(self, subject: str, message: msgspec.Struct) -> None:
         """Serialize and publish an EDGE msgspec Struct to NATS or in-memory bus."""
@@ -410,6 +440,7 @@ class AsyncNatsBus:
         logger.error(f"[NATS] Internal error: {e}")
 
     async def _on_disconnected(self) -> None:
+        self.is_connected = False
         logger.warning("[NATS] Disconnected from server.")
 
     async def _on_reconnected(self) -> None:

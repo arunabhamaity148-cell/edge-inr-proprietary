@@ -92,6 +92,8 @@ class CoinDCXFeed:
         self._rest_fallback_interval: float = max(1.0, 1.0 / max(0.1, rate_limit_hz))
         self._last_candle_poll_ts: float = 0.0
         self._candle_poll_interval: float = 30.0  # Throttled to avoid REST 429
+        self._orderbook_poll_interval: float = 15.0  # Throttled parallel depth refresh while WS is up
+        self._last_ws_depth_ts: dict[str, float] = {}
         self._last_emitted_open_ts: dict[tuple[str, str], int] = {}
         self._last_warn_log_ts: dict[str, float] = {}
         self._session: aiohttp.ClientSession | None = None
@@ -419,6 +421,23 @@ class CoinDCXFeed:
                 f"[COINDCX_FEED] Orderbook poll error for {pair}: {exc}",
             )
 
+    async def _ws_orderbook_poll_loop(self) -> None:
+        """Keep CoinDCX spread/depth fresh via throttled 15s REST polling while WS is connected."""
+        while self._running:
+            now = time.time()
+            for pair in self.pairs:
+                if not self._running:
+                    break
+                if now - self._last_ws_depth_ts.get(pair.upper(), 0.0) >= self._orderbook_poll_interval:
+                    try:
+                        await self.poll_rest_orderbook(pair)
+                    except Exception as exc:
+                        self._log_rate_limited_warning(
+                            f"ws_ob_poll_{pair}",
+                            f"[COINDCX_FEED] Parallel orderbook poll error for {pair}: {exc}",
+                        )
+            await asyncio.sleep(self._orderbook_poll_interval)
+
     async def _execute_rest_poll(self) -> None:
         """Execute decoupled REST polling: tickers every interval, candles throttled."""
         await self.poll_rest_tickers()
@@ -510,8 +529,13 @@ class CoinDCXFeed:
                         close_timeout=10,
                     ) as ws:
                         self._ws_consecutive_failures = 0
-                        # 1. Join trade channels
-                        sub_payload = {"event": "join", "channels": [f"{p.lower()}@trades" for p in self.pairs]}
+                        # 1. Join trade + orderbook/depth channels
+                        channels: list[str] = []
+                        for p in self.pairs:
+                            p_low = p.lower()
+                            channels.append(f"{p_low}@trades")
+                            channels.append(f"{p_low}@orderbook")
+                        sub_payload = {"event": "join", "channels": channels}
                         await ws.send(json.dumps(sub_payload))
                         # 2. Join 1m candlestick channels (Context7 format)
                         for p in self.pairs:
@@ -520,48 +544,68 @@ class CoinDCXFeed:
                             except Exception as exc:
                                 logger.warning(f"[CoinDCX] Failed to join channel {p}_1m: {exc}")
 
-                        async for msg in ws:
-                            if not self._running:
-                                break
-                            # Proactive 24h rotation
-                            if time.time() - connected_at >= self.MAX_CONNECTION_LIFETIME:
-                                logger.info("[COINDCX_FEED] 24h connection limit reached. Rotating WS connection...")
-                                break
+                        ob_poll_task = asyncio.create_task(self._ws_orderbook_poll_loop())
+                        try:
+                            async for msg in ws:
+                                if not self._running:
+                                    break
+                                # Proactive 24h rotation
+                                if time.time() - connected_at >= self.MAX_CONNECTION_LIFETIME:
+                                    logger.info("[COINDCX_FEED] 24h connection limit reached. Rotating WS connection...")
+                                    break
 
-                            raw_msg = (
-                                msg.decode("utf-8", errors="replace")
-                                if isinstance(msg, (bytes, bytearray))
-                                else msg
-                            )
-                            data = json.loads(raw_msg)
-                            if isinstance(data, dict):
-                                ev = data.get("event")
-                                if ev == "trade":
-                                    await self.process_trade(data.get("data", {}))
-                                elif ev in ("depth", "orderbook"):
-                                    c_pair = str(data.get("channel", "")).split("@")[0].upper()
-                                    await self.process_orderbook(c_pair, data.get("data", {}))
-                                elif ev == "candlestick":
-                                    c_data = data.get("data", {})
-                                    close_px = float(c_data.get("c", 0.0) or 0.0)
-                                    if math.isfinite(close_px) and close_px > 0:
-                                        self._last_event_ts = time.time()
-                                        sym = str(c_data.get("s", "")).strip().upper()
-                                        if not sym:
-                                            ch = str(c_data.get("channel") or data.get("channel") or "").strip()
-                                            if ch:
-                                                sym = ch.rsplit("_", 1)[0].upper() if "_" in ch else ch.upper()
-                                        if sym and self.on_tick_cb:
-                                            raw_t = int(c_data.get("T") or time.time() * 1000)
-                                            tick_ts = raw_t * 1000 if raw_t < 1e11 else raw_t
-                                            await self.on_tick_cb(Tick(
-                                                venue="coindcx",
-                                                symbol=sym,
-                                                ts=tick_ts,
-                                                price=close_px,
-                                                size=float(c_data.get("v", 0.0) or 0.0),
-                                                side="buy",
-                                            ))
+                                raw_msg = (
+                                    msg.decode("utf-8", errors="replace")
+                                    if isinstance(msg, (bytes, bytearray))
+                                    else msg
+                                )
+                                data = json.loads(raw_msg)
+                                if isinstance(data, dict):
+                                    ev = data.get("event")
+                                    if ev == "trade":
+                                        await self.process_trade(data.get("data", {}))
+                                    elif ev in ("depth", "orderbook"):
+                                        ob_data = data.get("data", {})
+                                        if isinstance(ob_data, str):
+                                            try:
+                                                ob_data = json.loads(ob_data)
+                                            except Exception as exc:
+                                                logger.debug(f"[COINDCX_FEED] Ignored malformed WS depth JSON: {exc}")
+                                                ob_data = {}
+                                        c_pair = str(data.get("channel", "")).split("@")[0].upper()
+                                        if not c_pair and isinstance(ob_data, dict):
+                                            c_pair = str(ob_data.get("s") or ob_data.get("pair") or "").upper()
+                                        if c_pair and isinstance(ob_data, dict):
+                                            self._last_ws_depth_ts[c_pair] = time.time()
+                                            await self.process_orderbook(c_pair, ob_data)
+                                    elif ev == "candlestick":
+                                        c_data = data.get("data", {})
+                                        close_px = float(c_data.get("c", 0.0) or 0.0)
+                                        if math.isfinite(close_px) and close_px > 0:
+                                            self._last_event_ts = time.time()
+                                            sym = str(c_data.get("s", "")).strip().upper()
+                                            if not sym:
+                                                ch = str(c_data.get("channel") or data.get("channel") or "").strip()
+                                                if ch:
+                                                    sym = ch.rsplit("_", 1)[0].upper() if "_" in ch else ch.upper()
+                                            if sym and self.on_tick_cb:
+                                                raw_t = int(c_data.get("T") or time.time() * 1000)
+                                                tick_ts = raw_t * 1000 if raw_t < 1e11 else raw_t
+                                                await self.on_tick_cb(Tick(
+                                                    venue="coindcx",
+                                                    symbol=sym,
+                                                    ts=tick_ts,
+                                                    price=close_px,
+                                                    size=float(c_data.get("v", 0.0) or 0.0),
+                                                    side="buy",
+                                                ))
+                        finally:
+                            if not ob_poll_task.done():
+                                ob_poll_task.cancel()
+                            try:
+                                await ob_poll_task
+                            except asyncio.CancelledError as exc:
+                                _ = exc
                 except asyncio.CancelledError:
                     break
                 except Exception as e:

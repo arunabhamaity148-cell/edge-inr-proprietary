@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS signals (
     tp1 REAL,
     tp2 REAL,
     tp3 REAL,
+    tp_pct TEXT DEFAULT '',
     r_multiple REAL DEFAULT 0.0,
     size_pct REAL,
     approved_notional REAL,
@@ -251,6 +252,7 @@ class Database:
                 "ALTER TABLE signals ADD COLUMN approved_notional REAL;",
                 "ALTER TABLE signals ADD COLUMN approved_risk_pct REAL;",
                 "ALTER TABLE signals ADD COLUMN cohort TEXT DEFAULT '';",
+                "ALTER TABLE signals ADD COLUMN tp_pct TEXT DEFAULT '';",
                 "ALTER TABLE veto_log ADD COLUMN cohort TEXT DEFAULT '';",
             ]
             for mig in migrations:
@@ -275,12 +277,12 @@ class Database:
         sql = """
         INSERT INTO signals (
             sig_id, ts_utc, venue, pair, dir, strat_id, entry_lo, entry_hi, sl,
-            initial_sl, entry_price, tp1, tp2, tp3, r_multiple, size_pct,
+            initial_sl, entry_price, tp1, tp2, tp3, tp_pct, r_multiple, size_pct,
             approved_notional, approved_risk_pct, conf_raw, conf_cal, conf_final,
             sub_scores, veto_hash, news_clearance_id, ttl_s, state, cohort, created_at
         ) VALUES (
             :sig_id, :ts_utc, :venue, :pair, :dir, :strat_id, :entry_lo, :entry_hi, :sl,
-            :initial_sl, :entry_price, :tp1, :tp2, :tp3, :r_multiple, :size_pct,
+            :initial_sl, :entry_price, :tp1, :tp2, :tp3, :tp_pct, :r_multiple, :size_pct,
             :approved_notional, :approved_risk_pct, :conf_raw, :conf_cal, :conf_final,
             :sub_scores, :veto_hash, :news_clearance_id, :ttl_s, :state, :cohort, :created_at
         )
@@ -293,6 +295,13 @@ class Database:
         params.setdefault("tp1", 0.0)
         params.setdefault("tp2", 0.0)
         params.setdefault("tp3", 0.0)
+        raw_tp_pct = params.get("tp_pct")
+        if isinstance(raw_tp_pct, (list, tuple)):
+            params["tp_pct"] = json.dumps([float(x) for x in raw_tp_pct])
+        elif raw_tp_pct is None:
+            params["tp_pct"] = ""
+        else:
+            params["tp_pct"] = str(raw_tp_pct)
         params.setdefault("size_pct", 1.0)
         params.setdefault("approved_notional", params.get("notional_inr", 0.0))
         params.setdefault("approved_risk_pct", params.get("size_pct", 0.0))
@@ -399,7 +408,7 @@ class Database:
         """Fetch all signals currently in non-terminal tracked states."""
         sql = """
         SELECT sig_id, ts_utc, venue, pair, dir, strat_id, entry_lo, entry_hi,
-               sl, initial_sl, entry_price, tp1, tp2, tp3, r_multiple, size_pct,
+               sl, initial_sl, entry_price, tp1, tp2, tp3, tp_pct, r_multiple, size_pct,
                approved_notional, approved_risk_pct, ttl_s, state, created_at
         FROM signals
         WHERE state IN ('PENDING', 'ACTIVE', 'TP1_HIT', 'TP2_HIT')

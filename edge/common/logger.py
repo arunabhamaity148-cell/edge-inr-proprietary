@@ -12,12 +12,59 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
+import weakref
+from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
 HAVE_STRUCTLOG = importlib.util.find_spec("structlog") is not None
+
+_EXIT_HOOKS: list[Any] = []
+_EXIT_HOOKS_LOCK = threading.Lock()
+
+
+def register_exit_hook(hook: Callable[[], Any]) -> None:
+    """Register a cleanup callback invoked before MemoryBreaker terminates the process."""
+    with _EXIT_HOOKS_LOCK:
+        ref: Any = weakref.WeakMethod(hook) if getattr(hook, "__self__", None) is not None else hook
+        for existing in _EXIT_HOOKS:
+            resolved = existing() if isinstance(existing, weakref.WeakMethod) else existing
+            if resolved == hook:
+                return
+        _EXIT_HOOKS.append(ref)
+
+
+def unregister_exit_hook(hook: Callable[[], Any]) -> None:
+    """Remove a previously registered MemoryBreaker exit hook."""
+    with _EXIT_HOOKS_LOCK:
+        kept: list[Any] = []
+        for existing in _EXIT_HOOKS:
+            resolved = existing() if isinstance(existing, weakref.WeakMethod) else existing
+            if resolved is not None and resolved != hook:
+                kept.append(existing)
+        _EXIT_HOOKS[:] = kept
+
+
+def _run_exit_hooks() -> None:
+    """Execute registered cleanup hooks cleanly before MemoryBreaker exits."""
+    with _EXIT_HOOKS_LOCK:
+        alive_refs: list[Any] = []
+        callbacks: list[Callable[[], Any]] = []
+        for existing in _EXIT_HOOKS:
+            resolved = existing() if isinstance(existing, weakref.WeakMethod) else existing
+            if resolved is not None:
+                alive_refs.append(existing)
+                callbacks.append(resolved)
+        _EXIT_HOOKS[:] = alive_refs
+
+    for cb in callbacks:
+        try:
+            cb()
+        except Exception as exc:
+            logging.error(f"[OOM_BREAKER] Exit cleanup hook failed: {exc}")
 
 
 def get_rss_kb() -> int:
@@ -122,11 +169,13 @@ class MemoryBreaker:
         kill_ratio: float = 0.85,
         proc_name: str = "process",
         hard_exit: bool | None = None,
+        on_exit: Callable[[], Any] | None = None,
     ):
         self.max_kb = memory_max_mb * 1024
         self.kill_threshold_kb = int(self.max_kb * kill_ratio)
         self.proc_name = proc_name
         self._last_check_ts: float = 0.0
+        self._on_exit = on_exit
         if hard_exit is None:
             self._hard_exit = (
                 os.getenv("EDGE_ENV", "").strip().lower() != "test"
@@ -153,8 +202,14 @@ class MemoryBreaker:
         return True
 
     def check_or_exit(self, now_ts: float | None = None) -> None:
-        """Sample RSS; if threshold breached, flush logs and exit with 42 (P1-47)."""
+        """Sample RSS; if threshold breached, flush writers/logs and exit with 42 (P1-47)."""
         if not self.check(now_ts):
+            if self._on_exit is not None:
+                try:
+                    self._on_exit()
+                except Exception as exc:
+                    logging.error(f"[OOM_BREAKER] on_exit hook failed: {exc}")
+            _run_exit_hooks()
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()

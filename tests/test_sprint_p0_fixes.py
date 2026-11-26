@@ -337,7 +337,9 @@ async def test_p0_8_nats_client_update_stream_on_drift_and_msg_respond() -> None
     bus.js = mock_js
 
     await bus._ensure_stream()
-    mock_js.update_stream.assert_awaited_once()
+    assert mock_js.update_stream.await_count == 2
+    updated_names = [call.kwargs["name"] for call in mock_js.update_stream.await_args_list]
+    assert updated_names == ["EDGE", "EDGE_CMD"]
     mock_js.add_stream.assert_not_awaited()
 
     # Live subscribe callback calls msg.respond(bytes) when handler returns bytes

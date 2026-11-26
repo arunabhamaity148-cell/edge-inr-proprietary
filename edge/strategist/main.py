@@ -619,7 +619,7 @@ class StrategistService:
                 seam_key = (bar.venue, norm, bar.timeframe)
                 last_ts = self._last_backfilled_close_ts.get(seam_key, 0)
                 if bar.close_ts > last_ts:
-                    await self._process_bar(bar, silent_mode=False)
+                    await self._process_bar(bar, silent_mode=self.paused)
                     drained_count += 1
 
             logger.info(

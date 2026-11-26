@@ -106,6 +106,8 @@ rsync -av --delete \
   --exclude='.venv' \
   --exclude='__pycache__' \
   --exclude='.env' \
+  --exclude='.ssh/' \
+  --exclude='data/' \
   --exclude='*.pyc' \
   --exclude='edge.db*' \
   "$REPO_ROOT/" /opt/edge/

@@ -46,6 +46,7 @@ from edge.config import EdgeConfig
 from edge.health.watchdog import CANONICAL_PROCESSES, normalize_proc_name
 from edge.store.db import Database, get_db_connection
 from edge.tg.eval_curator import EvalCurator, format_price
+from edge.tracker.tracker import resolve_trade_tranches
 from edge.veto.ledger import VetoLedger
 
 logger = logging.getLogger("edge.tg.bot")
@@ -114,7 +115,7 @@ def format_signal_message(decision: VetoDecision) -> str:
         "entry": [c.entry_lo, c.entry_hi],
         "sl": c.sl,
         "tp": [tp1, tp2, None],
-        "tp_pct": [c.tp_pct[0], c.tp_pct[1], c.tp_pct[2] if len(c.tp_pct) > 2 else 0.2],
+        "tp_pct": [c.tp_pct[0], c.tp_pct[1], c.tp_pct[2] if len(c.tp_pct) > 2 else 0.0],
         "risk_pct": app_risk_pct,
         "notional_inr": app_notional,
         "conf": {
@@ -204,6 +205,12 @@ def format_tracker_alert(event: TrackerEvent) -> str:
             f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
             f"• <b>Risk Control:</b> Strict risk cap preserved. Account protected.\n"
             f"• <b>Next Step:</b> Wait for next validated edge setup."
+        )
+    elif st == "CLOSED":
+        body = (
+            f"✅ <b>TRADE CLOSED ({event.r_multiple:+.1f}R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
+            f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
+            f"• <b>Summary:</b> {html.escape(event.message)}"
         )
     elif st in ("EXPIRED", "STALE"):
         body = (
@@ -731,6 +738,26 @@ class TelegramBridge:
                 logger.debug(f"[TG_BRIDGE] _resolve_sig_qty notice: {e}")
             return 1.0, False
 
+        async def _resolve_close_price(sig_id: str) -> float:
+            try:
+                sig = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
+                if not sig and getattr(self, "tracker", None) is not None and hasattr(self.tracker, "_active_trades"):
+                    sig = self.tracker._active_trades.get(sig_id)
+                if sig:
+                    pair = str(sig.get("pair") or sig.get("symbol") or "")
+                    venue = str(sig.get("venue") or "coindcx")
+                    if pair:
+                        live_mid = self._get_live_mid(pair, venue) or 0.0
+                        if live_mid > 0.0:
+                            return float(live_mid)
+                        if getattr(self, "tracker", None) is not None and hasattr(self.tracker, "get_cached_mid_price"):
+                            cached = float(self.tracker.get_cached_mid_price(pair, venue) or 0.0)
+                            if cached > 0.0:
+                                return cached
+            except Exception as exc:
+                logger.debug(f"[TG_BRIDGE] _resolve_close_price notice: {exc}")
+            return 0.0
+
         def _fmt_px(v: float) -> str:
             if v >= 100.0:
                 return f"{v:,.2f}"
@@ -1062,12 +1089,16 @@ class TelegramBridge:
                 now_ms = int(time.time() * 1000)
                 direction, _pair, _venue = await _resolve_sig_info(sig_id)
                 exit_side = "BUY" if direction == "SHORT" else "SELL"
-                qty_fraction = 0.5 if str(target_num) == "1" else (0.3 if str(target_num) == "2" else 0.2)
+                sig_row = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
+                tp1_frac, tp2_frac, tp3_frac, is_two_tranche = resolve_trade_tranches(sig_row)
+                stage = int(target_num) if str(target_num).isdigit() else 1
+                qty_fraction = tp1_frac if stage == 1 else (tp2_frac if stage == 2 else tp3_frac)
+                new_state = "CLOSED" if (stage >= 3 or (stage == 2 and is_two_tranche)) else f"TP{target_num}_HIT"
                 base_qty, _sig_exists = await _resolve_sig_qty(sig_id, px, use_entry_price=True)
                 tp_qty = round(base_qty * qty_fraction, 8)
 
                 try:
-                    await self.db.update_signal_state(sig_id, state=f"TP{target_num}_HIT")
+                    await self.db.update_signal_state(sig_id, state=new_state)
                     await self.db.insert_fill(
                         sig_id=sig_id,
                         side=exit_side,
@@ -1082,7 +1113,6 @@ class TelegramBridge:
 
                 if self.bus is not None:
                     try:
-                        stage = int(target_num) if str(target_num).isdigit() else 1
                         ack = JournalAck(sig_id=sig_id, action=f"TP{target_num}", price=px, qty=tp_qty, tp_stage=stage, ts=now_ms)
                         await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
@@ -1144,8 +1174,18 @@ class TelegramBridge:
                 await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
                 return
             sig_id = self._last_signal_id or "UNKNOWN"
+            explicit_px = 0.0
             if command and command.args:
-                sig_id = command.args.split()[0].replace("#", "")
+                parts = command.args.split()
+                sig_id = parts[0].replace("#", "")
+                if len(parts) >= 2:
+                    try:
+                        parsed_px = float(parts[1].replace(",", ""))
+                        if math.isfinite(parsed_px) and parsed_px > 0.0:
+                            explicit_px = parsed_px
+                    except ValueError as exc:
+                        logger.debug(f"[TG_BRIDGE] Ignoring non-numeric /close arg: {exc}")
+            close_px = explicit_px if explicit_px > 0.0 else await _resolve_close_price(sig_id)
             now_ms = int(time.time() * 1000)
             try:
                 await self.db.update_signal_state(sig_id, state="CLOSED")
@@ -1154,7 +1194,7 @@ class TelegramBridge:
 
             if self.bus is not None:
                 try:
-                    ack = JournalAck(sig_id=sig_id, action="CLOSE", price=0.0, ts=now_ms)
+                    ack = JournalAck(sig_id=sig_id, action="CLOSE", price=close_px, ts=now_ms)
                     await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                 except Exception as bus_err:
                     logger.warning(f"[TG_BRIDGE] Failed to publish close ack: {bus_err}")
@@ -1560,6 +1600,7 @@ class TelegramBridge:
                     await call.message.reply(f"🚫 <b>Signal #{html.escape(sig_id)} Skipped / Cancelled</b> by operator.", parse_mode=ParseMode.HTML)
             elif data.startswith("act:close:"):
                 sig_id = data.split(":")[2] if len(data.split(":")) > 2 else (self._last_signal_id or "UNKNOWN")
+                close_px = await _resolve_close_price(sig_id)
                 try:
                     await self.db.update_signal_state(sig_id, state="CLOSED")
                 except Exception as db_err:
@@ -1567,7 +1608,7 @@ class TelegramBridge:
 
                 if self.bus is not None:
                     try:
-                        ack = JournalAck(sig_id=sig_id, action="CLOSE", price=0.0, ts=now_ms)
+                        ack = JournalAck(sig_id=sig_id, action="CLOSE", price=close_px, ts=now_ms)
                         await self.bus.publish(SUBJECT_JOURNAL_ACK, ack)
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Button close NATS publish failed: {bus_err}")
