@@ -415,6 +415,7 @@ class TelegramBridge:
                 db_file = "data/edge.db"
 
             row = None
+            db_killswitch_on = False
             if Path(db_file).exists():
                 try:
                     async with get_db_connection(db_file) as conn:
@@ -423,8 +424,14 @@ class TelegramBridge:
                             if await cur.fetchone():
                                 async with conn.execute("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1") as mcur:
                                     row = await mcur.fetchone()
+                        async with conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='config'") as ccur:
+                            if await ccur.fetchone():
+                                async with conn.execute("SELECT v FROM config WHERE k = 'killswitch'") as kcur:
+                                    krow = await kcur.fetchone()
+                                    if krow and str(krow[0]).strip() in ("1", "true", "True", "ON", "kill"):
+                                        db_killswitch_on = True
                 except Exception as e:
-                    logger.debug(f"[TG_BRIDGE] /status metrics query error: {e}")
+                    logger.warning(f"[TG_BRIDGE] /status metrics/config query error: {e}")
 
             if not row:
                 await message.reply("Telemetry data unavailable. Waiting for Watchdog...", parse_mode=ParseMode.HTML)
@@ -490,7 +497,9 @@ class TelegramBridge:
                     for p, t in self._agent_heartbeats.items()
                     if (now_hb - t) < 90.0 and normalize_proc_name(p) in CANONICAL_PROCESSES
                 })
-                if active_hb is None or local_active > active_hb:
+                row_ts_ms = int(row["ts"]) if ("ts" in row.keys() and row["ts"] is not None) else 0
+                row_stale = row_ts_ms > 0 and (int(now_hb * 1000) - row_ts_ms) > 90_000
+                if active_hb is None or row_stale or local_active > active_hb:
                     active_hb = local_active
 
             # P1-49: Never synthesize active_hb from RAM! Report UNKNOWN if absent.
@@ -504,14 +513,20 @@ class TelegramBridge:
             vps_a_ram_str = f"{vps_a_ram}MB / 1000MB" if vps_a_ram > 0 else "UNKNOWN"
             vps_b_ram_str = f"{vps_b_ram}MB / 1000MB" if vps_b_ram > 0 else "UNKNOWN"
 
-            veto_status = "PAUSED (Emissions Frozen)" if self.paused else "ACTIVE (20 Hard Gates Armed)"
-            overall_status = "⏸ PAUSED" if self.paused else "🟢 OPERATIONAL"
+            effective_paused = self.paused or db_killswitch_on
+            veto_status = "PAUSED (Emissions Frozen)" if effective_paused else "ACTIVE (20 Hard Gates Armed)"
+            overall_status = "⏸ PAUSED" if effective_paused else "🟢 OPERATIONAL"
+            bus_state = (
+                "Disconnected"
+                if (self.bus is not None and not getattr(self.bus, "is_connected", True))
+                else "Connected"
+            )
 
             status_msg = (
                 "🖥️ <b>SYSTEM HEALTH REPORT</b>\n"
                 f"• VPS A (Core): RAM {html.escape(vps_a_ram_str)} | Ticks: {ticks_rate}/s\n"
                 f"• VPS B (Gate): RAM {html.escape(vps_b_ram_str)} | Heartbeats: {html.escape(hb_report)}\n"
-                f"• NATS Tunnel: Connected (Latency: {nats_latency:.1f}ms)\n"
+                f"• NATS Tunnel: {bus_state} (Latency: {nats_latency:.1f}ms)\n"
                 f"• Veto Engine: {html.escape(veto_status)}\n"
                 f"• Status: {html.escape(overall_status)}"
             )
@@ -1563,9 +1578,17 @@ class TelegramBridge:
             elif data == "act:status":
                 await call.answer()
                 eff_risk = self.risk_override_pct or (self.config.risk.default_risk_pct * 100)
+                ks_active = self.paused
+                try:
+                    ks_db = await self.db.get_config("killswitch")
+                    if ks_db in ("1", "true", "True", "ON", "kill"):
+                        ks_active = True
+                except Exception as exc:
+                    logger.debug(f"[TG_BRIDGE] act:status killswitch read error: {exc}")
+                state_str = "⏸ Paused" if ks_active else "🟢 Active"
                 if call.message:
                     await call.message.reply(
-                        f"🟢 <b>System Status:</b> Active | Risk: <code>{eff_risk:.2f}%</code> | Max: <code>{self.config.risk.max_risk_pct*100:.1f}%</code>",
+                        f"{state_str} | <b>System Status</b> | Risk: <code>{eff_risk:.2f}%</code> | Max: <code>{self.config.risk.max_risk_pct*100:.1f}%</code>",
                         parse_mode=ParseMode.HTML,
                     )
             else:

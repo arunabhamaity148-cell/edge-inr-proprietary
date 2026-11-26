@@ -248,7 +248,8 @@ class VetoService:
         cluster_aggregate_risk = 0.0
         conn = None
         try:
-            conn = sqlite3.connect(str(p), timeout=1.0)
+            conn = sqlite3.connect(str(p), timeout=5.0)
+            conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA cache_size=-16000;")
             conn.execute("PRAGMA mmap_size=0;")
             # 1. Open positions (ACTIVE / PENDING / TP1_HIT / TP2_HIT)
@@ -332,7 +333,8 @@ class VetoService:
             return None
         conn = None
         try:
-            conn = sqlite3.connect(str(p), timeout=1.0)
+            conn = sqlite3.connect(str(p), timeout=5.0)
+            conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA cache_size=-16000;")
             conn.execute("PRAGMA mmap_size=0;")
             risk_cfg = getattr(self.engine.config, "risk", None)

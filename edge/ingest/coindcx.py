@@ -28,6 +28,19 @@ from edge.common.errors import fail_closed
 logger = logging.getLogger("edge.ingest.coindcx")
 
 
+def _parse_retry_after(header_val: Any, default: float = 15.0) -> float:
+    """Parse HTTP Retry-After header safely, returning bounded seconds."""
+    if header_val is None:
+        return default
+    try:
+        val = float(header_val)
+        if math.isfinite(val) and val > 0.0:
+            return min(300.0, val)
+    except (TypeError, ValueError):
+        return default
+    return default
+
+
 def _parse_interval_ms(interval: str) -> int:
     """Parse interval string into milliseconds."""
     val = int("".join(c for c in interval if c.isdigit()) or "1")
@@ -106,15 +119,26 @@ class CoinDCXFeed:
     @fail_closed(default_return=None)
     async def process_trade(self, trade_data: dict[str, Any]) -> None:
         """Process real-time trade event into a Tick struct (P2-21: correct aggressor side)."""
-        symbol = str(trade_data.get("s", "")).upper()
+        symbol = str(trade_data.get("s", "")).strip().upper()
+        if not symbol:
+            self._log_rate_limited_warning(
+                "coindcx_trade_missing_sym",
+                "[COINDCX_FEED] Skipping trade frame with missing symbol",
+            )
+            return
         price = float(trade_data.get("p", 0.0))
         size = float(trade_data.get("q", 0.0))
-        ts = int(trade_data.get("T", time.time() * 1000))
+        raw_ts = int(trade_data.get("T") or time.time() * 1000)
+        ts = raw_ts * 1000 if raw_ts < 1e11 else raw_ts
+        is_buyer_maker = bool(trade_data.get("m", False))
         # m=True means buyer is maker, so taker/aggressor is seller
-        side = "sell" if trade_data.get("m", False) else "buy"
+        side = "sell" if is_buyer_maker else "buy"
+
+        if not (math.isfinite(price) and math.isfinite(size) and price > 0.0 and size >= 0.0):
+            return
 
         self._last_event_ts = time.time()
-        if self.on_tick_cb and price > 0:
+        if self.on_tick_cb:
             tick = Tick(
                 venue="coindcx",
                 symbol=symbol,
@@ -122,6 +146,7 @@ class CoinDCXFeed:
                 price=price,
                 size=size,
                 side=side,
+                is_buyer_maker=is_buyer_maker,
             )
             await self.on_tick_cb(tick)
 
@@ -142,7 +167,7 @@ class CoinDCXFeed:
             try:
                 async with session.get(fut_url) as resp:
                     if resp.status == 429:
-                        retry_after = float(resp.headers.get("Retry-After", 15.0))
+                        retry_after = _parse_retry_after(resp.headers.get("Retry-After"), 15.0)
                         self._rate_limited_until = time.time() + retry_after
                         self._stale_until = time.time() + retry_after
                         logger.warning(f"[COINDCX_FEED] REST futures ticker rate limited (429). Backing off for {retry_after:.1f}s.")
@@ -191,7 +216,7 @@ class CoinDCXFeed:
             try:
                 async with session.get(url) as resp:
                     if resp.status == 429:
-                        retry_after = float(resp.headers.get("Retry-After", 15.0))
+                        retry_after = _parse_retry_after(resp.headers.get("Retry-After"), 15.0)
                         self._rate_limited_until = time.time() + retry_after
                         self._stale_until = time.time() + retry_after
                         logger.warning(f"[COINDCX_FEED] REST rate limited (429). Backing off for {retry_after:.1f}s.")
@@ -244,12 +269,14 @@ class CoinDCXFeed:
         params = {"pair": pair, "interval": interval, "limit": 5}
         async with session.get(url, params=params) as resp:
             if resp.status == 429:
-                retry_after = float(resp.headers.get("Retry-After", 15.0))
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After"), 15.0)
                 self._rate_limited_until = time.time() + retry_after
+                self._stale_until = time.time() + retry_after
                 logger.warning(f"[COINDCX_FEED] REST candles rate limited (429). Cooldown: {retry_after:.1f}s.")
                 return
 
             if resp.status == 200:
+                self._rest_error_attempts = 0
                 candles = await resp.json()
                 if isinstance(candles, list):
                     now_ms = int(time.time() * 1000)
@@ -288,6 +315,12 @@ class CoinDCXFeed:
                             )
                             if self.on_bar_cb:
                                 await self.on_bar_cb(bar)
+            else:
+                self._rest_error_attempts += 1
+                self._log_rate_limited_warning(
+                    f"candles_status_{resp.status}",
+                    f"[COINDCX_FEED] REST candles non-200 status {resp.status} for {pair}",
+                )
 
     @fail_closed(default_return=None)
     async def process_orderbook(self, pair: str, data: dict[str, Any]) -> None:
@@ -325,7 +358,7 @@ class CoinDCXFeed:
 
         best_bid = bids[0][0]
         best_ask = asks[0][0]
-        if best_bid <= 0 or best_ask <= 0:
+        if not (math.isfinite(best_bid) and math.isfinite(best_ask)) or best_bid <= 0 or best_ask < best_bid:
             return
 
         mid = (best_bid + best_ask) / 2.0
@@ -363,15 +396,24 @@ class CoinDCXFeed:
         try:
             async with session.get(url, params=params) as resp:
                 if resp.status == 429:
-                    retry_after = float(resp.headers.get("Retry-After", 15.0))
+                    retry_after = _parse_retry_after(resp.headers.get("Retry-After"), 15.0)
                     self._rate_limited_until = time.time() + retry_after
+                    self._stale_until = time.time() + retry_after
                     logger.warning(f"[COINDCX_FEED] REST orderbook rate limited (429). Cooldown: {retry_after:.1f}s.")
                     return
                 if resp.status == 200:
+                    self._rest_error_attempts = 0
                     data = await resp.json()
                     if isinstance(data, dict):
                         await self.process_orderbook(pair, data)
+                else:
+                    self._rest_error_attempts += 1
+                    self._log_rate_limited_warning(
+                        f"orderbook_status_{resp.status}",
+                        f"[COINDCX_FEED] REST orderbook non-200 status {resp.status} for {pair}",
+                    )
         except Exception as exc:
+            self._rest_error_attempts += 1
             self._log_rate_limited_warning(
                 f"orderbook_{pair}",
                 f"[COINDCX_FEED] Orderbook poll error for {pair}: {exc}",
@@ -436,22 +478,26 @@ class CoinDCXFeed:
         try:
             while self._running:
                 now = time.time()
-                # If in REST fallback window, poll REST
+                # If in REST fallback window, poll REST with bounded error backoff
                 if now < self._rest_only_until:
                     try:
                         await self._execute_rest_poll()
                     except Exception as rest_err:
                         self._rest_error_attempts += 1
-                        jitter = random.uniform(0.0, 1.0)
-                        rest_backoff = min(30.0, 1.0 * (2 ** min(5, self._rest_error_attempts)) + jitter)
                         self._log_rate_limited_warning(
                             "rest_poll_loop",
-                            f"[COINDCX_FEED] REST polling error: {rest_err}. Backoff {rest_backoff:.1f}s.",
+                            f"[COINDCX_FEED] REST polling error: {rest_err}",
+                        )
+
+                    if self._rest_error_attempts > 0:
+                        jitter = random.uniform(0.0, 0.5)
+                        rest_backoff = min(
+                            30.0,
+                            self._rest_fallback_interval * (2 ** min(4, self._rest_error_attempts - 1)) + jitter,
                         )
                         await asyncio.sleep(rest_backoff)
-                        continue
-
-                    await asyncio.sleep(self._rest_fallback_interval)
+                    else:
+                        await asyncio.sleep(self._rest_fallback_interval)
                     continue
 
                 try:
@@ -482,7 +528,12 @@ class CoinDCXFeed:
                                 logger.info("[COINDCX_FEED] 24h connection limit reached. Rotating WS connection...")
                                 break
 
-                            data = json.loads(msg)
+                            raw_msg = (
+                                msg.decode("utf-8", errors="replace")
+                                if isinstance(msg, (bytes, bytearray))
+                                else msg
+                            )
+                            data = json.loads(raw_msg)
                             if isinstance(data, dict):
                                 ev = data.get("event")
                                 if ev == "trade":
@@ -493,16 +544,20 @@ class CoinDCXFeed:
                                 elif ev == "candlestick":
                                     c_data = data.get("data", {})
                                     close_px = float(c_data.get("c", 0.0) or 0.0)
-                                    if close_px > 0:
+                                    if math.isfinite(close_px) and close_px > 0:
                                         self._last_event_ts = time.time()
-                                        sym = str(c_data.get("s", "")).upper()
+                                        sym = str(c_data.get("s", "")).strip().upper()
                                         if not sym:
-                                            sym = str(c_data.get("channel", "")).split("_")[0].upper()
-                                        if self.on_tick_cb:
+                                            ch = str(c_data.get("channel") or data.get("channel") or "").strip()
+                                            if ch:
+                                                sym = ch.rsplit("_", 1)[0].upper() if "_" in ch else ch.upper()
+                                        if sym and self.on_tick_cb:
+                                            raw_t = int(c_data.get("T") or time.time() * 1000)
+                                            tick_ts = raw_t * 1000 if raw_t < 1e11 else raw_t
                                             await self.on_tick_cb(Tick(
                                                 venue="coindcx",
                                                 symbol=sym,
-                                                ts=int(c_data.get("T", time.time() * 1000)),
+                                                ts=tick_ts,
                                                 price=close_px,
                                                 size=float(c_data.get("v", 0.0) or 0.0),
                                                 side="buy",
@@ -515,9 +570,11 @@ class CoinDCXFeed:
                     is_503 = "503" in err_str or "server rejected WebSocket connection" in err_str
 
                     if is_503 or self._ws_consecutive_failures > 1:
-                        logger.debug(
+                        self._log_rate_limited_warning(
+                            "coindcx_ws_fail",
                             f"[COINDCX_FEED] WS connection failed ({self._ws_consecutive_failures}/3): {e}. "
-                            "Initiating REST fallback..."
+                            "Using REST fallback...",
+                            interval_s=30.0,
                         )
                     else:
                         logger.warning(f"[COINDCX_FEED] WS connection dropped: {e}. Initiating REST fallback...")

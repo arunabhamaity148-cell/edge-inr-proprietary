@@ -277,7 +277,7 @@ async def test_p0_2_memory_breaker_hard_exit_in_child_task_and_watchdog_check(mo
 
 
 def test_p0_5_vps_load_guards_and_ingest_closed_bar_filter():
-    """Verify tunnel cap, no watchdog v2.tick subscription, tracker 160MB cap, and ingest closed-bar gate."""
+    """Verify tunnel cap, no watchdog v2.tick subscription, tracker 320MB cap, and ingest closed-bar gate."""
     tunnel_text = Path("deploy/nats-tunnel.service").read_text(encoding="utf-8")
     assert "MemoryMax=32M" in tunnel_text
 
@@ -285,7 +285,9 @@ def test_p0_5_vps_load_guards_and_ingest_closed_bar_filter():
     assert "v2.tick.>" not in health_main_text
 
     tracker_main_text = Path("edge/tracker/main.py").read_text(encoding="utf-8")
-    assert "memory_max_mb=160" in tracker_main_text
+    assert "default_max_mb=320" in tracker_main_text
+    tracker_svc_text = Path("deploy/edge-tracker.service").read_text(encoding="utf-8")
+    assert "MemoryMax=320M" in tracker_svc_text
 
     ingest_main_text = Path("edge/ingest/main.py").read_text(encoding="utf-8")
     assert "if not bar.is_closed:" in ingest_main_text

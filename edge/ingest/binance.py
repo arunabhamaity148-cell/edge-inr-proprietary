@@ -85,8 +85,8 @@ class BinanceFeed:
 
     @staticmethod
     def _normalize_symbol(sym: str) -> str:
-        """Convert 'BTC/USDT:USDT' or 'BTCUSDT' into 'btcusdt'."""
-        s = sym.upper().replace("/", "").replace("-", "")
+        """Convert 'BTC/USDT:USDT', 'BTC_USDT', or 'BTCUSDT' into 'btcusdt'."""
+        s = sym.upper().replace("/", "").replace("-", "").replace("_", "")
         if ":" in s:
             s = s.split(":")[0]
         return s.lower()
@@ -106,8 +106,11 @@ class BinanceFeed:
         self._depth_stale_until.clear()
 
     def build_public_stream_url(self) -> str:
-        """Streams for /public: depth20@500ms for each symbol."""
-        streams = [f"{sym}@depth20@500ms" for sym in self.symbols]
+        """Streams for /public: depth20@500ms and aggTrade for each symbol."""
+        streams: list[str] = []
+        for sym in self.symbols:
+            streams.append(f"{sym}@depth20@500ms")
+            streams.append(f"{sym}@aggTrade")
         return f"{self.BASE_PUBLIC_WS_URL}?streams={'/'.join(streams)}"
 
     def build_market_stream_url(self) -> str:
@@ -128,7 +131,13 @@ class BinanceFeed:
         if isinstance(data, list):
             for item in data:
                 if isinstance(item, dict):
-                    await self._process_single_event(item, filter_active_mark=True)
+                    try:
+                        await self._process_single_event(item, filter_active_mark=True)
+                    except Exception as item_err:
+                        self._log_rate_limited_warning(
+                            "binance_list_item_err",
+                            f"[BINANCE_FEED] Error processing array frame item: {item_err}",
+                        )
             return
         if not isinstance(data, dict):
             return
@@ -193,7 +202,7 @@ class BinanceFeed:
             stream_key = f"{sym}_depth"
             u = int(data.get("u", 0))
             pu = int(data.get("pu", 0))
-            ts = int(data.get("E", time.time() * 1000))
+            ts = int(data.get("E") or time.time() * 1000)
 
             last_u = self._last_u.get(stream_key)
             if last_u is not None and pu != last_u:
@@ -314,7 +323,7 @@ class BinanceFeed:
 
         # 4. Liquidation Order Event (!forceOrder@arr)
         elif event_type == "forceOrder":
-            o = data.get("o", {})
+            o = data.get("o") or {}
             sym = str(o.get("s", "")).upper()
             if not sym or sym not in self._active_symbols_upper:
                 return
@@ -347,6 +356,47 @@ class BinanceFeed:
                     ts=ts,
                 )
                 await self.on_liq_cb(liq_event)
+
+        # 5. Aggregate Trade Tick Event (<symbol>@aggTrade)
+        elif event_type == "aggTrade":
+            sym = str(data.get("s", "")).upper()
+            if not sym or (self._active_symbols_upper and sym not in self._active_symbols_upper):
+                return
+            try:
+                raw_p = data.get("p")
+                raw_q = data.get("q")
+                if raw_p in (None, "") or raw_q in (None, ""):
+                    return
+                price = float(raw_p)
+                size = float(raw_q)
+                ts = int(data.get("T") or data.get("E") or time.time() * 1000)
+                if ts < 1e11:
+                    ts *= 1000
+                is_buyer_maker = bool(data.get("m", False))
+                if not (math.isfinite(price) and math.isfinite(size) and price > 0.0 and size >= 0.0):
+                    self._log_rate_limited_warning(
+                        f"agg_nan_{sym}",
+                        f"[BINANCE_AGGTRADE] Skipping non-finite aggTrade frame for {sym}",
+                    )
+                    return
+            except (TypeError, ValueError) as agg_err:
+                self._log_rate_limited_warning(
+                    f"agg_parse_{sym}",
+                    f"[BINANCE_AGGTRADE] Malformed aggTrade frame for {sym}: {agg_err}",
+                )
+                return
+
+            if self.on_tick_cb:
+                tick = Tick(
+                    venue="binance",
+                    symbol=sym,
+                    ts=ts,
+                    price=price,
+                    size=size,
+                    side="sell" if is_buyer_maker else "buy",
+                    is_buyer_maker=is_buyer_maker,
+                )
+                await self.on_tick_cb(tick)
 
     async def _stream_loop(self, url: str, name: str) -> None:
         """Resilient connection loop for a specific WebSocket stream endpoint with 24h rotation and backoff."""
@@ -381,7 +431,12 @@ class BinanceFeed:
                                 f"({self.MAX_CONNECTION_LIFETIME}s). Gracefully rotating WebSocket connection..."
                             )
                             break
-                        await self.process_message(str(message))
+                        raw_text = (
+                            message.decode("utf-8", errors="replace")
+                            if isinstance(message, (bytes, bytearray))
+                            else str(message)
+                        )
+                        await self.process_message(raw_text)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -457,10 +512,21 @@ class BinanceFeed:
                                             ts=oi_ts,
                                         )
                                         await self.on_oi_cb(evt)
+                                else:
+                                    self._log_rate_limited_warning(
+                                        f"oi_http_{resp.status}_{raw_sym}",
+                                        f"[BINANCE_OI] Non-200 status {resp.status} for {raw_sym}",
+                                    )
                         except Exception as e:
-                            logger.debug(f"[BINANCE_OI] Query error for {raw_sym}: {e}")
+                            self._log_rate_limited_warning(
+                                f"oi_err_{raw_sym}",
+                                f"[BINANCE_OI] Query error for {raw_sym}: {e}",
+                            )
             except Exception as loop_e:
-                logger.debug(f"[BINANCE_OI] Session error: {loop_e}")
+                self._log_rate_limited_warning(
+                    "oi_session_err",
+                    f"[BINANCE_OI] Session error: {loop_e}",
+                )
 
             await asyncio.sleep(60.0)
 
@@ -491,6 +557,18 @@ class BinanceFeed:
                         )
                         if self.on_bar_cb:
                             await self.on_bar_cb(mock_bar)
+                        if self.on_tick_cb:
+                            await self.on_tick_cb(
+                                Tick(
+                                    venue="binance",
+                                    symbol=sym.upper(),
+                                    ts=now_ms,
+                                    price=65100.0,
+                                    size=0.05,
+                                    side="buy",
+                                    is_buyer_maker=False,
+                                )
+                            )
                         if self.on_depth_cb:
                             mock_depth = DepthEvent(
                                 ts=now_ms,
@@ -506,6 +584,10 @@ class BinanceFeed:
                     await asyncio.sleep(1.0)
             finally:
                 oi_task.cancel()
+                try:
+                    await asyncio.wait_for(oi_task, timeout=1.0)
+                except (TimeoutError, asyncio.CancelledError) as exc:
+                    _ = exc
             return
 
         public_url = self.build_public_stream_url()

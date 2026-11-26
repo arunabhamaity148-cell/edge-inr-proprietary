@@ -159,7 +159,7 @@ class StrategistService:
 
         # Startup bootstrap & live WS seam buffer
         self._bootstrapping: bool = False
-        self._pending_live_bars: list[Bar] = []
+        self._pending_live_bars: deque[Bar] = deque(maxlen=2000)
         self._last_backfilled_close_ts: dict[tuple[str, str, str], int] = {}
         self._last_s1_warn_ts: dict[str, float] = {}
         self._last_fx_warn_ts: float = 0.0
@@ -236,11 +236,14 @@ class StrategistService:
     async def on_killswitch_msg(self, raw_bytes: bytes) -> None:
         try:
             kill = decode(raw_bytes, Kill)
-            is_halt = kill.state or (getattr(kill, "action", "").upper() in ("HALT", "KILL", "PAUSE"))
+            action = str(getattr(kill, "action", "") or "").strip().upper()
+            is_halt = bool(kill.state) or action in ("HALT", "KILL", "PAUSE")
             if is_halt:
                 self.paused = True
                 logger.critical(f"[STRATEGIST] 🛑 Killswitch triggered: {kill.reason}. Freezing candidate scanning.")
             else:
+                if action and action not in ("RESUME", "UNPAUSE", "START", "NORMAL", "CLEAR"):
+                    return
                 self.paused = False
                 logger.info("[STRATEGIST] ▶️ Killswitch deactivated (RESUME). Resuming candidate scanning.")
 
@@ -333,7 +336,7 @@ class StrategistService:
     async def on_tick_msg(self, raw_bytes: bytes) -> None:
         try:
             tick = decode(raw_bytes, Tick)
-            norm = _norm_sym(tick.symbol)
+            norm = _norm_sym(tick.symbol, venue=tick.venue)
             venue_key = f"{tick.venue}:{norm}"
             self._prev_price[venue_key] = self._latest_price.get(venue_key, tick.price)
             self._prev_price[norm] = self._latest_price.get(norm, tick.price)
@@ -627,8 +630,8 @@ class StrategistService:
                 f"[STRATEGIST] Seam buffer drained: {drained_count} bars processed, "
                 f"{len(self._pending_live_bars) - drained_count} stale/duplicate bars dropped."
             )
-            self._pending_live_bars.clear()
         finally:
+            self._pending_live_bars.clear()
             self._bootstrapping = False
 
     async def _evaluate_scanners(self, bar: Bar, norm_sym: str) -> None:

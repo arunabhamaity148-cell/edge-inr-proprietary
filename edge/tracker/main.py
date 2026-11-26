@@ -49,7 +49,7 @@ from edge.bus.subjects import (
     SUBJECT_V2_VETO,
     SUBJECT_VETO_DECISION,
 )
-from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
+from edge.common.logger import MemoryBreaker, get_rss_kb, resolve_memory_max_mb, setup_logger
 from edge.config import load_config
 from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import Database, init_db
@@ -250,7 +250,7 @@ class TrackerService:
                 else:
                     self.tracker._active_trades.pop(sig_id, None)
                     self.tracker._pending_trades.pop(sig_id, None)
-                    await self.db.update_signal_state(sig_id, "CLOSED", sl=exit_px if exit_px > 0 else None)
+                    await self.db.update_signal_state(sig_id, "CLOSED")
 
                 logger.info(f"[TRACKER] Trade #{sig_id} TP{stage} ack processed (exit_px={exit_px:,.2f}).")
 
@@ -284,9 +284,9 @@ class TrackerService:
                 if trade is None:
                     trade = self.tracker._pending_trades.pop(sig_id, None)
 
-                # Fix P1-04: ack.price instead of ack.px
+                # Fix P1-04: ack.price instead of ack.px (keep signals.sl intact)
                 exit_px = ack.price if ack.price > 0 else (trade.get("current_sl", 0.0) if trade else 0.0)
-                await self.db.update_signal_state(sig_id, "CLOSED", sl=exit_px)
+                await self.db.update_signal_state(sig_id, "CLOSED")
                 logger.info(f"[TRACKER] Trade #{sig_id} marked CLOSED via journal ack (exit_px={exit_px:,.2f}).")
 
                 # Record realized P&L for remaining open quantity only (avoids double-count after /tp)
@@ -319,11 +319,14 @@ class TrackerService:
         """Emergency killswitch event handler."""
         try:
             kill = decode(raw_bytes, Kill)
-            is_halt = kill.state or (getattr(kill, "action", "").upper() in ("HALT", "KILL", "PAUSE"))
+            action = str(getattr(kill, "action", "") or "").strip().upper()
+            is_halt = bool(kill.state) or action in ("HALT", "KILL", "PAUSE")
             if is_halt:
                 self.paused = True
                 logger.warning(f"[TRACKER] 🛑 Killswitch triggered ({kill.reason}). Halting active trade additions.")
             else:
+                if action and action not in ("RESUME", "UNPAUSE", "START", "NORMAL", "CLEAR"):
+                    return
                 self.paused = False
                 logger.info("[TRACKER] ▶️ Killswitch resumed. Resuming normal trade tracking.")
         except Exception as e:
@@ -359,7 +362,17 @@ async def main() -> None:
         svc.paused = True
         logger.critical(f"[TRACKER] Failed to read killswitch from DB on startup, failing closed: {exc}")
 
-    breaker = MemoryBreaker(memory_max_mb=160, proc_name="A8:tracker")
+    tracker_max_mb = resolve_memory_max_mb(
+        getattr(getattr(cfg, "resources", None), "memory_max_mb", None),
+        default_max_mb=320,
+        env_var="EDGE_TRACKER_MEMORY_MAX_MB",
+    )
+    tracker_kill_ratio = float(getattr(getattr(cfg, "resources", None), "memory_kill_ratio", 0.85))
+    breaker = MemoryBreaker(
+        memory_max_mb=tracker_max_mb,
+        kill_ratio=tracker_kill_ratio,
+        proc_name="A8:tracker",
+    )
 
     async def heartbeat_loop() -> None:
         logger.info("[TRACKER] Heartbeat loop started (proc=A8:tracker).")
@@ -457,6 +470,8 @@ async def main() -> None:
             except (TimeoutError, asyncio.CancelledError) as exc:
                 _ = exc
 
+        if hasattr(tracker, "close"):
+            await tracker.close()
         await bus.close()
         logger.info("[TRACKER] Shutdown complete.")
 

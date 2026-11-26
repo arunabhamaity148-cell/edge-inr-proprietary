@@ -61,15 +61,27 @@ async def main() -> None:
     last_event_ts = time.time()
     last_binance_ts = time.time()
     last_coindcx_ts = time.time()
+    binance_ticks_since_hb = 0
+    coindcx_ticks_since_hb = 0
+    last_hb_sample_ts = time.time()
+    first_hb_sent = False
 
     async def heartbeat_loop() -> None:
+        nonlocal binance_ticks_since_hb, coindcx_ticks_since_hb, last_hb_sample_ts, first_hb_sent
         logger.info("[INGEST] Heartbeat loop started (proc=P1:ingest.binance, P2:ingest.coindcx).")
         while True:
             breaker_p1.check_or_exit()
             breaker_p2.check_or_exit()
             try:
-                parquet_writer.flush_all()
-                now_ms = int(time.time() * 1000)
+                await asyncio.to_thread(parquet_writer.flush_all)
+                now_s = time.time()
+                now_ms = int(now_s * 1000)
+                dt = max(0.001, now_s - last_hb_sample_ts)
+                binance_tick_rate = round(binance_ticks_since_hb / dt, 1)
+                coindcx_tick_rate = round(coindcx_ticks_since_hb / dt, 1)
+                binance_ticks_since_hb = 0
+                coindcx_ticks_since_hb = 0
+                last_hb_sample_ts = now_s
                 rss = get_rss_kb()
 
                 # P1: Binance Ingest Feed
@@ -77,9 +89,10 @@ async def main() -> None:
                     proc="P1:ingest.binance",
                     ts=now_ms,
                     rss_kb=rss,
-                    lag_ms=max(0, int((time.time() - last_binance_ts) * 1000)),
+                    lag_ms=max(0, int((now_s - last_binance_ts) * 1000)),
                     last_bar_ts=int(last_binance_ts * 1000),
                     status="OK",
+                    tick_rate=binance_tick_rate,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_binance), timeout=3.0)
 
@@ -88,24 +101,28 @@ async def main() -> None:
                     proc="P2:ingest.coindcx",
                     ts=now_ms,
                     rss_kb=rss,
-                    lag_ms=max(0, int((time.time() - last_coindcx_ts) * 1000)),
+                    lag_ms=max(0, int((now_s - last_coindcx_ts) * 1000)),
                     last_bar_ts=int(last_coindcx_ts * 1000),
                     status="OK",
+                    tick_rate=coindcx_tick_rate,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_coindcx), timeout=3.0)
 
-                # Generic proc="ingest" for legacy consumers
+                # Generic proc="ingest" for legacy consumers (tick_rate=0.0 avoids double-counting P1)
                 hb_generic = Heartbeat(
                     proc="ingest",
                     ts=now_ms,
                     rss_kb=rss,
-                    lag_ms=max(0, int((time.time() - last_event_ts) * 1000)),
+                    lag_ms=max(0, int((now_s - last_event_ts) * 1000)),
                     last_bar_ts=int(last_event_ts * 1000),
                     status="OK",
+                    tick_rate=0.0,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_generic), timeout=3.0)
 
-                await asyncio.sleep(30.0)
+                sleep_s = 5.0 if not first_hb_sent else 15.0
+                first_hb_sent = True
+                await asyncio.sleep(sleep_s)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -133,10 +150,11 @@ async def main() -> None:
         elif bar.venue == "coindcx":
             last_coindcx_ts = last_event_ts
 
-        # P1-42: Historical bar persistence via ParquetDailyWriter
+        # P1-42: Historical bar persistence via ParquetDailyWriter off the event loop
         if bar.is_closed:
             try:
-                parquet_writer.write_bar(
+                await asyncio.to_thread(
+                    parquet_writer.write_bar,
                     venue=bar.venue,
                     symbol=bar.symbol,
                     ts_utc_ms=bar.open_ts,
@@ -149,7 +167,7 @@ async def main() -> None:
                     timeframe=bar.timeframe,
                 )
             except Exception as exc:
-                logger.debug(f"[INGEST] Parquet write error: {exc}")
+                logger.warning(f"[INGEST] Parquet write error: {exc}")
 
         if not bar.is_closed:
             return
@@ -164,11 +182,14 @@ async def main() -> None:
 
     async def on_tick(tick: Tick) -> None:
         nonlocal last_event_ts, last_binance_ts, last_coindcx_ts
+        nonlocal binance_ticks_since_hb, coindcx_ticks_since_hb
         last_event_ts = time.time()
         if tick.venue == "binance":
             last_binance_ts = last_event_ts
+            binance_ticks_since_hb += 1
         elif tick.venue == "coindcx":
             last_coindcx_ts = last_event_ts
+            coindcx_ticks_since_hb += 1
         norm = _norm_sym(tick.symbol, venue=tick.venue)
         v2_subject = f"{SUBJECT_V2_TICK_PREFIX}{tick.venue}.{norm}"
         try:
@@ -267,14 +288,22 @@ async def main() -> None:
     )
 
     try:
-        await asyncio.gather(
+        feed_results = await asyncio.gather(
             binance_feed.run(),
             coindcx_feed.run(),
+            return_exceptions=True,
         )
+        for feed_name, res in zip(("binance_feed", "coindcx_feed"), feed_results, strict=False):
+            if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                logger.error(f"[INGEST] Feed {feed_name} exited with exception: {res}", exc_info=res)
     except asyncio.CancelledError:
         logger.info("[INGEST] Service shutdown requested.")
     finally:
         hb_task.cancel()
+        try:
+            await asyncio.wait_for(hb_task, timeout=1.0)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            _ = exc
         binance_feed.stop()
         coindcx_feed.stop()
         parquet_writer.close()

@@ -8,6 +8,7 @@ Blueprint §1.3, §1.4, §5.3:
 
 import json
 import logging
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +40,7 @@ class ParquetDailyWriter:
         self.batch_size = batch_size
         self._buffers: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
         self._writers: dict[tuple[str, str, str, str], Any] = {}
+        self._lock = threading.Lock()
 
     def _get_shard_path(self, venue: str, symbol: str, dt: datetime, timeframe: str = "1m") -> Path:
         """Construct deterministic shard path: data/parquet/{venue}/{symbol}/{timeframe}/{yyyy}/{mmdd}.parquet."""
@@ -68,40 +70,46 @@ class ParquetDailyWriter:
         tf = (timeframe or "1m").lower()
         key = (venue.lower(), symbol.upper(), tf, day_key)
 
-        # Close prior-day writers for this venue/symbol/timeframe on UTC rollover
-        prior_keys = [
-            ek for ek in list(self._writers.keys())
-            if ek[0] == venue.lower() and ek[1] == symbol.upper() and ek[2] == tf and ek[3] != day_key
-        ]
-        for old_k in prior_keys:
-            self.flush(old_k)
-            old_w = self._writers.pop(old_k, None)
-            if old_w is not None:
-                try:
-                    old_w.close()
-                except Exception as exc:
-                    _ = exc
+        with self._lock:
+            # Close prior-day writers for this venue/symbol/timeframe on UTC rollover
+            prior_keys = [
+                ek for ek in list(self._writers.keys())
+                if ek[0] == venue.lower() and ek[1] == symbol.upper() and ek[2] == tf and ek[3] != day_key
+            ]
+            for old_k in prior_keys:
+                self._flush_locked(old_k)
+                old_w = self._writers.pop(old_k, None)
+                if old_w is not None:
+                    try:
+                        old_w.close()
+                    except Exception as exc:
+                        _ = exc
 
-        if key not in self._buffers:
-            self._buffers[key] = []
+            if key not in self._buffers:
+                self._buffers[key] = []
 
-        row = {
-            "ts": int(ts_utc_ms),
-            "timeframe": tf,
-            "open": np.float32(open_),
-            "high": np.float32(high),
-            "low": np.float32(low),
-            "close": np.float32(close),
-            "volume": np.float32(volume),
-            "stale": bool(stale),
-        }
-        self._buffers[key].append(row)
+            row = {
+                "ts": int(ts_utc_ms),
+                "timeframe": tf,
+                "open": np.float32(open_),
+                "high": np.float32(high),
+                "low": np.float32(low),
+                "close": np.float32(close),
+                "volume": np.float32(volume),
+                "stale": bool(stale),
+            }
+            self._buffers[key].append(row)
 
-        if len(self._buffers[key]) >= self.batch_size:
-            self.flush(key)
+            if len(self._buffers[key]) >= self.batch_size:
+                self._flush_locked(key)
 
     def flush(self, key: tuple[str, str, str, str] | None = None) -> None:
         """Flush buffer(s) to parquet on disk."""
+        with self._lock:
+            self._flush_locked(key)
+
+    def _flush_locked(self, key: tuple[str, str, str, str] | None = None) -> None:
+        """Flush buffer(s) to parquet on disk (caller holds self._lock)."""
         keys_to_flush = [key] if key else list(self._buffers.keys())
 
         for k in keys_to_flush:
@@ -167,10 +175,11 @@ class ParquetDailyWriter:
 
     def close(self) -> None:
         """Flush and close all open Parquet writers (P1-42)."""
-        self.flush_all()
-        for w in self._writers.values():
-            try:
-                w.close()
-            except Exception as exc:
-                _ = exc
-        self._writers.clear()
+        with self._lock:
+            self._flush_locked(None)
+            for w in self._writers.values():
+                try:
+                    w.close()
+                except Exception as exc:
+                    _ = exc
+            self._writers.clear()

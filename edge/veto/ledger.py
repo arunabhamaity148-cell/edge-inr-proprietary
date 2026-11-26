@@ -39,9 +39,9 @@ class VetoLedger:
     @staticmethod
     def _apply_sync_pragmas(conn: sqlite3.Connection) -> None:
         """Apply WAL + 1GB VPS memory-cap PRAGMAs on synchronous SQLite connections."""
+        conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA cache_size=-16000;")
         conn.execute("PRAGMA journal_size_limit=33554432;")
         conn.execute("PRAGMA mmap_size=0;")

@@ -105,6 +105,13 @@ class AsyncNatsBus:
         self._in_memory_subs: dict[str, list[Callable[[bytes], Coroutine[Any, Any, Any]]]] = defaultdict(list)
         self._in_memory_retained: dict[str, bytes] = {}
 
+    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error(f"[NATS] In-memory callback task failed: {exc}", exc_info=exc)
+
     async def connect(self) -> bool:
         """Connect to NATS cluster with retry and exponential backoff."""
         is_test_mode = self.env in ("test", "backtest")
@@ -235,7 +242,7 @@ class AsyncNatsBus:
             try:
                 t = asyncio.create_task(cb(payload))
                 self._bg_tasks.add(t)
-                t.add_done_callback(self._bg_tasks.discard)
+                t.add_done_callback(self._on_bg_task_done)
             except Exception as err:
                 logger.error(f"[IN_MEMORY_BUS] Error executing callback on {subject}: {err}")
 
@@ -339,7 +346,7 @@ class AsyncNatsBus:
             retained_data = self._in_memory_retained[subject]
             t = asyncio.create_task(handler(retained_data))
             self._bg_tasks.add(t)
-            t.add_done_callback(self._bg_tasks.discard)
+            t.add_done_callback(self._on_bg_task_done)
         return handler
 
     async def ping(self) -> float:
@@ -348,12 +355,14 @@ class AsyncNatsBus:
             try:
                 rtt_s = await self.nc.rtt(timeout=2.0)
                 return round(rtt_s * 1000.0, 2)
-            except Exception:
+            except Exception as rtt_err:
+                logger.debug(f"[NATS] rtt() failed, falling back to flush(): {rtt_err}")
                 try:
                     t0 = asyncio.get_running_loop().time()
                     await self.nc.flush(timeout=2.0)
                     return round((asyncio.get_running_loop().time() - t0) * 1000.0, 2)
-                except Exception:
+                except Exception as flush_err:
+                    logger.debug(f"[NATS] flush() ping failed: {flush_err}")
                     return 0.0
         return 0.0
 

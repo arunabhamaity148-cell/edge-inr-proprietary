@@ -99,11 +99,11 @@ async def test_task1_tracker_main_registration_and_systemd(tmp_path):
     active_in_db = await db.get_active_signals()
     assert any(s["sig_id"] == "SIG-TEST-T1" for s in active_in_db)
 
-    # Verify deploy/edge-tracker.service exists with 100M limit
+    # Verify deploy/edge-tracker.service exists with 320M limit
     svc_file = Path("deploy/edge-tracker.service")
     assert svc_file.exists()
     content = svc_file.read_text(encoding="utf-8")
-    assert "MemoryMax=160M" in content
+    assert "MemoryMax=320M" in content
     assert "edge.tracker.main" in content
 
 

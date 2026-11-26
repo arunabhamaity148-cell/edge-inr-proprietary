@@ -116,7 +116,6 @@ async def main() -> None:
             except Exception as e:
                 logger.error(f"[NEWS] Heartbeat emission error: {e}")
                 await asyncio.sleep(5.0)
-                await asyncio.sleep(5.0)
 
     hb_task = asyncio.create_task(heartbeat_loop())
 

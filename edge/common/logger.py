@@ -165,3 +165,25 @@ class MemoryBreaker:
                 os._exit(42)
             else:
                 sys.exit(42)
+
+
+def resolve_memory_max_mb(
+    config_max_mb: int | None = None,
+    default_max_mb: int = 320,
+    env_var: str | None = None,
+) -> int:
+    """Resolve MemoryBreaker limit (MB) with precedence: service env -> EDGE_MEMORY_MAX_MB -> config -> default."""
+    for var_name in (env_var, "EDGE_MEMORY_MAX_MB"):
+        if not var_name:
+            continue
+        raw = os.getenv(var_name, "").strip()
+        if raw:
+            try:
+                parsed = int(raw)
+                if parsed > 0:
+                    return parsed
+            except ValueError as exc:
+                logging.warning(f"[OOM_BREAKER] Ignoring invalid {var_name}='{raw}': {exc}")
+    if config_max_mb is not None and int(config_max_mb) > 0:
+        return int(config_max_mb)
+    return int(default_max_mb)

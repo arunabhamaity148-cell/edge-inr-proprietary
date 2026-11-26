@@ -452,6 +452,25 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
         db_data["path"] = db_path
     out["db"] = db_data
 
+    # Resource overrides
+    res_data = dict(out.get("resources", {}))
+    if mem_high := os.getenv("EDGE_MEMORY_HIGH_MB"):
+        try:
+            res_data["memory_high_mb"] = int(mem_high)
+        except ValueError as exc:
+            raise ConfigValidationError(f"Invalid EDGE_MEMORY_HIGH_MB: {mem_high}") from exc
+    if mem_max := os.getenv("EDGE_MEMORY_MAX_MB"):
+        try:
+            res_data["memory_max_mb"] = int(mem_max)
+        except ValueError as exc:
+            raise ConfigValidationError(f"Invalid EDGE_MEMORY_MAX_MB: {mem_max}") from exc
+    if mem_ratio := os.getenv("EDGE_MEMORY_KILL_RATIO"):
+        try:
+            res_data["memory_kill_ratio"] = float(mem_ratio)
+        except ValueError as exc:
+            raise ConfigValidationError(f"Invalid EDGE_MEMORY_KILL_RATIO: {mem_ratio}") from exc
+    out["resources"] = res_data
+
     return out
 
 

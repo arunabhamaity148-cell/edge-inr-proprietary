@@ -120,13 +120,22 @@ class Watchdog:
         self.memory_breaker = memory_breaker
         self._last_heartbeat: dict[str, float] = {}
         self._proc_rss: dict[str, int] = {}
+        self._proc_tick_rates: dict[str, tuple[float, float]] = {}
         self._kill_active: bool = False
         self._running: bool = False
         self._start_time: float = time.time()
+        self._resume_grace_until: float = 0.0
         self._ticks_since_sample: int = 0
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._last_tick_sample_time: float = time.time()
         self._last_re_alert_ts: float = 0.0
+
+    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error(f"[WATCHDOG] Background task failed: {exc}", exc_info=exc)
 
     async def init(self) -> None:
         """Initialize watchdog state from persisted DB config (P1-48)."""
@@ -151,13 +160,19 @@ class Watchdog:
             else:
                 return
 
-            if kill.state:
+            action = str(getattr(kill, "action", "") or "").strip().upper()
+            is_halt = bool(kill.state) or action in ("HALT", "KILL", "PAUSE")
+
+            if is_halt:
                 self._kill_active = True
                 logger.critical(f"[WATCHDOG] Killswitch engaged via NATS: {kill.reason}")
                 if self.db and hasattr(self.db, "set_config"):
                     await self.db.set_config("killswitch", "1")
             else:
+                if action and action not in ("RESUME", "UNPAUSE", "START", "NORMAL", "CLEAR"):
+                    return
                 self._kill_active = False
+                self._resume_grace_until = time.time() + self.HEARTBEAT_TIMEOUT_S
                 logger.info(f"[WATCHDOG] Killswitch cleared/resumed via NATS: {kill.reason}")
                 if self.db and hasattr(self.db, "set_config"):
                     await self.db.set_config("killswitch", "0")
@@ -169,29 +184,40 @@ class Watchdog:
         self._ticks_since_sample += 1
 
     def record_heartbeat(self, beat: Heartbeat) -> None:
-        """Record received heartbeat timestamp and check process memory."""
+        """Record received heartbeat timestamp, tick throughput, and check process memory."""
         now = time.time()
+        raw_proc = str(beat.proc).strip().lower()
         canon_proc = normalize_proc_name(beat.proc)
         self._last_heartbeat[canon_proc] = now
         self._proc_rss[canon_proc] = beat.rss_kb
 
-        if not getattr(beat, "bus_connected", True):
+        beat_tick_rate = getattr(beat, "tick_rate", None)
+        if beat_tick_rate is not None:
+            try:
+                rate_val = max(0.0, float(beat_tick_rate))
+                # Ignore legacy generic "ingest" alias if P1 is reporting directly to prevent double-counting
+                if raw_proc != "ingest" or canon_proc not in self._proc_tick_rates:
+                    self._proc_tick_rates[canon_proc] = (rate_val, now)
+            except (TypeError, ValueError) as exc:
+                logger.debug(f"[WATCHDOG] Invalid beat tick_rate from {beat.proc}: {exc}")
+
+        if not getattr(beat, "bus_connected", True) and not self._kill_active:
             logger.critical(
                 f"[WATCHDOG_BUS_SEVERED] Process {beat.proc} heartbeat reports bus_connected=False. "
                 "Activating emergency killswitch."
             )
             t = asyncio.create_task(self._trigger_kill("bus_severed"))
             self._bg_tasks.add(t)
-            t.add_done_callback(self._bg_tasks.discard)
+            t.add_done_callback(self._on_bg_task_done)
 
-        if beat.rss_kb > self.MEMORY_CRITICAL_KB:
+        if beat.rss_kb > self.MEMORY_CRITICAL_KB and not self._kill_active:
             logger.critical(
                 f"[WATCHDOG_OOM] Process {beat.proc} RSS ({beat.rss_kb} KB) "
                 f"breached 800 MB ceiling. Activating killswitch."
             )
             t2 = asyncio.create_task(self._trigger_kill(f"OOM_BREACH_{beat.proc}_{beat.rss_kb}KB"))
             self._bg_tasks.add(t2)
-            t2.add_done_callback(self._bg_tasks.discard)
+            t2.add_done_callback(self._on_bg_task_done)
 
     async def sample_telemetry(self) -> dict[str, Any]:
         """Sample real system metrics: Process RSS, NATS latency, and tick rate, persisting to SQLite."""
@@ -225,11 +251,22 @@ class Watchdog:
             except Exception as e:
                 logger.debug(f"[WATCHDOG] NATS ping latency error: {e}")
 
-        # 3. Total incoming tick rate (messages / sec)
+        # 3. Total incoming tick rate (messages / sec): prefer direct tick count if active, else ingest heartbeat telemetry
         dt = max(0.001, now - self._last_tick_sample_time)
-        tick_rate = round(self._ticks_since_sample / dt, 1)
+        local_tick_rate = round(self._ticks_since_sample / dt, 1)
         self._ticks_since_sample = 0
         self._last_tick_sample_time = now
+        if local_tick_rate > 0.0:
+            tick_rate = local_tick_rate
+        else:
+            tick_rate = round(
+                sum(
+                    rate
+                    for rate, ts in self._proc_tick_rates.values()
+                    if (now - ts) < self.HEARTBEAT_TIMEOUT_S
+                ),
+                1,
+            )
 
         ts_ms = int(now * 1000)
         metrics = {
@@ -331,6 +368,8 @@ class Watchdog:
     def check_heartbeat_timeouts(self, now: float | None = None) -> list[str]:
         """Check critical processes for >=3 missed heartbeats (>90s)."""
         current_time = now if now is not None else time.time()
+        if current_time < getattr(self, "_resume_grace_until", 0.0):
+            return []
         dead_procs: list[str] = []
 
         for proc in self.CRITICAL_PROCESSES:
@@ -349,29 +388,34 @@ class Watchdog:
         """Periodic supervisor loop checking heartbeat timeouts and local RSS."""
         logger.info("[WATCHDOG] Supervisor loop started.")
         while self._running:
-            await asyncio.sleep(self.check_interval_s)
-            now = time.time()
+            try:
+                await asyncio.sleep(self.check_interval_s)
+                now = time.time()
 
-            # 1. Local watchdog memory check
-            local_rss = get_process_rss_kb()
-            if local_rss > self.MEMORY_CRITICAL_KB:
-                await self._trigger_kill(f"WATCHDOG_LOCAL_OOM_{local_rss}KB")
+                # 1. Local watchdog memory check
+                local_rss = get_process_rss_kb()
+                if local_rss > self.MEMORY_CRITICAL_KB and not self._kill_active:
+                    await self._trigger_kill(f"WATCHDOG_LOCAL_OOM_{local_rss}KB")
 
-            # 2. Check heartbeat gaps for critical services (missed 3 heartbeats)
-            dead_procs = self.check_heartbeat_timeouts(now)
-            if dead_procs:
-                dead_str = ", ".join(dead_procs)
-                if not self._kill_active:
-                    logger.critical(
-                        f"[WATCHDOG_GAP] 3 missed heartbeats detected on critical services: {dead_str}. "
-                        f"Triggering emergency kill."
-                    )
-                    await self._trigger_kill(f"MISSED_3_HEARTBEATS_{dead_str}")
-                elif now - self._last_re_alert_ts > 60.0:
-                    self._last_re_alert_ts = now
-                    logger.warning(
-                        f"[WATCHDOG_GAP_PERSISTENT] Critical services still dead: {dead_str}. Kill active."
-                    )
+                # 2. Check heartbeat gaps for critical services (missed 3 heartbeats)
+                dead_procs = self.check_heartbeat_timeouts(now)
+                if dead_procs:
+                    dead_str = ", ".join(dead_procs)
+                    if not self._kill_active:
+                        logger.critical(
+                            f"[WATCHDOG_GAP] 3 missed heartbeats detected on critical services: {dead_str}. "
+                            f"Triggering emergency kill."
+                        )
+                        await self._trigger_kill(f"MISSED_3_HEARTBEATS_{dead_str}")
+                    elif now - self._last_re_alert_ts > 60.0:
+                        self._last_re_alert_ts = now
+                        logger.warning(
+                            f"[WATCHDOG_GAP_PERSISTENT] Critical services still dead: {dead_str}. Kill active."
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(f"[WATCHDOG] Error in supervisor loop: {exc}", exc_info=True)
 
     async def _telemetry_loop(self) -> None:
         """Periodic loop actively sampling real system telemetry every 5 seconds."""

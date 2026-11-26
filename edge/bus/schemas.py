@@ -283,6 +283,7 @@ class Heartbeat(msgspec.Struct, frozen=True):
     status: str = "OK"  # "OK" | "DEGRADED" | "OOM_WARNING"
     version: str = SCHEMA_VERSION
     bus_connected: bool = True  # P0-05: True if transport is healthy, False if severed
+    tick_rate: float = 0.0  # Ingested ticks/sec since previous heartbeat sample
 
 
 class Kill(msgspec.Struct, frozen=True):

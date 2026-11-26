@@ -17,7 +17,6 @@ import asyncio
 import time
 from typing import Any
 
-import ccxt.async_support as ccxt_async
 import structlog
 
 logger = structlog.get_logger("mcp.ccxt")
@@ -34,8 +33,8 @@ class MCPCCXTClient:
         self.stale_timeout_s = stale_timeout_s
         self.enable_mock_fallback = enable_mock_fallback
 
-        self._binance: ccxt_async.binance | None = None
-        self._coindcx: ccxt_async.coindcx | None = None
+        self._binance: Any = None
+        self._coindcx: Any = None
 
         # Pre-warmed futures cache for zero-latency fail-forward fallback
         now_ms = int(time.time() * 1000)
@@ -133,6 +132,8 @@ class MCPCCXTClient:
         }
 
     async def _get_exchange(self, venue: str) -> Any:
+        import ccxt.async_support as ccxt_async
+
         venue_lower = venue.lower()
         if "binance" in venue_lower:
             if self._binance is None:
@@ -161,7 +162,10 @@ class MCPCCXTClient:
             return f"{base}/USDT:USDT"
         elif "coindcx" in venue.lower():
             if clean.startswith("B-"):
-                return clean
+                body = clean[2:].replace("_", "/")
+                if "/USDT" in body and ":" not in body:
+                    return f"{body}:USDT"
+                return body
             if clean.endswith("INR"):
                 base = clean[:-3]
                 return f"{base}/INR"

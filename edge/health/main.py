@@ -63,7 +63,7 @@ async def main() -> None:
     async def on_kill_msg(raw_bytes: bytes) -> None:
         await watchdog.on_killswitch_msg(raw_bytes)
 
-    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, on_kill_msg)
+    await bus.subscribe(SUBJECT_CMD_KILLSWITCH, on_kill_msg, deliver_policy="last")
     logger.info("[WATCHDOG] Subscribed to edge.cmd.killswitch.")
 
     while True:

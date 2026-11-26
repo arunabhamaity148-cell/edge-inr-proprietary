@@ -234,11 +234,12 @@ def test_config_15_pairs_and_stream_count() -> None:
     pub_url = feed.build_public_stream_url()
     mkt_url = feed.build_market_stream_url()
     assert "depth20@500ms" in pub_url
+    assert "@aggTrade" in pub_url
     assert "!markPrice@arr@1s" in mkt_url
     assert "@markPrice@1s" not in mkt_url
     pub_streams = pub_url.split("streams=", 1)[1].split("/")
     mkt_streams = mkt_url.split("streams=", 1)[1].split("/")
-    assert len(pub_streams) == len(expected_15)
+    assert len(pub_streams) == len(expected_15) * 2  # 15*depth20@500ms + 15*aggTrade
     assert len(mkt_streams) == (len(expected_15) * 2 + 2)  # 15*2 klines + !markPrice@arr@1s + !forceOrder@arr
     assert (len(pub_streams) + len(mkt_streams)) < 200
 

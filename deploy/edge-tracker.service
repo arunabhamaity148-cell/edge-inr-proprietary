@@ -15,13 +15,12 @@ EnvironmentFile=/opt/edge/.env
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
 ExecStartPre=/bin/bash -c 'until nc -z 127.0.0.1 4222; do sleep 1; done'
 ExecStartPre=/bin/sleep 2
-ExecStartPre=/opt/edge/.venv/bin/python -c "import edge.tracker.main"
 ExecStart=/opt/edge/.venv/bin/python -u -m edge.tracker.main
 Restart=always
 RestartSec=5
 Nice=5
-MemoryHigh=135M
-MemoryMax=160M
+MemoryHigh=240M
+MemoryMax=320M
 TasksMax=64
 LimitNOFILE=65536
 NoNewPrivileges=true

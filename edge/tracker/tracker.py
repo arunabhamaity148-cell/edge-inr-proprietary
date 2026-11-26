@@ -507,3 +507,11 @@ class TradeTracker:
 
     def stop(self) -> None:
         self._running = False
+
+    async def close(self) -> None:
+        self.stop()
+        if self.ccxt is not None and hasattr(self.ccxt, "close"):
+            try:
+                await self.ccxt.close()
+            except Exception as exc:
+                logger.warning("trade_tracker_ccxt_close_error", error=str(exc))

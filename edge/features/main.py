@@ -15,6 +15,7 @@ import asyncio
 import gc
 import math
 import time
+from collections import deque
 
 import numpy as np
 
@@ -66,7 +67,7 @@ class FeaturesService:
 
         # Startup bootstrap & live WS seam buffer
         self._bootstrapping: bool = False
-        self._pending_live_bars: list[Bar] = []
+        self._pending_live_bars: deque[Bar] = deque(maxlen=2000)
         self._last_backfilled_close_ts: dict[tuple[str, str, str], int] = {}
 
     def _get_ring(self, key: str) -> Ring:
@@ -289,8 +290,8 @@ class FeaturesService:
                 f"[FEATURES] Seam buffer drained: {drained_count} bars processed, "
                 f"{len(self._pending_live_bars) - drained_count} stale/duplicate bars dropped."
             )
-            self._pending_live_bars.clear()
         finally:
+            self._pending_live_bars.clear()
             self._bootstrapping = False
 
 
