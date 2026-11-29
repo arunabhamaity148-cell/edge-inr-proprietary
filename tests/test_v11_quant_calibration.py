@@ -198,15 +198,19 @@ def test_v11_b0_cost_gate_and_tp2_feasibility() -> None:
     assert get_rt_cost_bps("BTCUSDT") == pytest.approx(11.3)
     assert get_rt_cost_bps("XAUUSDT") == pytest.approx(4.9)
 
-    # T1 SL 60 bps -> c_R = 11.3 / 60 = 0.1883 > 0.15 -> REJECT
-    bad_b0 = evaluate_b0_cost_gate("BTCUSDT", 100.0, 99.40)
-    assert bad_b0.passed is False and bad_b0.c_r > 0.15
+    # T1 SL 50 bps -> c_R = 11.3 / 50 = 0.2260 > 0.20 -> REJECT
+    bad_b0 = evaluate_b0_cost_gate("BTCUSDT", 100.0, 99.50)
+    assert bad_b0.passed is False and bad_b0.c_r > 0.20
 
-    # T1 SL 80 bps -> c_R = 11.3 / 80 = 0.1412 <= 0.15 -> PASS
+    # T1 SL 60 bps -> c_R = 11.3 / 60 = 0.1883 <= 0.20 -> PASS
+    floor_b0 = evaluate_b0_cost_gate("BTCUSDT", 100.0, 99.40)
+    assert floor_b0.passed is True and floor_b0.c_r <= 0.20
+
+    # T1 SL 80 bps -> c_R = 11.3 / 80 = 0.1412 <= 0.20 -> PASS
     good_b0 = evaluate_b0_cost_gate("BTCUSDT", 100.0, 99.20)
-    assert good_b0.passed is True and good_b0.c_r <= 0.15
+    assert good_b0.passed is True and good_b0.c_r <= 0.20
 
-    # T4_GOLD SL 35 bps -> c_R = 4.9 / 35 = 0.14 <= 0.15 -> PASS
+    # T4_GOLD SL 35 bps -> c_R = 4.9 / 35 = 0.14 <= 0.20 -> PASS
     gold_b0 = evaluate_b0_cost_gate("XAUUSDT", 2700.0, 2700.0 * (1.0 - 0.0035))
     assert gold_b0.passed is True
 
@@ -214,9 +218,10 @@ def test_v11_b0_cost_gate_and_tp2_feasibility() -> None:
     assert evaluate_b0_cost_gate("BTCUSDT", 100.0, 100.0).passed is False
     assert evaluate_b0_cost_gate("BTCUSDT", 100.0, float("nan")).passed is False
 
-    # TP2 feasibility: 3.0 * SL_dist <= 2.2 * ATR_1h
-    assert check_tp2_feasibility(1.0, 1.40) is True   # 3.0 <= 3.08
-    assert check_tp2_feasibility(1.0, 1.30) is False  # 3.0 > 2.86
+    # TP2 feasibility: 3.0 * SL_dist <= 3.5 * ATR_1h
+    assert check_tp2_feasibility(1.0, 1.40) is True   # 3.0 <= 4.90
+    assert check_tp2_feasibility(1.0, 1.30) is True   # 3.0 <= 4.55
+    assert check_tp2_feasibility(1.0, 0.80) is False  # 3.0 > 2.80
     assert check_tp2_feasibility(1.0, float("nan")) is False
 
 
@@ -256,7 +261,7 @@ def test_v11_s2_sweep_s3_coil_and_shared_sweep_reclaim() -> None:
     )
     assert cand_s2 is not None and cand_s2.dir == "SHORT"
 
-    # S3-COIL checks RVOL_tod threshold (1.8 BTC vs 2.0 SOL) and TP2 feasibility
+    # S3-COIL checks RVOL_tod threshold (1.50) and TP2 feasibility (3.5 * ATR_1h)
     h_c = np.array([100.5 + np.sin(i) * 0.15 for i in range(55)], dtype=np.float64)
     l_c = np.array([99.5 + np.sin(i) * 0.15 for i in range(55)], dtype=np.float64)
     o_c = np.array([100.0 + np.sin(i) * 0.15 for i in range(55)], dtype=np.float64)
@@ -266,12 +271,17 @@ def test_v11_s2_sweep_s3_coil_and_shared_sweep_reclaim() -> None:
     v_c[-1] = 185.0
     assert CoilReleaseScanner.evaluate(
         "SOLUSDT", highs_15m=h_c, lows_15m=l_c, opens_15m=o_c, closes_15m=c_c, volumes_15m=v_c,
+        rvol_tod=1.45, dr=0.40, oi_valid=False, atr_1h=3.0,
+    ) is None  # Requires RVOL_tod >= 1.50
+    cand_sol_s3 = CoilReleaseScanner.evaluate(
+        "SOLUSDT", highs_15m=h_c, lows_15m=l_c, opens_15m=o_c, closes_15m=c_c, volumes_15m=v_c,
         rvol_tod=1.85, dr=0.40, oi_valid=False, atr_1h=3.0,
-    ) is None  # SOL requires 2.00
+    )
+    assert cand_sol_s3 is not None and cand_sol_s3.dir == "LONG"
     assert CoilReleaseScanner.evaluate(
         "BTCUSDT", highs_15m=h_c, lows_15m=l_c, opens_15m=o_c, closes_15m=c_c, volumes_15m=v_c,
         rvol_tod=1.85, dr=0.40, oi_valid=False, atr_1h=1.5,
-    ) is None  # TP2 infeasible: 3 * 1.65 > 2.2 * 1.5
+    ) is None  # TP2 infeasible: 3 * 1.65*atr15 > 3.5 * 1.5
     cand_s3 = CoilReleaseScanner.evaluate(
         "BTCUSDT", highs_15m=h_c, lows_15m=l_c, opens_15m=o_c, closes_15m=c_c, volumes_15m=v_c,
         rvol_tod=1.85, dr=0.40, oi_valid=False, atr_1h=3.0,
@@ -370,7 +380,7 @@ def test_v11_s1_ou_basis_s5_vwap_and_s6_asia_london_ny() -> None:
     )
     assert c1 is not None and c1.strat == "S1-BASIS" and c1.dir == "LONG"
 
-    # S5: Bars 1-12 suppressed (00:00-03:00 UTC), rotational ER_16 <= 0.35, reclaim -> TP1 = +-0.75 sigma, TP2 = VWAP
+    # S5: Bars 1-12 suppressed (00:00-03:00 UTC), rotational ER_16 <= 0.35, reclaim -> TP1 = VWAP, TP2 = -+0.75 sigma
     s5 = S5VWAPScanner()
     day_ms = int(datetime(2026, 7, 15, 0, 0, tzinfo=UTC).timestamp() * 1000)
     for k in range(18):
@@ -396,8 +406,8 @@ def test_v11_s1_ou_basis_s5_vwap_and_s6_asia_london_ny() -> None:
     assert cand_s5 is not None and cand_s5.dir == "SHORT"
     st_s5 = s5._get_state("BTCUSDT", venue="binance")
     vwap_val = st_s5.pv_sum / st_s5.v_sum
-    assert cand_s5.tp[1] == pytest.approx(vwap_val, rel=1e-6)
-    assert cand_s5.tp[0] > vwap_val  # +0.75 sigma above VWAP
+    assert cand_s5.tp[0] == pytest.approx(vwap_val, rel=1e-6)
+    assert cand_s5.tp[1] < vwap_val  # -0.75 sigma below VWAP
 
     # S6: Asia (00:00 UTC) k_min=0.90, s_cap=1.20
     s6 = S6ORBScanner()

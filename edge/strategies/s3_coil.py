@@ -13,7 +13,6 @@ from edge.bus.schemas import Candidate, SubScores
 from edge.execution.cost_model import (
     check_tp2_feasibility,
     evaluate_b0_cost_gate,
-    extract_base_coin,
     get_tier_sl_floor_dist,
 )
 from edge.features.indicators import atr, ema
@@ -190,24 +189,23 @@ class CoilReleaseScanner:
         if not all(math.isfinite(x) for x in (eff_rvol, eff_dr, eff_doi_15m)):
             return None
 
-        base_coin = extract_base_coin(pair)
-        min_rvol = 1.80 if base_coin in ("BTC", "ETH") else 2.00
+        min_rvol = 1.50
         if eff_rvol < min_rvol:
             return None
-        if (d * eff_dr) < 0.25:
+        if (d * eff_dr) < 0.15:
             return None
         if body_ratio < 0.55 or opp_wick_ratio > 0.25:
             return None
-        if eff_oi_valid and eff_doi_15m < 0.0015:
+        if eff_oi_valid and eff_doi_15m < 0.0:
             return None
 
         # Wick-Zone SL
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
-        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
         tier_floor_dist = get_tier_sl_floor_dist(pair, c_t, tier_sl_floor_bps=floor_map)
 
-        sl_dist = min(1.65 * atr15, max(tier_floor_dist, 1.30 * atr15, abs(c_t - coil_mid) + 0.35 * atr15))
+        sl_dist = max(tier_floor_dist, min(1.65 * atr15, max(1.30 * atr15, abs(c_t - coil_mid) + 0.35 * atr15)))
         sl = c_t - (d * sl_dist)
 
         # TP2 Feasibility Gate (when 1h ATR provided or derivable from highs_1h/lows_1h/closes_1h)

@@ -82,27 +82,27 @@ def test_hybrid_atr_hurdle_tier_floors_and_timeframes():
     assert cfg.risk.k_15m == 1.8
     assert cfg.risk.k_1h == 1.2
 
-    # Tier floors when ATR is small
-    assert math.isclose(resolve_tier_floor_pct("BTC/USDT:USDT", cfg.risk.hurdle_tier_floors_bps), 0.0065)
-    assert math.isclose(resolve_tier_floor_pct("ETHUSDT", cfg.risk.hurdle_tier_floors_bps), 0.0075)
+    # Tier floors when ATR is small (synced with DEFAULT_TIER_FLOORS_BPS)
+    assert math.isclose(resolve_tier_floor_pct("BTC/USDT:USDT", cfg.risk.hurdle_tier_floors_bps), 0.0060)
+    assert math.isclose(resolve_tier_floor_pct("ETHUSDT", cfg.risk.hurdle_tier_floors_bps), 0.0060)
     for sym in ("SOL/USDT:USDT", "B-XRP_USDT", "DOGEUSDT"):
-        assert math.isclose(resolve_tier_floor_pct(sym, cfg.risk.hurdle_tier_floors_bps), 0.0100)
+        assert math.isclose(resolve_tier_floor_pct(sym, cfg.risk.hurdle_tier_floors_bps), 0.0075)
     for sym in ("LINK/USDT:USDT", "ADAUSDT"):
-        assert math.isclose(resolve_tier_floor_pct(sym, cfg.risk.hurdle_tier_floors_bps), 0.0120)
+        assert math.isclose(resolve_tier_floor_pct(sym, cfg.risk.hurdle_tier_floors_bps), 0.0085)
     assert math.isclose(resolve_tier_floor_pct("UNKNOWNUSDT", cfg.risk.hurdle_tier_floors_bps), 0.0100)
 
     # Low ATR -> floored at tier floor
     assert math.isclose(
         compute_hybrid_atr_hurdle("BTC/USDT:USDT", "15m", atr_val=100.0, entry_price=50000.0, risk_cfg=cfg.risk),
-        0.0065,
+        0.0060,
     )
-    # High 15m ATR (0.60% * 1.8 = 1.08% > 0.65%)
+    # High 15m ATR (0.60% * 1.8 = 1.08% > 0.60%)
     assert math.isclose(
         compute_hybrid_atr_hurdle("BTC/USDT:USDT", "15m", atr_val=300.0, entry_price=50000.0, risk_cfg=cfg.risk),
         0.0108,
         rel_tol=1e-6,
     )
-    # 1H multiplier k_1h = 1.2 (1.0% * 1.2 = 1.2% > 0.75% ETH floor)
+    # 1H multiplier k_1h = 1.2 (1.0% * 1.2 = 1.2% > 0.60% ETH floor)
     assert math.isclose(
         compute_hybrid_atr_hurdle("ETH/USDT:USDT", "1h", atr_val=30.0, entry_price=3000.0, risk_cfg=cfg.risk),
         0.012,
@@ -114,11 +114,11 @@ def test_hybrid_atr_hurdle_zero_and_non_finite_fallbacks():
     cfg = load_config()
     for bad_atr in (None, 0.0, -50.0, float("nan"), float("inf")):
         h = compute_hybrid_atr_hurdle("BTCUSDT", "15m", atr_val=bad_atr, entry_price=50000.0, risk_cfg=cfg.risk)
-        assert math.isclose(h, 0.0065)
+        assert math.isclose(h, 0.0060)
 
     assert math.isclose(
         compute_hybrid_atr_hurdle("ETHUSDT", "1h", atr_val=50.0, entry_price=0.0, risk_cfg=cfg.risk),
-        0.0075,
+        0.0060,
     )
 
     static_cfg = RiskLimitsConfig(hurdle_mode="static", min_expected_move_pct=0.015)

@@ -180,7 +180,7 @@ class S6ORBScanner:
 
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
-        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
 
         emitted: Candidate | None = None
         for sess_name, (open_min, k_min, s_cap) in _SESSION_SPECS.items():
@@ -216,7 +216,7 @@ class S6ORBScanner:
                 st.armed = False
                 continue
 
-            if eff_rvol < 2.00:
+            if eff_rvol < 1.50:
                 continue
 
             long_disp = bar.close - st.or_high
@@ -224,10 +224,10 @@ class S6ORBScanner:
 
             d = 0
             close_disp = 0.0
-            if long_disp >= (0.25 * atr_15) and eff_dr >= 0.22 and bar.close >= cur_vwap:
+            if long_disp >= (0.25 * atr_15) and eff_dr >= 0.15 and bar.close >= cur_vwap:
                 d = 1
                 close_disp = long_disp
-            elif short_disp >= (0.25 * atr_15) and (-eff_dr) >= 0.22 and bar.close <= cur_vwap:
+            elif short_disp >= (0.25 * atr_15) and (-eff_dr) >= 0.15 and bar.close <= cur_vwap:
                 d = -1
                 close_disp = short_disp
             else:

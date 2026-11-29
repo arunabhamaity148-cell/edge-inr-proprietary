@@ -60,7 +60,7 @@ class SweepFailScanner:
         risk_cfg: Any = None,
         now_ms: int | None = None,
     ) -> Candidate | None:
-        """Evaluate v1.1 S2-SWEEP trigger with Sweep_d(t), A_t >= 2.0, body_ratio <= 0.45, ADX_1h < 34."""
+        """Evaluate v1.1 S2-SWEEP trigger with Sweep_d(t), A_t >= 1.25, body_ratio <= 0.45, ADX_1h < 34."""
         n = min(len(highs_15m), len(lows_15m), len(opens_15m), len(closes_15m), len(volumes_15m))
         if n < 22:
             return None
@@ -120,9 +120,9 @@ class SweepFailScanner:
 
         if not all(math.isfinite(x) for x in (eff_at, eff_dr, eff_z_div, eff_doi_15m)):
             return None
-        if eff_at < 2.00:
+        if eff_at < 1.25:
             return None
-        if eff_oi_valid and eff_doi_15m > -0.0020:
+        if eff_oi_valid and eff_doi_15m > 0.0010:
             return None
 
         reg = regime if regime is not None else RegimeState("CHOP", "VOL_MED", c_t, c_t, 0.0, 0.5)
@@ -137,7 +137,7 @@ class SweepFailScanner:
 
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
-        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
 
         for d in (1, -1):
             swept, wick_extreme = detect_sweep_reclaim(d, opens_15m, highs_15m, lows_15m, closes_15m, atr15)

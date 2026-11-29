@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import math
 import sys
 import time
 from collections import deque
@@ -158,6 +159,7 @@ class StrategistService:
         self._basis_history: dict[str, deque[float]] = {}
         self._last_mark_sample_ts: dict[str, float] = {}
         self._latest_oi: dict[str, float] = {}
+        self._latest_oi_ts: dict[str, float] = {}
         self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm_sym -> list of (ts, oi)
         self._elr_history: dict[str, list[float]] = {}
         self._premium_history: dict[str, Ring] = {}
@@ -364,6 +366,7 @@ class StrategistService:
             if norm not in self._oi_history:
                 self._oi_history[norm] = []
             now_ms = float(oi.ts) if getattr(oi, "ts", 0) > 0 else (time.time() * 1000)
+            self._latest_oi_ts[norm] = now_ms
             self._oi_history[norm].append((now_ms, oi.open_interest))
             if len(self._oi_history[norm]) > 300:
                 self._oi_history[norm] = self._oi_history[norm][-300:]
@@ -469,7 +472,6 @@ class StrategistService:
             volume=bar.volume,
             taker_buy_vol=getattr(bar, "taker_buy_vol", 0.0) or 0.0,
             atr15=atr_15_val if atr_15_val > 0 else (bar.close * 0.009),
-            oi_coins=self._latest_oi.get(norm_sym),
             now_ts=bar.close_ts or time.time(),
         )
         self.s5_scanner.on_bar_15m(
@@ -497,6 +499,13 @@ class StrategistService:
                 risk_cfg=self.config.risk,
                 micro_snapshot=snap,
             )
+            venue_key = (getattr(bar, "venue", "") or "").strip().lower()
+            for sess_name in ("ASIA", "LONDON", "NY"):
+                st_s6 = self.s6_scanner._sessions.get((venue_key, norm_key, sess_name))
+                if st_s6 is None and not venue_key:
+                    st_s6 = self.s6_scanner._sessions.get(("binance", norm_key, sess_name))
+                if st_s6 is not None:
+                    st_s6.triggered = False
 
     def _seed_feature_from_ring(self, bar: Bar, norm_sym: str) -> None:
         """Seed missing FeatureEvent from replayed ring so Strategist does not drop early bars on Core NATS race."""
@@ -727,15 +736,22 @@ class StrategistService:
         else:
             funding_z = 0.0
 
+        # Persistent extreme funding trigger (>= 0.03%/8h) so 90m EWMA doesn't wash out multi-hour crowding
+        s4_funding_z = funding_z
+        if math.isfinite(funding_rate) and abs(funding_rate) >= 0.0003 and abs(s4_funding_z) < 2.0:
+            sign_f = 1.0 if funding_rate > 0.0 else -1.0
+            s4_funding_z = sign_f * min(3.5, 2.0 + (abs(funding_rate) - 0.0003) / 0.0002)
+
         tail_15m = ring_15m.tail(ring_15m.n)
         tail_1h = ring_1h.tail(ring_1h.n)
         conf_cfg = getattr(self.config, "confluence", None)
 
         candidates: list[Candidate] = []
         micro_snap: MicrostructureSnapshot | None = None
+        is_binance_bar = (bar.venue or "").strip().lower() == "binance"
 
         # ---------------- S1: BASIS SNAP (1m OU fit + 1h fallback trigger) ----------------
-        if has_valid_4h_regime and bar.timeframe in ("1m", "1h") and len(tail_1h) >= 20:
+        if has_valid_4h_regime and is_binance_bar and bar.timeframe in ("1m", "1h") and len(tail_1h) >= 20:
             _is_test_s1 = self.config.env == "test" or "pytest" in sys.modules
             coindcx_mid = self._latest_price.get(
                 f"coindcx:{norm_sym}",
@@ -801,13 +817,14 @@ class StrategistService:
                         is_dead_zone=False,
                         confluence_cfg=conf_cfg,
                         risk_cfg=self.config.risk,
+                        dt_s=3600.0,
                     )
                 if c1:
                     _S1_COOLDOWN_TS[_cd_key] = time.time()
                     candidates.append(c1)
 
         # ---------------- S2, S3, S4, S5, S6 (15m primary triggers on canonical Binance stream + 1H/4H MTF context) ----------------
-        if bar.timeframe == "15m" and (bar.venue or "").strip().lower() == "binance":
+        if bar.timeframe == "15m" and is_binance_bar:
             adx_1h = (
                 compute_adx_pure(tail_1h[:, 2].tolist(), tail_1h[:, 3].tolist(), tail_1h[:, 4].tolist(), 14)
                 if len(tail_1h) >= 29
@@ -824,6 +841,7 @@ class StrategistService:
                 taker_buy_vol=getattr(bar, "taker_buy_vol", 0.0) or 0.0,
                 atr15=atr_15_val if atr_15_val > 0 else (bar.close * 0.009),
                 oi_coins=self._latest_oi.get(norm_sym),
+                oi_ts=self._latest_oi_ts.get(norm_sym),
                 now_ts=bar.close_ts or time.time(),
             )
             if has_valid_4h_regime and len(tail_15m) >= 30:
@@ -850,7 +868,7 @@ class StrategistService:
                 c4 = PositioningFadeScanner.evaluate(
                     pair=bar.symbol,
                     current_px=bar.close,
-                    funding_z=funding_z,
+                    funding_z=s4_funding_z,
                     delta_oi_4h_pct=0.0,
                     highs_15m=tail_15m[:, 2],
                     lows_15m=tail_15m[:, 3],
@@ -1245,7 +1263,7 @@ class StrategistService:
             raw_cand.pair,
             entry_mid,
             raw_cand.sl,
-            max_cost_ratio=float(getattr(self.config.risk, "max_cost_ratio", 0.15) or 0.15),
+            max_cost_ratio=float(getattr(self.config.risk, "max_cost_ratio", 0.20) or 0.20),
             rt_cost_bps_map=getattr(self.config.risk, "rt_cost_bps", None),
         )
         if not b0_res.passed:
@@ -1258,7 +1276,7 @@ class StrategistService:
             atr_1h_gate = feat_1h_gate.atr_14 if (feat_1h_gate and feat_1h_gate.atr_14 > 0) else 0.0
             if atr_1h_gate > 0.0 and not check_tp2_feasibility(abs(entry_mid - raw_cand.sl), atr_1h_gate):
                 self.kill_funnel.record(raw_cand.strat, "STRAT_TP2_FEASIBILITY")
-                logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by TP2 Feasibility Gate (3*SL > 2.2*ATR1h)")
+                logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by TP2 Feasibility Gate (3*SL > 3.5*ATR1h)")
                 return
 
         # I14: Carry Tilt & ADL Queue Directional Bias (w=0.04)

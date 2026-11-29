@@ -151,7 +151,7 @@ def get_rt_cost_bps(
 
 @dataclass(frozen=True)
 class B0CostGateResult:
-    """Result of Hard Cost Gate B0: reject if c_R = RT_cost_bps / SL_bps > 0.15."""
+    """Result of Hard Cost Gate B0: reject if c_R = RT_cost_bps / SL_bps > max_cost_ratio."""
 
     passed: bool
     tier: str
@@ -167,10 +167,10 @@ def evaluate_b0_cost_gate(
     entry_px: float,
     sl_px: float,
     *,
-    max_cost_ratio: float = 0.15,
+    max_cost_ratio: float = 0.20,
     rt_cost_bps_map: dict[str, float] | None = None,
 ) -> B0CostGateResult:
-    """Evaluate Hard Cost Gate B0 (c_R = RT_cost_bps / SL_bps <= 0.15)."""
+    """Evaluate Hard Cost Gate B0 (c_R = RT_cost_bps / SL_bps <= 0.20)."""
     tier = resolve_symbol_tier(symbol)
     rt_bps = get_rt_cost_bps(symbol, rt_cost_bps=rt_cost_bps_map)
     if (
@@ -224,9 +224,9 @@ def check_tp2_feasibility(
     sl_dist: float,
     atr_1h: float,
     tp2_r_mult: float = 3.0,
-    max_atr_1h_mult: float = 2.2,
+    max_atr_1h_mult: float = 3.5,
 ) -> bool:
-    """TP2 Feasibility Gate (S3/S6 breakouts): skip if 3.0 * SL_dist > 2.2 * ATR_1h."""
+    """TP2 Feasibility Gate (S3/S6 breakouts): skip if 3.0 * SL_dist > 3.5 * ATR_1h."""
     if not (math.isfinite(sl_dist) and math.isfinite(atr_1h)) or sl_dist <= 0.0 or atr_1h <= 0.0:
         return False
     return (tp2_r_mult * sl_dist) <= (max_atr_1h_mult * atr_1h) + 1e-12

@@ -221,8 +221,8 @@ class S5VWAPScanner:
         if eff_er16 > 0.35 or vwap_drift > 0.45:
             return None
 
-        # Trigger: |z_vwap_{t-1}| >= 2.20 AND reclaim |z_vwap_t| < 2.00 AND A_t >= 1.80 AND d * dr >= 0
-        if abs(prev_z_vwap) < 2.20 or abs(z_vwap_t) >= 2.00 or eff_at < 1.80:
+        # Trigger: |z_vwap_{t-1}| >= 2.20 AND reclaim |z_vwap_t| < 2.00 AND A_t >= 1.20 AND d * dr >= 0
+        if abs(prev_z_vwap) < 2.20 or abs(z_vwap_t) >= 2.00 or eff_at < 1.20:
             return None
 
         d = -1 if prev_z_vwap > 0.0 else 1
@@ -233,28 +233,28 @@ class S5VWAPScanner:
         entry_px = bar.close
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
-        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
         tier_floor_dist = get_tier_sl_floor_dist(pair, entry_px, tier_sl_floor_bps=floor_map)
 
         if d == -1:
             bar_ext_dist = max(0.0, bar.high - entry_px) + (0.35 * eff_atr)
             sl_dist = max(tier_floor_dist, bar_ext_dist)
             sl = entry_px + sl_dist
-            tp1 = vwap + (0.75 * sigma_vwap)
-            tp2 = vwap
+            tp1 = vwap
+            tp2 = vwap - (0.75 * sigma_vwap)
             reward_tp1 = entry_px - tp1
             reward_tp2 = entry_px - tp2
         else:
             bar_ext_dist = max(0.0, entry_px - bar.low) + (0.35 * eff_atr)
             sl_dist = max(tier_floor_dist, bar_ext_dist)
             sl = entry_px - sl_dist
-            tp1 = vwap - (0.75 * sigma_vwap)
-            tp2 = vwap
+            tp1 = vwap
+            tp2 = vwap + (0.75 * sigma_vwap)
             reward_tp1 = tp1 - entry_px
             reward_tp2 = tp2 - entry_px
 
-        # Require TP1 >= 1.5R and TP2 beyond TP1 in trade direction
-        if reward_tp1 < (1.5 * sl_dist) or reward_tp2 <= reward_tp1:
+        # Require TP1 >= 1.0R and TP2 beyond TP1 in trade direction
+        if reward_tp1 < (1.0 * sl_dist) or reward_tp2 <= reward_tp1:
             return None
 
         # Hard Cost Gate B0

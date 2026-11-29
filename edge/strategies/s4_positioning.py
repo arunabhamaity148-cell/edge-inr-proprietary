@@ -217,7 +217,7 @@ class PositioningFadeScanner:
         if not swept:
             return None
 
-        oi_confirm = (not eff_oi_valid) or (eff_doi_15m <= -0.0025) or (eff_doi_15m <= 0.0015 and eff_at >= 2.20)
+        oi_confirm = (not eff_oi_valid) or (eff_doi_15m <= -0.0025) or (eff_doi_15m <= 0.0015 and eff_at >= 1.30)
         if not oi_confirm:
             return None
 
@@ -227,7 +227,7 @@ class PositioningFadeScanner:
 
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
-        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
         tier_floor_dist = get_tier_sl_floor_dist(pair, current_px, tier_sl_floor_bps=floor_map)
         sl_dist = max(tier_floor_dist, abs(wick_extreme - current_px) + (0.25 * atr15))
         sl = current_px - (d * sl_dist)

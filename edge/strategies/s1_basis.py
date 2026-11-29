@@ -223,7 +223,7 @@ class BasisSnapScanner:
 
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
-        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.15) or 0.15)
+        max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
         rt_bps = get_rt_cost_bps(pair, rt_cost_bps=rt_map)
 
         if ou.expected_capture_bps < (1.60 * rt_bps):
@@ -369,6 +369,7 @@ class BasisSnapScanner:
         basis_bps_history: Sequence[float] | None = None,
         risk_cfg: Any = None,
         now_ms: int | None = None,
+        dt_s: float = 60.0,
     ) -> Candidate | None:
         """Evaluate S1 Basis-Snap from 1m log-basis bps or premium history using recursive OU fit."""
         mid = coindcx_mid if coindcx_mid > 0 else (inr_mid or 0.0)
@@ -396,10 +397,11 @@ class BasisSnapScanner:
         if len(b_series) < 12:
             return None
 
+        eff_dt_s = float(dt_s) if (math.isfinite(dt_s) and dt_s > 0.0) else 60.0
         state = RecursiveOUState(hl_bars=120.0)
         for hist_b in b_series:
-            state.update(hist_b, dt_s=60.0)
-        ou = state.update(b_cur, dt_s=60.0)
+            state.update(hist_b, dt_s=eff_dt_s)
+        ou = state.update(b_cur, dt_s=eff_dt_s)
 
         if highs_1h is not None and lows_1h is not None and closes_1h is not None and len(highs_1h) >= 14:
             atr_series = atr(highs_1h, lows_1h, closes_1h, 14)

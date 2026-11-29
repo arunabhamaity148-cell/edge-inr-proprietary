@@ -92,21 +92,23 @@ class RiskLimitsConfig:
     k_1h: float = 1.2
     hurdle_tier_floors_bps: dict[str, float] = field(
         default_factory=lambda: {
-            "BTC": 65.0,
-            "ETH": 75.0,
-            "SOL": 100.0,
-            "XRP": 100.0,
-            "DOGE": 100.0,
-            "LINK": 120.0,
-            "ADA": 120.0,
-            "XAU": 65.0,
+            "BTC": 60.0,
+            "XAU": 25.0,
+            "ETH": 60.0,
             "BNB": 75.0,
-            "LTC": 100.0,
-            "BCH": 100.0,
-            "AVAX": 100.0,
-            "NEAR": 100.0,
-            "UNI": 120.0,
-            "AAVE": 120.0,
+            "SOL": 75.0,
+            "XRP": 75.0,
+            "DOGE": 75.0,
+            "LTC": 75.0,
+            "BCH": 75.0,
+            "AVAX": 75.0,
+            "NEAR": 75.0,
+            "LINK": 85.0,
+            "ADA": 85.0,
+            "UNI": 85.0,
+            "AAVE": 85.0,
+            "T1_ALT": 75.0,
+            "T2_ALT": 85.0,
         }
     )
     hurdle_fallback_pct: float = 0.010  # 100 bps fallback for unknown tier
@@ -127,7 +129,7 @@ class RiskLimitsConfig:
             "T4_GOLD": 4.9,
         }
     )
-    max_cost_ratio: float = 0.15  # Hard Cost Gate B0: reject if RT_cost_bps / SL_bps > 0.15
+    max_cost_ratio: float = 0.20  # Hard Cost Gate B0: reject if RT_cost_bps / SL_bps > 0.20
     max_adv_fraction: float = 0.05  # 5% of 20d median volume (Blueprint §4.1)
     adv_20d_inr: float = 500_000_000.0  # 50 Cr INR (~$5.5M USD) 20d median institutional volume
     default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
