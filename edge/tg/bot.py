@@ -176,19 +176,18 @@ def format_tracker_alert(event: TrackerEvent) -> str:
     st = event.state.upper()
     if st == "TP1_HIT":
         body = (
-            f"🎯 <b>TP1 HIT (+{event.r_multiple:.1f}R)!</b> · <code>+{pnl_pct:+.2f}%</code>\n"
-            f"• <b>Execution:</b> Book <b>50%</b> (tranche 1) of position.\n"
-            f"• <b>Action:</b> Stop Loss moved to Breakeven <code>{entry_px_str}</code>.\n"
+            f"🎯 <b>TP1 HIT (+{event.r_multiple:.1f}R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
+            f"• <b>Execution:</b> Book <b>50%</b> (Order-1 / tranche 1) of position.\n"
+            f"• <b>Action:</b> Move SL of Order-2 (or full position) to Breakeven <code>{entry_px_str}</code>.\n"
             f"• <b>Current Price:</b> <code>{curr_px_str}</code>\n"
             f"• <b>Risk Status:</b> <code>0.00%</code> (Trade is now completely risk-free!)"
         )
     elif st == "TP2_HIT":
         body = (
-            f"🚀 <b>TP2 HIT (+{event.r_multiple:.1f}R)!</b> · <code>+{pnl_pct:+.2f}%</code>\n"
-            f"• <b>Execution:</b> Book <b>30%</b> (tranche 2) of position.\n"
-            f"• <b>Action:</b> Trail Stop Loss to TP1 level <code>{tp1_str}</code>.\n"
+            f"🚀 <b>TP2 HIT (+{event.r_multiple:.1f}R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
+            f"• <b>Execution:</b> Book remaining <b>50%</b> — Position 100% closed.\n"
             f"• <b>Current Price:</b> <code>{curr_px_str}</code>\n"
-            f"• <b>Outcome:</b> Institutional gains secured. Remaining position running."
+            f"• <b>Outcome:</b> Full target captured. Trade completely closed in green."
         )
     elif st in ("BE_HIT", "BREAKEVEN_HIT", "BE_MOVED", "BREAKEVEN_MOVED"):
         msg_lower = (event.message or "").lower()
@@ -321,6 +320,24 @@ class TelegramBridge:
             if is_halt:
                 self.paused = True
                 logger.warning(f"[TG_BRIDGE] Killswitch synced -> PAUSED ({kill.reason}).")
+                actor_l = str(getattr(kill, "actor", "") or "").strip().lower()
+                if self.bot and self.config.telegram.chat_id and (actor_l == "watchdog" or action in ("HALT", "KILL", "")):
+                    safe_reason = html.escape(str(kill.reason or "unknown"))
+                    safe_actor = html.escape(str(getattr(kill, "actor", "system") or "system"))
+                    alert_text = (
+                        f"🚨 <b>WATCHDOG KILLSWITCH ACTIVATED</b>\n"
+                        f"• <b>Actor:</b> <code>{safe_actor}</code>\n"
+                        f"• <b>Reason:</b> <code>{safe_reason}</code>\n"
+                        f"• <b>Status:</b> System halted. Inspect logs and run /resume once safe."
+                    )
+                    try:
+                        await self._send_with_retry(
+                            chat_id=self.config.telegram.chat_id,
+                            text=alert_text,
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except Exception as send_exc:
+                        logger.error(f"[TG_BRIDGE] Failed to send killswitch alert: {send_exc}")
             else:
                 if action and action not in ("RESUME", "UNPAUSE", "START", "NORMAL", "CLEAR"):
                     return
@@ -411,6 +428,7 @@ class TelegramBridge:
                 "📊 <b>Read-Only & Diagnostics:</b>\n"
                 "• <code>/status</code> — View bot health, feeds, positions, and limits\n"
                 "• <code>/why</code> or <code>/diagnose</code> — Diagnose why pairs are blocked or not generating signals\n"
+                "• <code>/funnel [YYYY-MM-DD]</code> — View strategy kill-funnel rejection counts by gate\n"
                 "• <code>/positions</code> — View currently open active positions and live R-multiples\n"
                 "• <code>/pnl</code> — View realized PnL, win rate, and trade performance\n"
                 "• <code>/vetolog</code> or <code>/veto log</code> — View last 10 gate veto & soft reject audit records\n"
@@ -508,6 +526,7 @@ class TelegramBridge:
 
             active_hb = None
             total_hb = len(CANONICAL_PROCESSES)
+            missing_procs: list[str] = []
             if feed_state_raw:
                 try:
                     feed_data = json.loads(feed_state_raw)
@@ -516,20 +535,25 @@ class TelegramBridge:
                             active_hb = int(feed_data["active_heartbeats"])
                         if "total_heartbeats" in feed_data and feed_data["total_heartbeats"] is not None:
                             total_hb = int(feed_data["total_heartbeats"])
+                        raw_missing = feed_data.get("missing_procs")
+                        if isinstance(raw_missing, list):
+                            missing_procs = [str(p) for p in raw_missing]
                 except Exception as exc:
                     _ = exc
 
             if self._agent_heartbeats:
                 now_hb = time.time()
-                local_active = len({
+                local_active_set = {
                     normalize_proc_name(p)
                     for p, t in self._agent_heartbeats.items()
                     if (now_hb - t) < 90.0 and normalize_proc_name(p) in CANONICAL_PROCESSES
-                })
+                }
+                local_active = len(local_active_set)
                 row_ts_ms = int(row["ts"]) if ("ts" in row.keys() and row["ts"] is not None) else 0
                 row_stale = row_ts_ms > 0 and (int(now_hb * 1000) - row_ts_ms) > 90_000
                 if active_hb is None or row_stale or local_active > active_hb:
                     active_hb = local_active
+                    missing_procs = sorted(CANONICAL_PROCESSES - local_active_set)
 
             # P1-49: Never synthesize active_hb from RAM! Report UNKNOWN if absent.
             if active_hb is None:
@@ -538,6 +562,8 @@ class TelegramBridge:
                 hb_report = f"ALL OK ({active_hb}/{total_hb})"
             else:
                 hb_report = f"{active_hb}/{total_hb} ACTIVE"
+                if missing_procs:
+                    hb_report += f" | Missing: {', '.join(missing_procs)}"
 
             vps_a_ram_str = f"{vps_a_ram}MB / 1000MB" if vps_a_ram > 0 else "UNKNOWN"
             vps_b_ram_str = f"{vps_b_ram}MB / 1000MB" if vps_b_ram > 0 else "UNKNOWN"
@@ -564,7 +590,7 @@ class TelegramBridge:
         @self.dp.message(Command("positions"))
         async def cmd_positions(message: Message):
             if not self._is_authorized(message):
-                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
                 return
 
             active_positions: list[dict[str, Any]] = []
@@ -1030,7 +1056,7 @@ class TelegramBridge:
                         logger.warning(f"[TG_BRIDGE] Failed to publish fill/ack event: {bus_err}")
 
                 quote_curr = "INR" if "INR" in pair else "USDT"
-                await message.reply(f"✅ Fill recorded at `{_fmt_px(px)}` {quote_curr} (qty `{fill_qty:.6g}`). Journal updated.", parse_mode=ParseMode.MARKDOWN)
+                await message.reply(f"✅ Fill recorded at <code>{_fmt_px(px)}</code> {quote_curr} (qty <code>{fill_qty:.6g}</code>). Journal updated.", parse_mode=ParseMode.HTML)
             except ValueError:
                 await message.reply("⚠️ Invalid price format. Example: <code>/fill 5198000</code>", parse_mode=ParseMode.HTML)
 
@@ -1079,7 +1105,7 @@ class TelegramBridge:
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Failed to publish sl ack: {bus_err}")
 
-                await message.reply(f"🛑 Stop-Loss hit recorded at <code>{px:,.2f} USDT</code>. Position closed.", parse_mode=ParseMode.HTML)
+                await message.reply(f"🛑 Stop-Loss hit recorded at <code>{_fmt_px(px)} USDT</code>. Position closed.", parse_mode=ParseMode.HTML)
             except ValueError:
                 await message.reply("⚠️ Invalid price format. Example: <code>/sl 5052000</code>", parse_mode=ParseMode.HTML)
 
@@ -1142,7 +1168,7 @@ class TelegramBridge:
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Failed to publish tp ack: {bus_err}")
 
-                await message.reply(f"🎯 Take-Profit TP{target_num} hit recorded at <code>{px:,.2f} USDT</code>.", parse_mode=ParseMode.HTML)
+                await message.reply(f"🎯 Take-Profit TP{target_num} hit recorded at <code>{_fmt_px(px)} USDT</code>.", parse_mode=ParseMode.HTML)
             except ValueError:
                 await message.reply("⚠️ Invalid price format. Example: <code>/tp 1 5447000</code>", parse_mode=ParseMode.HTML)
 
@@ -1328,11 +1354,12 @@ class TelegramBridge:
             now_s = time.time()
             now_ms = int(now_s * 1000)
 
-            # 1. Global active veto engine state checks
+            # 1. Global active veto engine state checks & asset-scoped news blocks
             global_block = None
             if self.paused:
                 global_block = "[HARD_VETO] System Paused / Killswitch Active."
 
+            active_news_blocks: dict[str, str] = {}
             news_guard_enabled = getattr(self.config.veto, "news_guard_enabled", True)
             if news_guard_enabled and Path(db_file).exists():
                 try:
@@ -1341,15 +1368,16 @@ class TelegramBridge:
                         async with conn_news.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='news_events'") as cur:
                             if await cur.fetchone():
                                 async with conn_news.execute(
-                                    "SELECT id, ts, impact, ttl_min FROM news_events "
+                                    "SELECT id, ts, impact, ttl_min, asset FROM news_events "
                                     "WHERE impact IN ('macro_blackout', 'structural_adverse') "
-                                    "ORDER BY ts DESC LIMIT 1"
+                                    "ORDER BY ts DESC LIMIT 20"
                                 ) as ncur:
-                                    nrow = await ncur.fetchone()
-                                    if nrow:
+                                    for nrow in await ncur.fetchall():
                                         ttl_min = nrow["ttl_min"] or 20
                                         if now_ms < (nrow["ts"] + ttl_min * 60 * 1000):
-                                            global_block = f"[HARD_VETO] Macro Blackout Active ({nrow['impact']})."
+                                            n_asset = str(nrow["asset"] or "GLOBAL").upper().strip()
+                                            if n_asset not in active_news_blocks:
+                                                active_news_blocks[n_asset] = f"[HARD_VETO] Macro Blackout Active ({nrow['impact']})."
                 except Exception as e:
                     logger.debug(f"[TG_BRIDGE] news_events check error: {e}")
 
@@ -1402,7 +1430,7 @@ class TelegramBridge:
             for sym in configured_symbols:
                 target_pairs.append((
                     sym,
-                    f"{sym}/INR",
+                    f"{sym}/USDT",
                     [
                         f"{sym}INR", f"{sym}/INR", f"{sym}_USDT", f"{sym}USDT",
                         f"{sym}/USDT", f"B-{sym}", f"B-{sym}_USDT", sym
@@ -1490,10 +1518,11 @@ class TelegramBridge:
                         elif "due to " in detail:
                             missing_str = detail.split("due to ")[-1].strip()
 
-                        if missing_str and missing_str != "Score below 0.75 threshold":
+                        req_score = float(getattr(self.config.veto, "min_confidence_half_size", 0.70) or 0.70)
+                        if missing_str and missing_str not in ("Score below 0.75 threshold", "Score below threshold"):
                             clean_missing = missing_str.replace("Wide Spread", "Spread")
                             clean_missing = re.sub(r'\s*\(-[0-9\.]+\)', '', clean_missing)
-                            reason = f"[LOW_SCORE_REJECT] Score: {score_str} (Required: 0.75). Missing: {clean_missing}. {status_badge}"
+                            reason = f"[LOW_SCORE_REJECT] Score: {score_str} (Required: {req_score:.2f}). Missing: {clean_missing}. {status_badge}"
                         else:
                             reason = f"[LOW_SCORE_REJECT] Score: {score_str}. {status_badge}"
 
@@ -1502,7 +1531,9 @@ class TelegramBridge:
                     elif "MACRO" in rule_id:
                         reason = f"[HARD_VETO] Macro Blackout Active. {status_badge}"
                     elif "DEAD_ZONE" in rule_id:
-                        reason = f"[HARD_VETO] Venue dead-zone active (23:00 - 04:00 IST). {status_badge}"
+                        dz_s = str(getattr(self.config.veto, "dead_zone_start_ist", "02:30") or "02:30")
+                        dz_e = str(getattr(self.config.veto, "dead_zone_end_ist", "06:30") or "06:30")
+                        reason = f"[HARD_VETO] Venue dead-zone active ({dz_s} - {dz_e} IST). {status_badge}"
                     elif "KILLSWITCH" in rule_id or "LOSS_LIMIT" in rule_id:
                         reason = f"[HARD_VETO] Circuit Loss Limit or Killswitch Active. {status_badge}"
                     else:
@@ -1513,10 +1544,55 @@ class TelegramBridge:
                     lines.append(f"• {label}: NO SIGNAL. Reason: {reason}")
                 elif global_block:
                     lines.append(f"• {label}: NO SIGNAL. Reason: {global_block}")
+                elif (
+                    sym in active_news_blocks
+                    or "ALL" in active_news_blocks
+                    or "GLOBAL" in active_news_blocks
+                ):
+                    scoped_block = (
+                        active_news_blocks.get(sym)
+                        or active_news_blocks.get("ALL")
+                        or active_news_blocks.get("GLOBAL")
+                    )
+                    lines.append(f"• {label}: NO SIGNAL. Reason: {scoped_block}")
                 else:
                     lines.append(f"• {label}: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)")
 
             await message.reply("\n".join(lines))
+
+        @self.dp.message(Command("funnel"))
+        async def cmd_funnel(message: Message, command: CommandObject | None = None):
+            if not self._is_authorized(message):
+                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
+                return
+            target_date = time.strftime("%Y-%m-%d", time.gmtime())
+            if command and command.args:
+                arg_d = command.args.strip().split()[0]
+                if re.match(r"^\d{4}-\d{2}-\d{2}$", arg_d):
+                    target_date = arg_d
+            try:
+                rows = await self.db.get_kill_funnel(date_utc=target_date)
+            except Exception as exc:
+                logger.warning(f"[TG_BRIDGE] /funnel query error: {exc}")
+                rows = []
+            if not rows:
+                await message.reply(
+                    f"📊 <b>KILL FUNNEL ({html.escape(target_date)})</b>\nNo rejection telemetry recorded yet.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            grouped: dict[str, list[tuple[str, int]]] = {}
+            for r in rows:
+                s_name = str(r.get("strategy", "UNKNOWN"))
+                stage = str(r.get("gate_or_stage", "UNKNOWN"))
+                cnt = int(r.get("count", 0) or 0)
+                grouped.setdefault(s_name, []).append((stage, cnt))
+            lines = [f"📊 <b>KILL FUNNEL ({html.escape(target_date)} UTC)</b>", "━━━━━━━━━━━━━━━━━━━━━"]
+            for strat_k in sorted(grouped.keys()):
+                top_stages = sorted(grouped[strat_k], key=lambda x: x[1], reverse=True)[:5]
+                stage_str = " | ".join(f"{html.escape(st)}: <code>{cnt}</code>" for st, cnt in top_stages)
+                lines.append(f"• <b>{html.escape(strat_k)}</b>: {stage_str}")
+            await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
 
         @self.dp.callback_query()
         async def handle_callback_query(call: CallbackQuery):
@@ -1531,14 +1607,41 @@ class TelegramBridge:
             if data.startswith("act:fill:"):
                 parts = data.split(":")
                 sig_id = parts[2] if len(parts) > 2 else (self._last_signal_id or "UNKNOWN")
-                px = parts[3] if len(parts) > 3 else "0"
+                px = parts[3] if len(parts) > 3 else ""
                 try:
-                    px_f = float(px.replace(",", ""))
+                    px_f = float(px.replace(",", "")) if px else 0.0
                 except ValueError:
                     px_f = 0.0
+                if (not math.isfinite(px_f) or px_f <= 0.0) and len(parts) <= 3:
+                    try:
+                        sig_row_fb = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
+                        if isinstance(sig_row_fb, dict):
+                            ep_fb = float(sig_row_fb.get("entry_price") or 0.0)
+                            if ep_fb > 0.0:
+                                px_f = ep_fb
+                            else:
+                                elo_fb = float(sig_row_fb.get("entry_lo") or 0.0)
+                                ehi_fb = float(sig_row_fb.get("entry_hi") or 0.0)
+                                if elo_fb > 0.0 and ehi_fb > 0.0:
+                                    px_f = (elo_fb + ehi_fb) / 2.0
+                    except Exception as fb_exc:
+                        logger.debug(f"[TG_BRIDGE] Button fill DB fallback error: {fb_exc}")
                 if not math.isfinite(px_f) or px_f <= 0.0:
                     await call.answer("⚠️ Invalid fill price.", show_alert=True)
                     return
+
+                try:
+                    sig_chk = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
+                    if isinstance(sig_chk, dict):
+                        chk_state = str(sig_chk.get("state") or "").upper()
+                        chk_ts = int(sig_chk.get("ts_utc") or sig_chk.get("created_at") or 0)
+                        chk_ttl = int(sig_chk.get("ttl_s") or 0)
+                        chk_age_s = ((now_ms - chk_ts) / 1000.0) if chk_ts > 0 else 0.0
+                        if chk_state == "STALE" or (chk_ts > 0 and chk_ttl > 0 and chk_age_s > chk_ttl):
+                            await call.answer("⏱️ Signal expired (TTL exceeded). Do not chase.", show_alert=True)
+                            return
+                except Exception as chk_exc:
+                    logger.debug(f"[TG_BRIDGE] Button fill TTL check notice: {chk_exc}")
 
                 fill_qty, _sig_exists = await _resolve_sig_qty(sig_id, px_f)
                 direction, pair, venue = await _resolve_sig_info(sig_id)

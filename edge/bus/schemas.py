@@ -222,6 +222,7 @@ class Candidate(msgspec.Struct, frozen=True):
     max_chase_px: float = 0.0  # Hard max-chase ceiling price
     rvol_tod: float = 0.0  # v1.1 UTC quarter-hour Time-of-Day RVOL
     bar_dr: float = 0.0  # v1.1 kline normalized bar delta ratio in [-1, +1]
+    regime_state: str = ""  # v1.1.2 4H macro regime snapshot e.g. 'TREND_UP/VOL_MED'
 
 
 class VetoDecision(msgspec.Struct, frozen=True):

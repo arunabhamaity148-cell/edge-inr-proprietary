@@ -129,6 +129,14 @@ class RiskLimitsConfig:
             "T4_GOLD": 4.9,
         }
     )
+    tier_ev_hurdle_bps: dict[str, float] = field(
+        default_factory=lambda: {
+            "T1": 12.0,
+            "T2": 15.0,
+            "T3": 15.0,
+            "T4_GOLD": 6.5,
+        }
+    )
     max_cost_ratio: float = 0.20  # Hard Cost Gate B0: reject if RT_cost_bps / SL_bps > 0.20
     max_adv_fraction: float = 0.05  # 5% of 20d median volume (Blueprint §4.1)
     adv_20d_inr: float = 500_000_000.0  # 50 Cr INR (~$5.5M USD) 20d median institutional volume
@@ -189,6 +197,8 @@ class TelegramConfig:
     chat_id: str = ""
     admin_chat_ids: list[str] = field(default_factory=list)
     post_close_delay_sec: int = 15
+    manual_margin_inr: int = 2000
+    manual_leverage: int = 10
 
 
 @dataclass(frozen=True)
@@ -393,6 +403,9 @@ def validate_config(config: EdgeConfig) -> None:
     for tier_k, rt_v in risk.rt_cost_bps.items():
         if rt_v < 0.0:
             raise ConfigValidationError(f"rt_cost_bps[{tier_k}] ({rt_v}) must be >= 0")
+    for tier_k, ev_h in risk.tier_ev_hurdle_bps.items():
+        if ev_h <= 0.0:
+            raise ConfigValidationError(f"tier_ev_hurdle_bps[{tier_k}] ({ev_h}) must be > 0")
 
     # Veto validation
     veto = config.veto

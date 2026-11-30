@@ -59,6 +59,9 @@ from edge.execution.cost_model import (
     check_tp2_feasibility,
     compute_hybrid_atr_hurdle,
     evaluate_b0_cost_gate,
+    get_rt_cost_bps,
+    get_tier_ev_hurdle_bps,
+    resolve_symbol_tier,
 )
 from edge.features.indicators import atr, ema, realized_volatility, robust_zscore, rsi, rvol
 from edge.features.main import _format_indicator_precision
@@ -148,6 +151,7 @@ class StrategistService:
 
         # Real-time state caches
         self._latest_price: dict[str, float] = {}
+        self._latest_price_ts: dict[str, float] = {}
         self._prev_price: dict[str, float] = {}
         # Keyed by (venue, norm_sym, timeframe) -> (ts, FeatureEvent) with TTL expiry (P1-14, P1-15)
         self._latest_features: dict[tuple[str, str, str], tuple[float, FeatureEvent]] = {}
@@ -160,8 +164,8 @@ class StrategistService:
         self._last_mark_sample_ts: dict[str, float] = {}
         self._latest_oi: dict[str, float] = {}
         self._latest_oi_ts: dict[str, float] = {}
-        self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm_sym -> list of (ts, oi)
-        self._elr_history: dict[str, list[float]] = {}
+        self._oi_history: dict[str, deque[tuple[float, float]]] = {}  # norm_sym -> bounded deque of (ts, oi)
+        self._elr_history: dict[str, deque[float]] = {}
         self._premium_history: dict[str, Ring] = {}
         self.paused: bool = False
         self.size_override_multiplier: float = 1.0
@@ -352,9 +356,12 @@ class StrategistService:
             venue_key = f"{tick.venue}:{norm}"
             self._prev_price[venue_key] = self._latest_price.get(venue_key, tick.price)
             self._prev_price[norm] = self._latest_price.get(norm, tick.price)
+            now = time.time()
             self._latest_price[venue_key] = tick.price
             self._latest_price[norm] = tick.price
-            self._last_event_ts = time.time()
+            self._latest_price_ts[venue_key] = now
+            self._latest_price_ts[norm] = now
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[STRATEGIST] Tick decode error: {e}")
 
@@ -364,12 +371,10 @@ class StrategistService:
             norm = _norm_sym(oi.symbol)
             self._latest_oi[norm] = oi.open_interest
             if norm not in self._oi_history:
-                self._oi_history[norm] = []
+                self._oi_history[norm] = deque(maxlen=300)
             now_ms = float(oi.ts) if getattr(oi, "ts", 0) > 0 else (time.time() * 1000)
             self._latest_oi_ts[norm] = now_ms
             self._oi_history[norm].append((now_ms, oi.open_interest))
-            if len(self._oi_history[norm]) > 300:
-                self._oi_history[norm] = self._oi_history[norm][-300:]
             self.micro_tracker.record_oi(norm, now_ms, oi.open_interest)
             self._last_event_ts = time.time()
         except Exception as e:
@@ -394,7 +399,7 @@ class StrategistService:
             self._latest_funding[norm] = fund.funding_rate
             now = time.time()
             if norm not in self._funding_history:
-                self._funding_history[norm] = deque(maxlen=500)
+                self._funding_history[norm] = deque(maxlen=1440)
             last_sample = self._last_funding_sample_ts.get(norm, 0.0)
             # Sample once per minute into bounded deque (P1-1)
             if (now - last_sample >= 60.0) or len(self._funding_history[norm]) == 0:
@@ -422,13 +427,15 @@ class StrategistService:
             logger.debug(f"[STRATEGIST] Mark decode error: {e}")
 
     async def _poll_usdt_inr_loop(self) -> None:
-        """Poll CoinDCX public ticker for USDTINR once per minute with safe fallback (P1-13)."""
+        """Poll CoinDCX public ticker for USDTINR once per minute with persistent session reuse (P1-13)."""
         import aiohttp
 
         url = "https://api.coindcx.com/exchange/ticker"
-        while True:
-            try:
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.0)) as session:
+        connector = aiohttp.TCPConnector(limit=10)
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.0), connector=connector)
+        try:
+            while True:
+                try:
                     async with session.get(url) as resp:
                         if resp.status == 200:
                             tickers = await resp.json()
@@ -447,9 +454,14 @@ class StrategistService:
                                             self._latest_price["coindcx:usdtinr"] = last_px
                                             self._latest_price["coindcx:usdt_inr"] = last_px
                                             break
-            except Exception as e:
-                logger.debug(f"[STRATEGIST] USDTINR FX polling exception (using fallback): {e}")
-            await asyncio.sleep(60.0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.debug(f"[STRATEGIST] USDTINR FX polling exception (using fallback): {e}")
+                await asyncio.sleep(60.0)
+        finally:
+            if not session.closed:
+                await session.close()
 
     def _warmup_intraday_scanners(self, bar: Bar, norm_sym: str) -> None:
         """Silently warm up S5 (VWAP) & S6 (ORB) stateful accumulators on historical 15m bars."""
@@ -728,19 +740,19 @@ class StrategistService:
         funding_hist_list = list(self._funding_history.get(norm_sym, []))
         if len(funding_hist_list) >= 5:
             funding_z = EWMAStandardizer.zscore_latest(
-                funding_hist_list[-90:],
+                funding_hist_list[-1440:],
                 funding_rate,
-                window=90,
+                window=1440,
                 sigma_min=1e-5,
             )
         else:
             funding_z = 0.0
 
-        # Persistent extreme funding trigger (>= 0.03%/8h) so 90m EWMA doesn't wash out multi-hour crowding
+        # Persistent extreme funding trigger (>= 0.025%/8h) so 24h EWMA doesn't wash out sustained crowding
         s4_funding_z = funding_z
-        if math.isfinite(funding_rate) and abs(funding_rate) >= 0.0003 and abs(s4_funding_z) < 2.0:
+        if math.isfinite(funding_rate) and abs(funding_rate) >= 0.00025 and abs(s4_funding_z) < 1.85:
             sign_f = 1.0 if funding_rate > 0.0 else -1.0
-            s4_funding_z = sign_f * min(3.5, 2.0 + (abs(funding_rate) - 0.0003) / 0.0002)
+            s4_funding_z = sign_f * min(3.5, 2.0 + (abs(funding_rate) - 0.00025) / 0.0002)
 
         tail_15m = ring_15m.tail(ring_15m.n)
         tail_1h = ring_1h.tail(ring_1h.n)
@@ -764,8 +776,11 @@ class StrategistService:
             usdt_inr_mid = self._latest_price.get("coindcx:usdtinr", self._latest_price.get("usdtinr"))
 
             _cd_key = (id(self), norm_sym)
-            _in_s1_cd = (time.time() - _S1_COOLDOWN_TS.get(_cd_key, 0.0)) < _S1_COOLDOWN_S
-            skip_s1 = (coindcx_mid <= 0.0 or binance_mid <= 0.0 or _in_s1_cd)
+            _now_s1 = time.time()
+            _in_s1_cd = (_now_s1 - _S1_COOLDOWN_TS.get(_cd_key, 0.0)) < _S1_COOLDOWN_S
+            _cdx_ts = self._latest_price_ts.get(f"coindcx:{norm_sym}", 0.0)
+            _cdx_stale = (_cdx_ts > 0.0 and (_now_s1 - _cdx_ts) > 30.0) or (not _is_test_s1 and _cdx_ts <= 0.0)
+            skip_s1 = (coindcx_mid <= 0.0 or binance_mid <= 0.0 or _in_s1_cd or _cdx_stale)
             is_inr_quote = coindcx_mid > binance_mid * 5.0
             if is_inr_quote:
                 if not usdt_inr_mid:
@@ -925,15 +940,17 @@ class StrategistService:
                 bar.symbol.upper().replace("/", "").replace(":", "_").replace("-", "_"),
                 venue=bar.venue,
             ).atr_15
-            if eff_atr_15 > 0:
+            if has_valid_4h_regime and eff_atr_15 > 0:
                 c6 = self.s6_scanner.on_bar_15m(
                     pair=bar.symbol,
                     bar=bar,
                     atr_15=eff_atr_15,
-                    slope_4h=slope_4h if has_valid_4h_regime else float("nan"),
+                    slope_4h=slope_4h,
                     risk_cfg=self.config.risk,
                     micro_snapshot=micro_snap,
                     atr_1h=atr_1h_val,
+                    adx_1h=adx_1h,
+                    regime_4h=regime,
                 )
                 if c6:
                     candidates.append(c6)
@@ -943,6 +960,7 @@ class StrategistService:
                 raw_cand = msgspec.structs.replace(raw_cand, venue=bar.venue)
             if micro_snap is not None and raw_cand.strat != "S1-BASIS":
                 raw_cand = msgspec.structs.replace(raw_cand, rvol_tod=micro_snap.rvol_tod, bar_dr=micro_snap.dr)
+            raw_cand = msgspec.structs.replace(raw_cand, regime_state=f"{regime.trend}/{regime.vol}")
             await self._process_and_publish_candidate(raw_cand, bar, norm_sym, tail_15m, tail_1h)
 
     def calculate_risk_and_notional(
@@ -1196,10 +1214,8 @@ class StrategistService:
         # I9: Fragility Index Scaler (w=0.05, P2-16)
         elr = (cur_oi * mark_price) / max(1.0, adv_notional)
         if norm_sym not in self._elr_history:
-            self._elr_history[norm_sym] = []
+            self._elr_history[norm_sym] = deque(maxlen=200)
         self._elr_history[norm_sym].append(elr)
-        if len(self._elr_history[norm_sym]) > 200:
-            self._elr_history[norm_sym].pop(0)
         elr_hist = np.array(self._elr_history[norm_sym], dtype=np.float64)
         elr_z = robust_zscore(elr, elr_hist) if len(elr_hist) >= 5 else 0.0
 
@@ -1403,6 +1419,16 @@ class StrategistService:
 
         eff_funding = funding_rate_val if funding_rate_val is not None else 0.0001
         funding_interval_h = InstrumentRegistry.get_funding_interval_h(norm_sym, venue=raw_cand.venue)
+        tier_id = resolve_symbol_tier(raw_cand.pair)
+        tier_ev_hurdle = get_tier_ev_hurdle_bps(
+            raw_cand.pair,
+            tier_ev_hurdle_bps=getattr(self.config.risk, "tier_ev_hurdle_bps", None),
+        )
+        rt_override = (
+            get_rt_cost_bps(raw_cand.pair, rt_cost_bps=getattr(self.config.risk, "rt_cost_bps", None))
+            if tier_id == "T4_GOLD"
+            else None
+        )
         ev_eval = self.cost_modeler.evaluate_futures_ev(
             side=raw_cand.dir,
             entry_price=entry_mid,
@@ -1414,11 +1440,13 @@ class StrategistService:
             funding_interval_h=funding_interval_h,
             spread_bps=2.0,
             notional_usd=final_notional / usdt_rate,
+            rt_cost_bps_override=rt_override,
+            hurdle_bps_override=tier_ev_hurdle,
         )
 
         eff_ev = round(ev_eval.ev_net_bps, 2)
         eff_hurdle = round(ev_eval.hurdle_bps, 2)
-        min_hurdle_floor = 15.0 if raw_cand.is_futures else 150.0
+        min_hurdle_floor = tier_ev_hurdle if raw_cand.is_futures else 150.0
 
         if not ev_eval.approved or eff_ev < eff_hurdle or eff_ev < min_hurdle_floor or eff_ev <= 0.0:
             self.kill_funnel.record(raw_cand.strat, "STRAT_EV_HURDLE")
@@ -1480,6 +1508,7 @@ class StrategistService:
             ),
             rvol_tod=float(getattr(raw_cand, "rvol_tod", 0.0) or 0.0),
             bar_dr=float(getattr(raw_cand, "bar_dr", 0.0) or 0.0),
+            regime_state=str(getattr(raw_cand, "regime_state", "") or ""),
         )
         assert cand.quote_currency in ("USDT", "INR", "USD"), f"Invalid quote_currency {cand.quote_currency}"
 

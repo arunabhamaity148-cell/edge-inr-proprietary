@@ -43,7 +43,7 @@ async def main() -> None:
         emit_kill_cb=emit_kill,
         bus=bus,
         db=db,
-        telemetry_interval_s=5.0,
+        telemetry_interval_s=30.0,
         memory_breaker=breaker,
     )
     await watchdog.init()

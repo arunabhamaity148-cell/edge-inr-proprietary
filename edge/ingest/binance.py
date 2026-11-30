@@ -449,28 +449,33 @@ class BinanceFeed:
                 current_backoff = min(backoff_max, current_backoff * backoff_factor)
 
     async def _poll_open_interest_loop(self) -> None:
-        """Poll Binance Futures REST open interest (/fapi/v1/openInterest) every 60s."""
+        """Poll Binance Futures REST open interest (/fapi/v1/openInterest) every 60s with persistent session."""
         import aiohttp
-        while self._running:
-            now_ms = int(time.time() * 1000)
-            if self.mock_mode:
-                for sym in self.symbols:
-                    if self.on_oi_cb:
-                        raw_sym = sym.upper()
-                        mark_px = self._latest_mark_price.get(raw_sym, 65000.0)
-                        evt = OpenInterestEvent(
-                            venue="binance",
-                            symbol=raw_sym,
-                            open_interest=85000.0,
-                            open_interest_value=85000.0 * mark_px,
-                            ts=now_ms,
-                        )
-                        await self.on_oi_cb(evt)
-                await asyncio.sleep(60.0)
-                continue
 
-            try:
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0)) as session:
+        session: aiohttp.ClientSession | None = None
+        try:
+            while self._running:
+                now_ms = int(time.time() * 1000)
+                if self.mock_mode:
+                    for sym in self.symbols:
+                        if self.on_oi_cb:
+                            raw_sym = sym.upper()
+                            mark_px = self._latest_mark_price.get(raw_sym, 65000.0)
+                            evt = OpenInterestEvent(
+                                venue="binance",
+                                symbol=raw_sym,
+                                open_interest=85000.0,
+                                open_interest_value=85000.0 * mark_px,
+                                ts=now_ms,
+                            )
+                            await self.on_oi_cb(evt)
+                    await asyncio.sleep(60.0)
+                    continue
+
+                try:
+                    if session is None or session.closed:
+                        connector = aiohttp.TCPConnector(limit=10)
+                        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0), connector=connector)
                     for sym in self.symbols:
                         if not self._running:
                             break
@@ -519,13 +524,18 @@ class BinanceFeed:
                                 f"oi_err_{raw_sym}",
                                 f"[BINANCE_OI] Query error for {raw_sym}: {e}",
                             )
-            except Exception as loop_e:
-                self._log_rate_limited_warning(
-                    "oi_session_err",
-                    f"[BINANCE_OI] Session error: {loop_e}",
-                )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as loop_e:
+                    self._log_rate_limited_warning(
+                        "oi_session_err",
+                        f"[BINANCE_OI] Session error: {loop_e}",
+                    )
 
-            await asyncio.sleep(60.0)
+                await asyncio.sleep(60.0)
+        finally:
+            if session is not None and not session.closed:
+                await session.close()
 
     async def run(self) -> None:
         """Main connection runner running market and public streams in parallel with supervised exception isolation."""

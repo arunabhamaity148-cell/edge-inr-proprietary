@@ -44,6 +44,7 @@ from typing import Any
 
 from edge.bus.schemas import Candidate, VetoDecision
 from edge.config import EdgeConfig
+from edge.execution.cost_model import get_tier_ev_hurdle_bps
 from edge.scoring.calibration import CompositeScorer
 from edge.veto.risk_caps import evaluate_signed_g17, extract_base_symbol
 
@@ -466,9 +467,14 @@ class VetoEngine:
             penalties["G02_FUNDING_FLIP_RISK"] = 0.25
             reasons.append("G02_FUNDING_FLIP_RISK")
 
-        # G03: EV Hurdle (Institutional: >= 15.0 bps futures / >= 150.0 bps spot)
-        eff_hurdle = candidate.hurdle if candidate.hurdle > 0 else ctx.min_ev_hurdle_bps
-        hurdle_floor = 15.0 if candidate.is_futures else 150.0
+        # G03: Asset-Tier-Specific EV Hurdle (T1=12, T2/T3=15, T4_GOLD=6.5 futures / 150 spot)
+        tier_ev_map = getattr(getattr(self.config, "risk", None), "tier_ev_hurdle_bps", None)
+        hurdle_floor = (
+            get_tier_ev_hurdle_bps(candidate.pair, tier_ev_hurdle_bps=tier_ev_map)
+            if candidate.is_futures
+            else 150.0
+        )
+        eff_hurdle = candidate.hurdle if candidate.hurdle > 0 else hurdle_floor
         eff_hurdle = max(hurdle_floor, eff_hurdle)
         eff_ev = candidate.ev_net if candidate.ev_net > 0 else (ctx.ev_net_bps if ctx.ev_net_bps is not None else 0.0)
 

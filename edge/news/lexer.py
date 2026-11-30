@@ -44,10 +44,16 @@ CRITICAL_ADVERSE_REGEX: Final[re.Pattern] = re.compile(
     r"\b(hack|hacked|exploit|exploited|bridge hack|bridge exploit|bridge drain|drain|drained|depeg|de-peg|"
     r"freeze|frozen|insolvent|insolvency|bankrupt|bankruptcy|delist|delisted|"
     r"sec charges|sec sues|sanction|ofac|rug|rugpull|withdrawal paused|paused withdrawals|"
-    r"investigation|arrested|subpoena|breach)\b|"
+    r"investigation|arrested|subpoena|(?:security|data|wallet|protocol|smart\s+contract)\s+breach)\b|"
     rf"\b{HALT_CONTEXT_PATTERN}\b|"
     rf"\b{LAWSUIT_CONTEXT_PATTERN}\b|"
     rf"\b{LIQUIDATION_CONTEXT_PATTERN}\b",
+    re.IGNORECASE,
+)
+
+RECOVERY_OR_HISTORICAL_REGEX: Final[re.Pattern] = re.compile(
+    r"\b(?:restored|recovered|reimbursed|patched|averted|dropped|dismissed|acquitted|"
+    r"anniversary|years?\s+ago|202[0-4]\s+(?:hack|exploit|collapse))\b",
     re.IGNORECASE,
 )
 
@@ -138,8 +144,17 @@ class NewsLexer:
                 detected_asset = asset
                 break
 
-        # Check critical structural adverse events
+        # Check critical structural adverse events (filter recovery/historical false positives)
         if CRITICAL_ADVERSE_REGEX.search(text):
+            if RECOVERY_OR_HISTORICAL_REGEX.search(text):
+                imp_noise: ImpactType = "noise"
+                return SentimentResult(
+                    impact=imp_noise,
+                    polarity=0.0,
+                    asset=detected_asset,
+                    is_structural_adverse=False,
+                    scope=classify_news_scope(text, detected_asset, imp_noise),
+                )
             imp: ImpactType = "structural_adverse"
             return SentimentResult(
                 impact=imp,

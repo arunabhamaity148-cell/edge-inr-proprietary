@@ -93,7 +93,7 @@ class Watchdog:
     HEARTBEAT_INTERVAL_S: float = 30.0  # Canonical agent heartbeat emission period
     MAX_MISSED_HEARTBEATS: int = 3      # Killswitch triggered after 3 missed beats
     HEARTBEAT_TIMEOUT_S: float = HEARTBEAT_INTERVAL_S * MAX_MISSED_HEARTBEATS  # 90.0s
-    MEMORY_CRITICAL_KB = 800 * 1024  # 800 MB RSS ceiling
+    MEMORY_CRITICAL_KB = 300 * 1024  # 300 MB single-process RSS ceiling (1 GB RAM VPS)
 
     CRITICAL_PROCESSES = [
         "P1:ingest.binance",
@@ -109,7 +109,7 @@ class Watchdog:
         check_interval_s: float = 10.0,
         bus: Any | None = None,
         db: Any | None = None,
-        telemetry_interval_s: float = 5.0,
+        telemetry_interval_s: float = 30.0,
         memory_breaker: Any | None = None,
     ):
         self.emit_kill_cb = emit_kill_cb
@@ -131,6 +131,7 @@ class Watchdog:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._last_tick_sample_time: float = time.time()
         self._last_re_alert_ts: float = 0.0
+        self._last_cleanup_ts: float = 0.0
 
     def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
         self._bg_tasks.discard(task)
@@ -217,7 +218,7 @@ class Watchdog:
         if beat.rss_kb > self.MEMORY_CRITICAL_KB and not self._kill_active:
             logger.critical(
                 f"[WATCHDOG_OOM] Process {beat.proc} RSS ({beat.rss_kb} KB) "
-                f"breached 800 MB ceiling. Activating killswitch."
+                f"breached {self.MEMORY_CRITICAL_KB // 1024} MB ceiling. Activating killswitch."
             )
             t2 = asyncio.create_task(self._trigger_kill(f"OOM_BREACH_{beat.proc}_{beat.rss_kb}KB"))
             self._bg_tasks.add(t2)
@@ -227,8 +228,10 @@ class Watchdog:
         """Sample real system metrics: Process RSS, NATS latency, and tick rate, persisting to SQLite."""
         now = time.time()
 
-        # 1. Process RSS (Measure local VPS B Watchdog RSS and active VPS A processes)
+        # 1. Process RSS (Measure local VPS B processes and active VPS A processes)
         local_rss_kb = get_process_rss_kb()
+        self._last_heartbeat["P9:watchdog"] = now
+        self._proc_rss["P9:watchdog"] = local_rss_kb
         # Avoid double-counting edge-ingest RSS when P1:ingest.binance and P2:ingest.coindcx share a process
         active_ingest_rss = [
             self._proc_rss[p]
@@ -246,6 +249,13 @@ class Watchdog:
         active_vps_a_rss.extend(active_other_rss)
         # P1-50: Do NOT report local watchdog RSS as VPS-A RSS when no A heartbeats exist!
         vps_a_rss_kb = sum(active_vps_a_rss) if active_vps_a_rss else None
+
+        active_vps_b_rss = [
+            self._proc_rss[p]
+            for p in ["P6:news", "P7:veto", "P8:tg.bridge", "P9:watchdog", "A8:tracker"]
+            if p in self._proc_rss and (now - self._last_heartbeat.get(p, 0)) < 120
+        ]
+        vps_b_rss_kb = sum(active_vps_b_rss) if active_vps_b_rss else local_rss_kb
 
         # 2. NATS Latency via Ping/RTT
         nats_latency_ms = 0.0
@@ -276,7 +286,7 @@ class Watchdog:
         metrics = {
             "ts": ts_ms,
             "vps_a_rss_kb": vps_a_rss_kb,
-            "vps_b_rss_kb": local_rss_kb,
+            "vps_b_rss_kb": vps_b_rss_kb,
             "nats_latency_ms": nats_latency_ms,
             "tick_rate": tick_rate,
         }
@@ -311,13 +321,15 @@ class Watchdog:
                 active_hb_cnt = len(active_unique)
                 total_hb_cnt = len(CANONICAL_PROCESSES)
 
+                missing_procs = sorted(CANONICAL_PROCESSES - active_unique)
                 feed_meta = json.dumps({
                     "vps_a_ram_mb": max(1, int(vps_a_rss_kb / 1024)) if vps_a_rss_kb is not None else None,
-                    "vps_b_ram_mb": max(1, int(local_rss_kb / 1024)),
+                    "vps_b_ram_mb": max(1, int(vps_b_rss_kb / 1024)),
                     "ticks_per_s": tick_rate,
                     "nats_latency_ms": nats_latency_ms,
                     "active_heartbeats": active_hb_cnt,
                     "total_heartbeats": total_hb_cnt,
+                    "missing_procs": missing_procs,
                     "status": "OPERATIONAL" if vps_a_rss_kb is not None else "DEGRADED",
                 })
                 insert_fn = getattr(self.db, "insert_metric", getattr(self.db, "record_metrics", None))
@@ -443,13 +455,25 @@ class Watchdog:
                 logger.error(f"[WATCHDOG] Error in supervisor loop: {exc}", exc_info=True)
 
     async def _telemetry_loop(self) -> None:
-        """Periodic loop actively sampling real system telemetry every 5 seconds."""
+        """Periodic loop actively sampling real system telemetry and running daily lightweight DB cleanup."""
         logger.info(f"[WATCHDOG] Telemetry sampler loop started (interval={self.telemetry_interval_s}s).")
         while self._running:
             if self.memory_breaker is not None:
                 self.memory_breaker.check_or_exit()
             try:
                 await self.sample_telemetry()
+                now = time.time()
+                if (
+                    self.db is not None
+                    and hasattr(self.db, "run_lightweight_cleanup")
+                    and (self._last_cleanup_ts == 0.0 or (now - self._last_cleanup_ts) >= 86400.0)
+                ):
+                    self._last_cleanup_ts = now
+                    try:
+                        report = await self.db.run_lightweight_cleanup()
+                        logger.info(f"[WATCHDOG] Daily lightweight DB cleanup complete: {report}")
+                    except Exception as clean_err:
+                        logger.warning(f"[WATCHDOG] Lightweight DB cleanup error: {clean_err}")
             except Exception as e:
                 logger.error(f"[WATCHDOG] Error in telemetry sampling loop: {e}")
             await asyncio.sleep(self.telemetry_interval_s)

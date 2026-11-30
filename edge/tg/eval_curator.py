@@ -267,10 +267,20 @@ class EvalCurator:
         eff_lev = round(notional_usd / equity_usd, 1) if equity_usd > 0 else (c.leverage if c.leverage > 0 else 1.0)
 
         # Telemetry & Regime
-        reason_combined = (c.reason + " " + getattr(c, "strat", "")).upper()
-        if "TREND" in reason_combined:
+        regime_combined = (
+            str(getattr(c, "regime_state", "") or "")
+            + " "
+            + c.reason
+            + " "
+            + getattr(c, "strat", "")
+        ).upper()
+        if "TREND_UP" in regime_combined:
+            regime_badge = "📈 TREND_UP"
+        elif "TREND_DOWN" in regime_combined:
+            regime_badge = "📉 TREND_DOWN"
+        elif "TREND" in regime_combined:
             regime_badge = "📈 TREND"
-        elif "CHOP" in reason_combined:
+        elif "CHOP" in regime_combined:
             regime_badge = "🌊 CHOP"
         else:
             regime_badge = "↔️ RANGE"
@@ -322,6 +332,20 @@ class EvalCurator:
         pos_inr_str = f"approx. ₹{notional_inr:,.0f}"
         risk_inr_str = f"approx. ₹{risk_inr:,.0f}"
 
+        # CoinDCX Mobile 10x small-margin cheat-sheet
+        manual_margin_inr = int(getattr(self.config.telegram, "manual_margin_inr", 2000) or 2000)
+        manual_lev = int(getattr(self.config.telegram, "manual_leverage", 10) or 10)
+        half_margin_inr = max(1, manual_margin_inr // 2)
+        liq_dist_frac = max(0.005, (1.0 / max(1, manual_lev)) - 0.005)
+        est_liq_px = (entry_mid * (1.0 - liq_dist_frac)) if is_long else (entry_mid * (1.0 + liq_dist_frac))
+        sl_dist_frac = (risk_dist / entry_mid) if entry_mid > 0 else 0.0
+        lev_warn = " | ⚠️ <b>Reduce Lev to 5x</b>" if sl_dist_frac >= (liq_dist_frac * 0.70) else ""
+        coindcx_line = (
+            f"• <b>CoinDCX {manual_lev}x:</b> Margin <code>₹{manual_margin_inr:,}</code> @ <code>{manual_lev}x</code> "
+            f"| Est. Liq: <code>${format_price(est_liq_px)}</code>{lev_warn}\n"
+            f"• 📱 <b>CoinDCX Tip:</b> Full target TP1 (+{tp1_r:.1f}R) or 2 split ₹{half_margin_inr:,} orders (Order-1 TP1, Order-2 TP2)\n"
+        )
+
         card = (
             f"💎 <b>EDGE QUANT | Arun — The Crypto Researcher</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
@@ -335,6 +359,7 @@ class EvalCurator:
             f"• <b>Position Size:</b> ${notional_usd:,.2f} USDT notional ({pos_inr_str})\n"
             f"• <b>Risk:</b> <code>{app_risk_pct*100:.2f}%</code> equity (${risk_usd:,.2f} USDT | {risk_inr_str})\n"
             f"• <b>Capital at Risk (max loss to SL):</b> ${risk_usd:,.2f} USDT | 📐 <b>Qty:</b> <code>{qty_str}</code> | ⚡ <b>Eff. Lev:</b> <code>{eff_lev:.1f}x</code>\n"
+            f"{coindcx_line}"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
             f"⚡ <b>Quality Score:</b> <code>{score_val}/100 (Uncalibrated EV)</code>\n"
             f"📊 <b>Sub-scores:</b> <code>Setup: {int(subs.setup*100)}% | Align: {int(subs.align*100)}% | Regime: {int(subs.regime*100)}% | Rail: {int(subs.rail*100)}%</code>\n"

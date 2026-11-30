@@ -103,6 +103,11 @@ risk:
     T2: 13.3
     T3: 15.3
     T4_GOLD: 4.9
+  tier_ev_hurdle_bps:
+    T1: 12.0
+    T2: 15.0
+    T3: 15.0
+    T4_GOLD: 6.5
   max_cost_ratio: 0.20 # B0 gate: reject if RT_cost_bps / SL_bps > 0.20
   max_adv_fraction: 0.05
   adv_20d_inr: 500000000.0 # 50 Cr INR (~$5.5M USD) 20d median institutional volume
@@ -165,6 +170,8 @@ telegram:
   chat_id: ""
   admin_chat_ids: []
   post_close_delay_sec: 15
+  manual_margin_inr: 2000
+  manual_leverage: 10
 
 resources:
   memory_high_mb: 240

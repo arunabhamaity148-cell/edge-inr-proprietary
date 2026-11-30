@@ -221,12 +221,14 @@ class S5VWAPScanner:
         if eff_er16 > 0.35 or vwap_drift > 0.45:
             return None
 
-        # Trigger: |z_vwap_{t-1}| >= 2.20 AND reclaim |z_vwap_t| < 2.00 AND A_t >= 1.20 AND d * dr >= 0
-        if abs(prev_z_vwap) < 2.20 or abs(z_vwap_t) >= 2.00 or eff_at < 1.20:
+        # Trigger: |z_vwap_{t-1}| >= 2.20 AND reclaim |z_vwap_t| < 2.00 AND (A_t >= 0.80 or d*dr >= 0.12)
+        if abs(prev_z_vwap) < 2.20 or abs(z_vwap_t) >= 2.00:
             return None
 
         d = -1 if prev_z_vwap > 0.0 else 1
         if (d * eff_dr) < 0.0:
+            return None
+        if not (eff_at >= 0.80 or (d * eff_dr) >= 0.12):
             return None
 
         direction = "SHORT" if d == -1 else "LONG"
@@ -253,8 +255,8 @@ class S5VWAPScanner:
             reward_tp1 = tp1 - entry_px
             reward_tp2 = tp2 - entry_px
 
-        # Require TP1 >= 1.0R and TP2 beyond TP1 in trade direction
-        if reward_tp1 < (1.0 * sl_dist) or reward_tp2 <= reward_tp1:
+        # Require TP1 >= 0.75R and TP2 >= 1.50R (beyond TP1 in trade direction)
+        if reward_tp1 < (0.75 * sl_dist) or reward_tp2 < (1.50 * sl_dist) or reward_tp2 <= reward_tp1:
             return None
 
         # Hard Cost Gate B0

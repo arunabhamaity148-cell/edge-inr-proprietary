@@ -62,7 +62,7 @@ class FeaturesService:
         self._rings: dict[str, Ring] = {}
         # Keep closes & rolling RVOL for regime classification (P1-16 O(1) rolling history)
         self._regime_states: dict[str, RegimeState] = {}
-        self._rvol_history: dict[str, list[float]] = {}
+        self._rvol_history: dict[str, deque[float]] = {}
         self._last_event_ts = time.time()
 
         # Startup bootstrap & live WS seam buffer
@@ -196,9 +196,9 @@ class FeaturesService:
         # Update RVOL history
         volumes = tail[:, 5]
         rvol_val = float(rvol(volumes, 20))
-        self._rvol_history.setdefault(key, []).append(rvol_val)
-        if len(self._rvol_history[key]) > 200:
-            self._rvol_history[key] = self._rvol_history[key][-200:]
+        if key not in self._rvol_history:
+            self._rvol_history[key] = deque(maxlen=200)
+        self._rvol_history[key].append(rvol_val)
 
         # Update Regime states
         closes = tail[:, 4]

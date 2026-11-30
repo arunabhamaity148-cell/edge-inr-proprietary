@@ -44,6 +44,7 @@ from edge.bus.schemas import (
     NewsEvent,
     OpenInterestEvent,
     Tick,
+    TrackerEvent,
     VetoDecision,
     decode,
 )
@@ -53,6 +54,7 @@ from edge.bus.subjects import (
     SUBJECT_KILL_FUNNEL,
     SUBJECT_NEWS_EVENT,
     SUBJECT_SIGNAL_CANDIDATE,
+    SUBJECT_TRACKER_EVENT,
     SUBJECT_V2_SIGNAL,
     SUBJECT_V2_VETO,
     SUBJECT_VETO_DECISION,
@@ -116,12 +118,12 @@ class VetoService:
         self._basis_history: dict[Any, deque[float]] = {}
         self._last_basis_sample_ts: dict[tuple[str, str], float] = {}
         self._latest_features: dict[tuple[str, str], FeatureEvent] = {}
-        self._rvol_history: dict[tuple[str, str], list[float]] = {}
+        self._rvol_history: dict[tuple[str, str], deque[float]] = {}
         self._processed_sig_ids: deque[str] = deque(maxlen=500)
         self._processed_sig_set: set[str] = set()
         self._latest_oi: dict[str, float] = {}
-        self._oi_history: dict[str, list[tuple[float, float]]] = {}  # norm -> [(ts_s, oi)]
-        self._latest_cascade_intensity: dict[str, float] = {}
+        self._oi_history: dict[str, deque[tuple[float, float]]] = {}  # norm -> deque[(ts_s, oi)]
+        self._latest_cascade_intensity: dict[str, tuple[float, float] | float] = {}
         self._adverse_news_assets: dict[str, float] = {}  # asset -> clearance_ts (P1-12)
         self._has_adverse_news: bool = False
         self._news_clearance_ts: float = 0.0
@@ -411,8 +413,6 @@ class VetoService:
             self._last_tick_ts[norm] = evt_ts
             self._latest_price[(venue, norm)] = tick.price
             self._latest_price[norm] = tick.price
-            btc_px = self._latest_price.get(("binance", "btc_usdt"), self._latest_price.get("btc_usdt"))
-            self._beta_tracker.update(norm, tick.price, btc_px)
             if "btc" in norm:
                 self._record_btc_price(evt_ts, tick.price)
             self._last_event_ts = now
@@ -484,10 +484,29 @@ class VetoService:
         try:
             liq = decode(raw_bytes, LiquidationEvent)
             norm = _norm_sym(liq.symbol)
-            self._latest_cascade_intensity[norm] = liq.cascade_intensity
-            self._last_event_ts = time.time()
+            now = time.time()
+            self._latest_cascade_intensity[norm] = (now, float(liq.cascade_intensity))
+            self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[VETO] Liquidation decode error: {e}")
+
+    async def on_tracker_event_msg(self, raw_bytes: bytes) -> None:
+        """Feed closed/SL/TP1 tracker outcomes into BudgetController for SL cooldown & 24h directional lock."""
+        try:
+            evt = decode(raw_bytes, TrackerEvent)
+            state_u = str(getattr(evt, "state", "") or "").upper()
+            if state_u in ("SL_HIT", "TP1_HIT", "CLOSED"):
+                raw_ts = float(getattr(evt, "ts", 0) or 0)
+                ts_s = (raw_ts / 1000.0) if raw_ts > 1_000_000_000_000 else (raw_ts if raw_ts > 0 else time.time())
+                self.engine.budget_controller.record_outcome(
+                    pair=evt.symbol,
+                    direction=evt.dir,
+                    outcome=state_u,
+                    ts_s=ts_s,
+                )
+                self._last_event_ts = time.time()
+        except Exception as e:
+            logger.debug(f"[VETO] TrackerEvent decode error: {e}")
 
     async def on_oi_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -497,10 +516,12 @@ class VetoService:
             evt_ts = (oi.ts / 1000.0) if getattr(oi, "ts", 0) > 0 else now
             self._latest_oi[norm] = oi.open_interest
             if norm not in self._oi_history:
-                self._oi_history[norm] = []
-            self._oi_history[norm].append((evt_ts, oi.open_interest))
+                self._oi_history[norm] = deque(maxlen=300)
+            q_oi = self._oi_history[norm]
+            q_oi.append((evt_ts, oi.open_interest))
             cutoff = evt_ts - 7200.0
-            self._oi_history[norm] = [item for item in self._oi_history[norm] if item[0] >= cutoff]
+            while q_oi and q_oi[0][0] < cutoff:
+                q_oi.popleft()
             self._last_event_ts = now
         except Exception as e:
             logger.debug(f"[VETO] OI decode error: {e}")
@@ -564,10 +585,8 @@ class VetoService:
             # Maintain rolling RVOL history per (norm_sym, timeframe)
             key = (norm, tf)
             if key not in self._rvol_history:
-                self._rvol_history[key] = []
+                self._rvol_history[key] = deque(maxlen=200)
             self._rvol_history[key].append(float(feat.rvol_20))
-            if len(self._rvol_history[key]) > 200:
-                self._rvol_history[key].pop(0)
             self._last_event_ts = time.time()
         except Exception as e:
             logger.debug(f"[VETO] Feature decode error: {e}")
@@ -986,7 +1005,14 @@ class VetoService:
                 is_counter_trend=is_counter_trend,
             )
 
-        cascade_intensity = self._latest_cascade_intensity.get(norm, 0.0)
+        raw_ci = self._latest_cascade_intensity.get(norm)
+        if isinstance(raw_ci, tuple):
+            ci_ts, ci_val = raw_ci
+            cascade_intensity = float(ci_val) if (now - float(ci_ts)) <= 2700.0 else 0.0
+        elif raw_ci is not None:
+            cascade_intensity = float(raw_ci)
+        else:
+            cascade_intensity = 0.0
         loss_limit_breached = (self.pnl_ledger.is_halted if self.pnl_ledger else False) or (open_positions >= 99) or open_risk_query_failed
         consecutive_losses = self.pnl_ledger.consecutive_losses if self.pnl_ledger else 0
 
@@ -1283,6 +1309,7 @@ async def main() -> None:
     await bus.subscribe(SUBJECT_NEWS_EVENT, svc.on_news_msg)
     await bus.subscribe(SUBJECT_HEALTH_BEAT, svc.on_heartbeat_msg)
     await bus.subscribe(SUBJECT_KILL_FUNNEL, svc.on_kill_funnel_msg)
+    await bus.subscribe(SUBJECT_TRACKER_EVENT, svc.on_tracker_event_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg, deliver_policy="last")
     logger.info("[VETO] Armed. Subscribed to candidate, market context, features, heartbeat, and killswitch streams.")
 

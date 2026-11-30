@@ -264,15 +264,15 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
     reply_text = msg.reply.call_args[0][0]
 
     assert "🔍 SIGNAL DIAGNOSIS" in reply_text
-    # BTC/INR checks
-    assert "• BTC/INR: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
+    # BTC/USDT checks
+    assert "• BTC/USDT: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
     assert "Missing: G11 Spread" in reply_text
-    # ETH/INR checks
-    assert "• ETH/INR: NO SIGNAL. Reason: [HARD_VETO] Fail-Closed: Missing spread/depth." in reply_text
-    # SOL/INR checks (explicit fallback)
-    assert "• SOL/INR: NO SIGNAL. Reason: Waiting for enough data to evaluate." in reply_text
-    # XRP/INR checks
-    assert "• XRP/INR: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
+    # ETH/USDT checks
+    assert "• ETH/USDT: NO SIGNAL. Reason: [HARD_VETO] Fail-Closed: Missing spread/depth." in reply_text
+    # SOL/USDT checks (explicit fallback)
+    assert "• SOL/USDT: NO SIGNAL. Reason: Waiting for enough data to evaluate." in reply_text
+    # XRP/USDT checks
+    assert "• XRP/USDT: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
 
 
 @pytest.mark.asyncio

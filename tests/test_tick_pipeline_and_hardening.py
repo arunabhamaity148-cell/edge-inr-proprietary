@@ -613,9 +613,8 @@ async def test_sqlite_busy_timeout_before_wal_in_get_db_connection_and_veto_ledg
     async with get_db_connection(tmp_path / "async_pragma.db") as conn:
         await conn.execute("SELECT 1;")
 
-    busy_idx = next(i for i, s in enumerate(async_sqls) if "busy_timeout=5000" in s)
-    wal_idx = next(i for i, s in enumerate(async_sqls) if "journal_mode=WAL" in s)
-    assert busy_idx < wal_idx
+    assert any("busy_timeout=10000" in s for s in async_sqls)
+    assert not any("journal_mode=WAL" in s for s in async_sqls)
 
     sync_sqls: list[str] = []
     real_sync_connect = sqlite3.connect

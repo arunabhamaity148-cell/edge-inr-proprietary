@@ -114,6 +114,11 @@ class ParquetDailyWriter:
             if len(buf) >= self.batch_size:
                 self._flush_locked(key)
 
+    def pending_rows_count(self) -> int:
+        """Return total buffered bar rows across all partitions."""
+        with self._lock:
+            return sum(len(rows) for rows in self._buffers.values())
+
     def flush(self, key: tuple[str, str, str, str] | None = None) -> None:
         """Flush buffer(s) to parquet on disk."""
         with self._lock:
@@ -184,7 +189,11 @@ class ParquetDailyWriter:
                     for r in rows:
                         f.write(json.dumps(r, default=float) + "\n")
 
-            self._buffers[k] = []
+            today_key = datetime.now(UTC).strftime("%Y%m%d")
+            if day_key != today_key:
+                self._buffers.pop(k, None)
+            else:
+                self._buffers[k] = []
             logger.debug(f"[PARQUET] Flushed {len(rows)} records to {shard_path}")
 
     def flush_all(self) -> None:

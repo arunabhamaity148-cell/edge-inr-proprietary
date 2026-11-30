@@ -105,6 +105,7 @@ class AsyncNatsBus:
         self.js: JetStreamContext | None = None
         self.is_connected = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._extra_subs: list[Any] = []
 
         # In-memory subscription registry for mock/offline fallback
         self._in_memory_subs: dict[str, list[Callable[[bytes], Coroutine[Any, Any, Any]]]] = defaultdict(list)
@@ -380,9 +381,10 @@ class AsyncNatsBus:
 
                     js_sub = await self.js.subscribe(subject, cb=_dedup_msg_handler, **js_kwargs)
                     if queue:
-                        await self.nc.subscribe(subject, queue=queue, cb=_dedup_msg_handler)
+                        core_sub = await self.nc.subscribe(subject, queue=queue, cb=_dedup_msg_handler)
                     else:
-                        await self.nc.subscribe(subject, cb=_dedup_msg_handler)
+                        core_sub = await self.nc.subscribe(subject, cb=_dedup_msg_handler)
+                    self._extra_subs.append(core_sub)
                     return js_sub
                 except Exception as e:
                     logger.warning(
@@ -425,11 +427,25 @@ class AsyncNatsBus:
         return 0.0
 
     async def close(self) -> None:
+        """Gracefully close NATS connection with bounded drain timeout."""
         self._closing = True
-        """Gracefully close NATS connection."""
+        for sub in self._extra_subs:
+            try:
+                if hasattr(sub, "unsubscribe"):
+                    await asyncio.wait_for(sub.unsubscribe(), timeout=1.0)
+            except Exception as unsub_err:
+                logger.debug(f"[NATS] Extra sub unsubscribe notice: {unsub_err}")
+        self._extra_subs.clear()
         if self.nc and not self.nc.is_closed:
-            await self.nc.drain()
-            await self.nc.close()
+            try:
+                await asyncio.wait_for(self.nc.drain(), timeout=2.0)
+            except TimeoutError:
+                logger.warning("[NATS] drain() timed out after 2.0s; forcing close().")
+                await self.nc.close()
+            except Exception as drain_err:
+                logger.warning(f"[NATS] drain() error ({drain_err}); forcing close().")
+                if not self.nc.is_closed:
+                    await self.nc.close()
             self.is_connected = False
             logger.info("[NATS] Connection closed.")
 
@@ -446,6 +462,10 @@ class AsyncNatsBus:
     async def _on_reconnected(self) -> None:
         self.is_connected = True
         logger.info("[NATS] Reconnected successfully.")
+        if self.js is not None:
+            t = asyncio.create_task(self._ensure_stream())
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._on_bg_task_done)
 
     async def _on_closed(self) -> None:
         self.is_connected = False

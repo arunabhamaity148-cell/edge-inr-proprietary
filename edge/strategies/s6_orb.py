@@ -123,6 +123,8 @@ class S6ORBScanner:
         dr: float | None = None,
         vwap_px: float | None = None,
         atr_1h: float | None = None,
+        adx_1h: float | None = None,
+        regime_4h: object = None,
     ) -> Candidate | None:
         """Update Asia/London/NY 30m OR state on closed 15m bar and emit v1.1 ORB Candidate."""
         if (
@@ -182,6 +184,20 @@ class S6ORBScanner:
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
         max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
 
+        reg_trend = str(getattr(regime_4h, "trend", "") or "").upper() if regime_4h is not None else ""
+        eff_adx = float(adx_1h) if (adx_1h is not None and math.isfinite(adx_1h)) else float("nan")
+        eff_er16 = (
+            float(micro_snapshot.er_16)
+            if (micro_snapshot is not None and math.isfinite(micro_snapshot.er_16))
+            else float("nan")
+        )
+        is_flat_slope = math.isfinite(slope_4h) and abs(slope_4h) < 0.0001
+        is_range_chop = (
+            (reg_trend == "CHOP" or (regime_4h is None and is_flat_slope))
+            and (math.isfinite(eff_adx) and eff_adx < 22.0)
+            and (math.isfinite(eff_er16) and eff_er16 < 0.30)
+        )
+
         emitted: Candidate | None = None
         for sess_name, (open_min, k_min, s_cap) in _SESSION_SPECS.items():
             mins_since_open = now_min - open_min
@@ -216,7 +232,9 @@ class S6ORBScanner:
                 st.armed = False
                 continue
 
-            if eff_rvol < 1.50:
+            min_rvol_req = 2.00 if is_range_chop else 1.50
+            min_disp_mult = 0.40 if is_range_chop else 0.25
+            if eff_rvol < min_rvol_req:
                 continue
 
             long_disp = bar.close - st.or_high
@@ -224,10 +242,10 @@ class S6ORBScanner:
 
             d = 0
             close_disp = 0.0
-            if long_disp >= (0.25 * atr_15) and eff_dr >= 0.15 and bar.close >= cur_vwap:
+            if long_disp >= (min_disp_mult * atr_15) and eff_dr >= 0.15 and bar.close >= cur_vwap:
                 d = 1
                 close_disp = long_disp
-            elif short_disp >= (0.25 * atr_15) and (-eff_dr) >= 0.15 and bar.close <= cur_vwap:
+            elif short_disp >= (min_disp_mult * atr_15) and (-eff_dr) >= 0.15 and bar.close <= cur_vwap:
                 d = -1
                 close_disp = short_disp
             else:
@@ -259,6 +277,8 @@ class S6ORBScanner:
             )
             if not passed:
                 continue
+            if is_range_chop:
+                conf_raw = round(max(0.0, conf_raw - 0.10), 3)
 
             st.triggered = True
             now_ms = int(bar.close_ts) if bar.close_ts > 0 else int(time.time() * 1000)

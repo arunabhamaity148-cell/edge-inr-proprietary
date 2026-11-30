@@ -51,6 +51,7 @@ class NewsHarvester:
         self._last_successful_poll_ts: float = time.time()
         self._stale_veto_emitted: bool = False
         self._last_stale_veto_ts: float = 0.0
+        self._session: aiohttp.ClientSession | None = None
 
     def _compute_hash(self, text: str) -> str:
         return hashlib.sha256(text.strip().lower().encode("utf-8")).hexdigest()[:16]
@@ -131,45 +132,48 @@ class NewsHarvester:
                 await asyncio.sleep(self.poll_interval_s)
             return
 
-        while self._running:
-            now = time.time()
-            try:
-                # Real RSS/API fetcher with strict timeout
-                await self._poll_feeds()
-            except Exception as e:
-                logger.error(f"[NEWS_HARVESTER] Poll loop error: {e}", exc_info=True)
+        try:
+            while self._running:
+                now = time.time()
+                try:
+                    # Real RSS/API fetcher with strict timeout
+                    await self._poll_feeds()
+                except Exception as e:
+                    logger.error(f"[NEWS_HARVESTER] Poll loop error: {e}", exc_info=True)
 
-            # Check staleness fail-closed condition: if news is stale > 300s, trigger emergency VETO
-            if (now - self._last_successful_poll_ts) > self.MAX_STALENESS_TIMEOUT_S:
-                if (now - self._last_stale_veto_ts) >= min(60.0, max(0.01, self.poll_interval_s)):
-                    logger.critical(
-                        f"[NEWS_HARVESTER] News feed is STALE (last update {now - self._last_successful_poll_ts:.1f}s ago > 300s). "
-                        f"Emitting/refreshing structural_adverse event to trigger global trade VETO."
-                    )
-                    stale_event = NewsEvent(
-                        id=f"NE-STALE-{int(now)}",
-                        ts=int(now * 1000),
-                        src="news_watchdog",
-                        domain="system",
-                        tier="T1",
-                        impact="structural_adverse",
-                        pol=-0.80,
-                        vel_10m=0,
-                        asset="ALL",
-                        ttl_min=15,
-                        title="EMERGENCY: News feed connection stale (>300s). All trading halted.",
-                        raw="NEWS_STALENESS_TRIGGERED_VETO",
-                        scope="GLOBAL_MACRO",
-                    )
-                    if self.on_event_cb:
-                        await self.on_event_cb(stale_event)
-                    self._stale_veto_emitted = True
-                    self._last_stale_veto_ts = now
-            else:
-                self._stale_veto_emitted = False
-                self._last_stale_veto_ts = 0.0
+                # Check staleness fail-closed condition: if news is stale > 300s, trigger emergency VETO
+                if (now - self._last_successful_poll_ts) > self.MAX_STALENESS_TIMEOUT_S:
+                    if (now - self._last_stale_veto_ts) >= min(60.0, max(0.01, self.poll_interval_s)):
+                        logger.critical(
+                            f"[NEWS_HARVESTER] News feed is STALE (last update {now - self._last_successful_poll_ts:.1f}s ago > 300s). "
+                            f"Emitting/refreshing structural_adverse event to trigger global trade VETO."
+                        )
+                        stale_event = NewsEvent(
+                            id=f"NE-STALE-{int(now)}",
+                            ts=int(now * 1000),
+                            src="news_watchdog",
+                            domain="system",
+                            tier="T1",
+                            impact="structural_adverse",
+                            pol=-0.80,
+                            vel_10m=0,
+                            asset="ALL",
+                            ttl_min=15,
+                            title="EMERGENCY: News feed connection stale (>300s). All trading halted.",
+                            raw="NEWS_STALENESS_TRIGGERED_VETO",
+                            scope="GLOBAL_MACRO",
+                        )
+                        if self.on_event_cb:
+                            await self.on_event_cb(stale_event)
+                        self._stale_veto_emitted = True
+                        self._last_stale_veto_ts = now
+                else:
+                    self._stale_veto_emitted = False
+                    self._last_stale_veto_ts = 0.0
 
-            await asyncio.sleep(self.poll_interval_s)
+                await asyncio.sleep(self.poll_interval_s)
+        finally:
+            await self.close()
 
     @staticmethod
     def _parse_feed_titles(feed_text: str) -> list[str]:
@@ -213,33 +217,45 @@ class NewsHarvester:
 
         return titles
 
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            headers = {"User-Agent": "EDGE-Proprietary-Bot/1.0"}
+            timeout = aiohttp.ClientTimeout(total=5.0)
+            connector = aiohttp.TCPConnector(limit=10)
+            self._session = aiohttp.ClientSession(headers=headers, timeout=timeout, connector=connector)
+        return self._session
+
     async def _poll_feeds(self) -> None:
-        """Poll public RSS feeds with strict 5.0s network timeout and multi-feed resilience."""
-        headers = {"User-Agent": "EDGE-Proprietary-Bot/1.0"}
-        timeout = aiohttp.ClientTimeout(total=5.0)
+        """Poll public RSS feeds with strict 5.0s network timeout and persistent session reuse."""
         feeds = [
             ("https://www.coindesk.com/arc/outboundfeeds/rss/", "coindesk_rss", "coindesk.com"),
             ("https://cointelegraph.com/rss", "cointelegraph_rss", "cointelegraph.com"),
             ("https://decrypt.co/feed", "decrypt_rss", "decrypt.co"),
         ]
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            for url, src, domain in feeds:
-                try:
-                    async with session.get(url) as resp:
-                        if resp.status == 200:
-                            text = await resp.text()
-                            titles = self._parse_feed_titles(text)
-                            if titles:
-                                for title in titles[:5]:
-                                    await self.process_headline(
-                                        title=title,
-                                        src=src,
-                                        domain=domain,
-                                        tier="T2",
-                                    )
-                                self._last_successful_poll_ts = time.time()
-                except Exception as e:
-                    logger.debug(f"[NEWS_HARVESTER] Feed fetch notice ({domain}): {e}")
+        session = await self._get_session()
+        for url, src, domain in feeds:
+            try:
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        text = await resp.text()
+                        titles = self._parse_feed_titles(text)
+                        if titles:
+                            for title in titles[:5]:
+                                await self.process_headline(
+                                    title=title,
+                                    src=src,
+                                    domain=domain,
+                                    tier="T2",
+                                )
+                            self._last_successful_poll_ts = time.time()
+            except Exception as e:
+                logger.debug(f"[NEWS_HARVESTER] Feed fetch notice ({domain}): {e}")
+
+    async def close(self) -> None:
+        self._running = False
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
 
     def stop(self) -> None:
         self._running = False
@@ -362,4 +378,5 @@ class NewsIntensityTracker:
         return max(0.0, min(1.0, best))
 
     def stop(self) -> None:
-        self._running = False
+        """No-op stop for bounded NewsIntensityTracker (avoids __slots__ AttributeError)."""
+        return

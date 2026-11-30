@@ -77,6 +77,13 @@ V11_RT_COST_BPS: dict[str, float] = {
     "T4_GOLD": 4.9,
 }
 
+V12_TIER_EV_HURDLE_BPS: dict[str, float] = {
+    "T1": 12.0,
+    "T2": 15.0,
+    "T3": 15.0,
+    "T4_GOLD": 6.5,
+}
+
 _TIER_T1_COINS: frozenset[str] = frozenset({"BTC", "ETH"})
 _TIER_T2_COINS: frozenset[str] = frozenset({"SOL", "XRP", "DOGE", "BNB", "LTC", "BCH", "AVAX", "NEAR"})
 _TIER_T3_COINS: frozenset[str] = frozenset({"LINK", "ADA", "UNI", "AAVE"})
@@ -147,6 +154,17 @@ def get_rt_cost_bps(
     src = rt_cost_bps if rt_cost_bps else V11_RT_COST_BPS
     val = float(src.get(tier, V11_RT_COST_BPS.get(tier, 15.3)))
     return val if math.isfinite(val) and val >= 0.0 else 15.3
+
+
+def get_tier_ev_hurdle_bps(
+    symbol: str,
+    tier_ev_hurdle_bps: dict[str, float] | None = None,
+) -> float:
+    """Return asset-tier-specific futures EV hurdle in bps (T1=12, T2/T3=15, T4_GOLD=6.5)."""
+    tier = resolve_symbol_tier(symbol)
+    src = tier_ev_hurdle_bps if tier_ev_hurdle_bps else V12_TIER_EV_HURDLE_BPS
+    val = float(src.get(tier, V12_TIER_EV_HURDLE_BPS.get(tier, 15.0)))
+    return val if math.isfinite(val) and val > 0.0 else 15.0
 
 
 @dataclass(frozen=True)
@@ -437,6 +455,8 @@ class CostModeler:
         notional_usd: float = 10000.0,
         adv_20d_usd: float = 50000000.0,
         is_maker: bool = False,
+        rt_cost_bps_override: float | None = None,
+        hurdle_bps_override: float | None = None,
     ) -> FuturesEVResult:
         """Evaluate SNIPER v2 Institutional EV_net Hurdle for USDT-M Futures.
 
@@ -500,12 +520,14 @@ class CostModeler:
         p = max(0.01, min(0.99, win_prob))
         gross_edge_bps = p * target_bps - (1.0 - p) * stop_bps
 
-        # 2. Futures Trading Fees (2 legs)
-        per_leg_fee = self.futures_maker_fee_bps if is_maker else self.futures_taker_fee_bps
-        roundtrip_fee_bps = per_leg_fee * 2.0
-
-        # 3. Spread in bps
-        effective_spread_bps = max(0.5, spread_bps)
+        # 2. Futures Trading Fees (2 legs) & Spread (use tier rt_cost_bps_override when supplied)
+        if rt_cost_bps_override is not None and math.isfinite(rt_cost_bps_override) and rt_cost_bps_override >= 0.0:
+            roundtrip_fee_bps = float(rt_cost_bps_override)
+            effective_spread_bps = 0.0
+        else:
+            per_leg_fee = self.futures_maker_fee_bps if is_maker else self.futures_taker_fee_bps
+            roundtrip_fee_bps = per_leg_fee * 2.0
+            effective_spread_bps = max(0.5, spread_bps)
 
         # 4. Square-root market impact slippage in bps
         adv = max(1000000.0, adv_20d_usd)
@@ -534,17 +556,22 @@ class CostModeler:
         approved = True
         reason = ""
 
+        eff_hurdle_bps = (
+            float(hurdle_bps_override)
+            if (hurdle_bps_override is not None and math.isfinite(hurdle_bps_override) and hurdle_bps_override > 0.0)
+            else self.min_ev_hurdle_bps
+        )
         # Section 2.6 checks:
         if carry_bps > 0 and carry_to_edge > 0.30:
             approved = False
             reason = f"Funding carry bleed ({carry_bps:.1f} bps) exceeds 30% of gross edge ({gross_edge_bps:.1f} bps)"
-        elif ev_net_bps < self.min_ev_hurdle_bps:
+        elif ev_net_bps < eff_hurdle_bps:
             approved = False
-            reason = f"EV_net ({ev_net_bps:.1f} bps) below hurdle ({self.min_ev_hurdle_bps:.1f} bps)"
+            reason = f"EV_net ({ev_net_bps:.1f} bps) below hurdle ({eff_hurdle_bps:.1f} bps)"
 
         return FuturesEVResult(
             ev_net_bps=round(ev_net_bps, 2),
-            hurdle_bps=round(self.min_ev_hurdle_bps, 2),
+            hurdle_bps=round(eff_hurdle_bps, 2),
             fee_bps=round(roundtrip_fee_bps, 2),
             spread_bps=round(effective_spread_bps, 2),
             slippage_bps=round(slippage_bps, 2),

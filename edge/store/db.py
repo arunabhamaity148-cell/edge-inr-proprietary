@@ -25,12 +25,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger("edge.store.db")
 
 SCHEMA_SQL = """
+PRAGMA busy_timeout=10000;
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
-PRAGMA cache_size=-16000;
+PRAGMA cache_size=-8000;
 PRAGMA journal_size_limit=33554432;
 PRAGMA mmap_size=0;
-PRAGMA busy_timeout=5000;
 PRAGMA foreign_keys=ON;
 
 CREATE TABLE IF NOT EXISTS signals (
@@ -212,11 +212,10 @@ async def get_db_connection(db_path: str | Path) -> AsyncIterator[aiosqlite.Conn
     """
     path = Path(db_path)
     async with aiosqlite.connect(path) as conn:
-        await conn.execute("PRAGMA busy_timeout=5000;")
-        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA busy_timeout=10000;")
         await conn.execute("PRAGMA synchronous=NORMAL;")
         await conn.execute("PRAGMA foreign_keys=ON;")
-        await conn.execute("PRAGMA cache_size=-16000;")
+        await conn.execute("PRAGMA cache_size=-8000;")
         await conn.execute("PRAGMA journal_size_limit=33554432;")
         await conn.execute("PRAGMA mmap_size=0;")
         yield conn
@@ -731,6 +730,17 @@ class Database:
         async with self.connect() as db:
             await db.execute(sql, (sig_id, now, str(chat_id), status))
             await db.commit()
+
+    async def run_lightweight_cleanup(self, retention_days: int = 30) -> dict[str, Any]:
+        """Prune old metrics rows and run non-blocking PASSIVE WAL checkpoint (no live VACUUM)."""
+        cutoff_ms = int((time.time() - retention_days * 86400) * 1000)
+        report: dict[str, Any] = {"pruned_metrics": 0, "checkpoint": "PASSIVE"}
+        async with self.connect() as db:
+            async with db.execute("DELETE FROM metrics WHERE ts < ?;", (cutoff_ms,)) as cur:
+                report["pruned_metrics"] = cur.rowcount
+            await db.commit()
+            await (await db.execute("PRAGMA wal_checkpoint(PASSIVE);")).close()
+        return report
 
     async def run_maintenance(self, retention_days: int = 90) -> dict[str, Any]:
         """Prune old metrics/veto logs, run wal_checkpoint(TRUNCATE), integrity check, and VACUUM (P1-43)."""

@@ -64,20 +64,28 @@ async def main() -> None:
     binance_ticks_since_hb = 0
     coindcx_ticks_since_hb = 0
     last_hb_sample_ts = time.time()
+    last_parquet_flush_ts = time.time()
     first_hb_sent = False
+    parquet_flush_interval_s = 300.0  # Flush every 5 minutes or >= 200 buffered rows
+    parquet_flush_row_threshold = 200
 
     async def heartbeat_loop() -> None:
-        nonlocal binance_ticks_since_hb, coindcx_ticks_since_hb, last_hb_sample_ts, first_hb_sent
+        nonlocal binance_ticks_since_hb, coindcx_ticks_since_hb, last_hb_sample_ts, last_parquet_flush_ts, first_hb_sent
         logger.info("[INGEST] Heartbeat loop started (proc=P1:ingest.binance, P2:ingest.coindcx).")
         while True:
             breaker_p1.check_or_exit()
             breaker_p2.check_or_exit()
             try:
-                try:
-                    await asyncio.to_thread(parquet_writer.flush_all)
-                except Exception as flush_err:
-                    logger.error(f"[INGEST] Parquet flush_all failed (heartbeats continuing): {flush_err}", exc_info=True)
                 now_s = time.time()
+                if (
+                    (now_s - last_parquet_flush_ts) >= parquet_flush_interval_s
+                    or parquet_writer.pending_rows_count() >= parquet_flush_row_threshold
+                ):
+                    try:
+                        await asyncio.to_thread(parquet_writer.flush_all)
+                        last_parquet_flush_ts = now_s
+                    except Exception as flush_err:
+                        logger.error(f"[INGEST] Parquet flush_all failed (heartbeats continuing): {flush_err}", exc_info=True)
                 now_ms = int(now_s * 1000)
                 dt = max(0.001, now_s - last_hb_sample_ts)
                 binance_tick_rate = round(binance_ticks_since_hb / dt, 1)

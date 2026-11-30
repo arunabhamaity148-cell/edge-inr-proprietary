@@ -120,9 +120,10 @@ class SweepFailScanner:
 
         if not all(math.isfinite(x) for x in (eff_at, eff_dr, eff_z_div, eff_doi_15m)):
             return None
-        if eff_at < 1.25:
+        eff_rvol = micro_snapshot.rvol_tod if micro_snapshot is not None else 0.0
+        if not ((eff_at >= 0.85) or (eff_rvol >= 1.60 and body_ratio <= 0.40)):
             return None
-        if eff_oi_valid and eff_doi_15m > 0.0010:
+        if eff_oi_valid and eff_doi_15m > 0.0030:
             return None
 
         reg = regime if regime is not None else RegimeState("CHOP", "VOL_MED", c_t, c_t, 0.0, 0.5)

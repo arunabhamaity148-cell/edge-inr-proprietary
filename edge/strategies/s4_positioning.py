@@ -157,7 +157,7 @@ class PositioningFadeScanner:
         if ts_ms is not None and is_near_funding_settlement(ts_ms, pair, window_s=1800.0):
             return None
 
-        if st.status != "ARMED" or abs(funding_z) < 2.0:
+        if st.status != "ARMED" or abs(funding_z) < 1.85:
             return None
 
         h_arr = np.asarray(highs, dtype=np.float64)
@@ -212,8 +212,21 @@ class PositioningFadeScanner:
             if trend_sign == c_sign:
                 return None
 
-        # Mandatory Confirmation: Sweep_d(t) + OI deceleration/absorption + Flow exhaustion/CVD div
+        # Confirmation: Sweep_d(t or t-1) OR extreme funding (|fz| >= 2.5) + price stall
         swept, wick_extreme = detect_sweep_reclaim(d, opens_15m, highs, lows, closes, atr15)
+        if not swept and n >= 22:
+            swept_prev, wick_prev = detect_sweep_reclaim(
+                d, opens_15m[:-1], highs[:-1], lows[:-1], closes[:-1], atr15
+            )
+            if swept_prev:
+                swept = True
+                wick_extreme = wick_prev
+        if not swept:
+            o_last = float(opens_15m[-1])
+            c_last = float(closes[-1])
+            if abs(funding_z) >= 2.5 and abs(c_last - o_last) < (0.35 * atr15) and (d * eff_dr) >= 0.05:
+                swept = True
+                wick_extreme = float(lows[-1]) if d == 1 else float(highs[-1])
         if not swept:
             return None
 

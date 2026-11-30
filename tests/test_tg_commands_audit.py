@@ -132,26 +132,26 @@ async def test_why_renders_all_7_symbols_with_relative_age(tmp_path):
     assert "🔍 SIGNAL DIAGNOSIS" in reply_text
 
     # Verify all 7 pairs are present in output
-    for sym in ("BTC/INR", "ETH/INR", "SOL/INR", "XRP/INR", "DOGE/INR", "LINK/INR", "ADA/INR"):
+    for sym in ("BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "DOGE/USDT", "LINK/USDT", "ADA/USDT"):
         assert sym in reply_text, f"Missing expected symbol {sym} in /why diagnosis"
 
     # Verify active veto for BTC (3m ago)
-    assert "• BTC/INR: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
+    assert "• BTC/USDT: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
     assert "(Active veto: 3m ago)" in reply_text
 
     # Verify active veto for ETH (5m ago)
-    assert "• ETH/INR: NO SIGNAL. Reason: [HARD_VETO] Fail-Closed: Missing spread/depth. (Active veto: 5m ago)" in reply_text
+    assert "• ETH/USDT: NO SIGNAL. Reason: [HARD_VETO] Fail-Closed: Missing spread/depth. (Active veto: 5m ago)" in reply_text
 
     # Verify stale reject for SOL (8h ago)
-    assert "• SOL/INR: NO SIGNAL. Reason: [HARD_VETO] Venue dead-zone active (23:00 - 04:00 IST). (Stale reject: 8h ago)" in reply_text
+    assert "• SOL/USDT: NO SIGNAL. Reason: [HARD_VETO] Venue dead-zone active (02:30 - 06:30 IST). (Stale reject: 8h ago)" in reply_text
 
     # Verify active veto for XRP (10s ago)
-    assert "• XRP/INR: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
+    assert "• XRP/USDT: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
 
     # Verify clean distinction for un-vetoed pairs (DOGE, LINK, ADA)
-    assert "• DOGE/INR: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
-    assert "• LINK/INR: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
-    assert "• ADA/INR: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
+    assert "• DOGE/USDT: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
+    assert "• LINK/USDT: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
+    assert "• ADA/USDT: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
 
 
 # ==============================================================================
