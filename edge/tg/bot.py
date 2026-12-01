@@ -182,6 +182,12 @@ def format_tracker_alert(event: TrackerEvent) -> str:
             f"• <b>Current Price:</b> <code>{curr_px_str}</code>\n"
             f"• <b>Risk Status:</b> <code>0.00%</code> (Trade is now completely risk-free!)"
         )
+    elif st == "TIME_STOP_ADVISORY":
+        body = (
+            f"⏱️ <b>4H DEAD-TRADE TIME-STOP</b> · <code>{pnl_pct:+.2f}%</code> ({event.r_multiple:+.2f}R)\n"
+            f"• <b>Current Price:</b> <code>{curr_px_str}</code>\n"
+            f"• <b>Advisory:</b> {html.escape(event.message or 'Trade stalled >4h. Consider closing at market.')}"
+        )
     elif st == "TP2_HIT":
         body = (
             f"🚀 <b>TP2 HIT (+{event.r_multiple:.1f}R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
@@ -1854,6 +1860,22 @@ class TelegramBridge:
         if self.paused:
             logger.info(f"[TG_BRIDGE] Signal #{decision.sig_id} skipped: system paused.")
             return False
+
+        # v1.3 Sniper Mode: suppress FIRE_T2 alerts from Telegram when send_t2_to_telegram is False
+        if decision.action == "FIRE_T2":
+            s13 = getattr(self.config, "sniper_v13", None)
+            tg_cfg = getattr(self.config, "telegram", None)
+            send_t2 = (
+                bool(getattr(s13, "send_t2_to_telegram", False))
+                if s13 is not None
+                else bool(getattr(tg_cfg, "send_t2_to_telegram", False))
+            )
+            if not send_t2:
+                logger.info(
+                    f"[TG_BRIDGE] FIRE_T2 signal #{decision.sig_id} suppressed from Telegram "
+                    "(send_t2_to_telegram=False; logged to SQLite only)."
+                )
+                return False
 
         # Dedupe via DB sent-marker before sending (P2-8)
         if await self.db.is_signal_broadcast_sent(decision.sig_id):

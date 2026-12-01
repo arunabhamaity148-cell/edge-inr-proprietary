@@ -109,6 +109,7 @@ class TradeStateMachine:
         current_price: float,
         current_state: str = TradeState.ACTIVE.value,
         epsilon: float = 0.0,  # Breakeven buffer (I13: fees + carry + 0.25*ATR)
+        be_offset_r: float = 0.0,  # v1.3 fee-adjusted BE offset in R (e.g. 0.12R)
     ) -> TransitionResult:
         """Evaluate current market price against active futures trade levels.
 
@@ -197,8 +198,11 @@ class TradeStateMachine:
                     )
                 # 2. Take profit 1 check
                 if tp1 > 0.0 and current_price >= tp1:
-                    # Move SL to Breakeven + epsilon (15 bps if fractional)
-                    be_buffer = (entry_price * epsilon) if (0.0 < epsilon < 1.0) else epsilon
+                    # Move SL to fee-adjusted Breakeven (+be_offset_r * R or +epsilon)
+                    be_eps_buf = (entry_price * epsilon) if (0.0 < epsilon < 1.0) else epsilon
+                    risk_dist_be = max(0.0, entry_price - initial_sl)
+                    be_r_buf = (be_offset_r * risk_dist_be) if (math.isfinite(be_offset_r) and be_offset_r > 0.0) else 0.0
+                    be_buffer = max(be_eps_buf, be_r_buf)
                     new_sl = entry_price + be_buffer
                     return TransitionResult(
                         transitioned=True,
@@ -286,8 +290,11 @@ class TradeStateMachine:
                     )
                 # 2. Take profit 1 check (Short TP is strictly BELOW entry)
                 if tp1 > 0.0 and current_price <= tp1:
-                    # Move SL to Breakeven - epsilon (15 bps if fractional)
-                    be_buffer = (entry_price * epsilon) if (0.0 < epsilon < 1.0) else epsilon
+                    # Move SL to fee-adjusted Breakeven (-be_offset_r * R or -epsilon)
+                    be_eps_buf = (entry_price * epsilon) if (0.0 < epsilon < 1.0) else epsilon
+                    risk_dist_be = max(0.0, initial_sl - entry_price)
+                    be_r_buf = (be_offset_r * risk_dist_be) if (math.isfinite(be_offset_r) and be_offset_r > 0.0) else 0.0
+                    be_buffer = max(be_eps_buf, be_r_buf)
                     new_sl = entry_price - be_buffer
                     return TransitionResult(
                         transitioned=True,

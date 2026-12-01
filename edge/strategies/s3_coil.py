@@ -15,9 +15,9 @@ from edge.execution.cost_model import (
     evaluate_b0_cost_gate,
     get_tier_sl_floor_dist,
 )
-from edge.features.indicators import atr, ema
+from edge.features.indicators import atr, compute_ker, ema
 from edge.features.regime import RegimeState
-from edge.features.sniper_edges import MicrostructureSnapshot, compute_bar_delta
+from edge.features.sniper_edges import MicrostructureSnapshot, compute_bar_delta, compute_structural_sl_corridor
 from edge.strategies.confluence import CoreAnchoredConfluence, clip_z, compute_candle_geometry
 
 
@@ -109,6 +109,7 @@ class CoilReleaseScanner:
         atr_1h: float | None = None,
         risk_cfg: Any = None,
         now_ms: int | None = None,
+        sniper_cfg: Any = None,
     ) -> Candidate | None:
         """Scan 15m bars for >=4-bar BBW/KCW coil squeeze breakout under v1.1 microstructure gates."""
         highs = highs_15m if highs_15m is not None else highs_1h
@@ -199,13 +200,33 @@ class CoilReleaseScanner:
         if eff_oi_valid and eff_doi_15m < 0.0:
             return None
 
-        # Wick-Zone SL
+        sniper_on = bool(getattr(sniper_cfg, "enabled", False)) if sniper_cfg is not None else False
+        if sniper_on:
+            ker_10 = compute_ker(c_arr, n=10)
+            if ker_10 < float(getattr(sniper_cfg, "s3_ker_10_15m_min", 0.36) or 0.36):
+                return None
+
+        # Wick-Zone SL (v1.3 10x structural corridor when Sniper Mode enabled)
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
         max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
         tier_floor_dist = get_tier_sl_floor_dist(pair, c_t, tier_sl_floor_bps=floor_map)
 
-        sl_dist = max(tier_floor_dist, min(1.65 * atr15, max(1.30 * atr15, abs(c_t - coil_mid) + 0.35 * atr15)))
+        if sniper_on and getattr(sniper_cfg, "sl_corridor_enabled", True):
+            sl_res = compute_structural_sl_corridor(
+                pair=pair,
+                direction=direction,
+                entry_px=c_t,
+                atr15=atr15,
+                highs_5=h_arr[-5:],
+                lows_5=l_arr[-5:],
+                sl_bounds_pct=getattr(sniper_cfg, "sl_bounds_pct", None),
+            )
+            if not sl_res.passed:
+                return None
+            sl_dist = max(tier_floor_dist, c_t * sl_res.sl_pct)
+        else:
+            sl_dist = max(tier_floor_dist, min(1.65 * atr15, max(1.30 * atr15, abs(c_t - coil_mid) + 0.35 * atr15)))
         sl = c_t - (d * sl_dist)
 
         # TP2 Feasibility Gate (when 1h ATR provided or derivable from highs_1h/lows_1h/closes_1h)
@@ -221,8 +242,10 @@ class CoilReleaseScanner:
         if not b0.passed:
             return None
 
-        tp1 = c_t + d * (1.5 * sl_dist)
-        tp2 = c_t + d * (3.0 * sl_dist)
+        brk_tp1_r = float(getattr(sniper_cfg, "brk_tp1_r", 1.5) or 1.5) if sniper_on else 1.5
+        brk_tp2_r = float(getattr(sniper_cfg, "brk_tp2_r", 2.5) or 2.5) if sniper_on else 3.0
+        tp1 = c_t + d * (brk_tp1_r * sl_dist)
+        tp2 = c_t + d * (brk_tp2_r * sl_dist)
 
         reg = regime if regime is not None else RegimeState("CHOP", "VOL_MED", c_t, c_t, 0.0, 0.5)
         struct_trend = regime_1h.trend if regime_1h is not None else reg.trend

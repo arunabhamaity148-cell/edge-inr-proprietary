@@ -875,6 +875,8 @@ class StrategistService:
                     adx_1h=adx_1h,
                     risk_cfg=self.config.risk,
                     now_ms=bar.close_ts if bar.close_ts > 0 else None,
+                    is_closed=getattr(bar, 'is_closed', True),
+                    sniper_cfg=getattr(self.config, 'sniper_v13', None),
                 )
                 if c2:
                     candidates.append(c2)
@@ -896,6 +898,7 @@ class StrategistService:
                     ts_ms=bar.close_ts if bar.close_ts > 0 else None,
                     schmitt_registry=self._s4_schmitt,
                     risk_cfg=self.config.risk,
+                    sniper_cfg=getattr(self.config, 'sniper_v13', None),
                 )
                 if c4:
                     candidates.append(c4)
@@ -920,11 +923,17 @@ class StrategistService:
                     closes_1h=tail_1h[:, 4] if len(tail_1h) >= 15 else None,
                     risk_cfg=self.config.risk,
                     now_ms=bar.close_ts if bar.close_ts > 0 else None,
+                    sniper_cfg=getattr(self.config, 'sniper_v13', None),
                 )
                 if c3:
                     candidates.append(c3)
 
             # S5 & S6: O(1) intraday VWAP Reclaim & Session ORB Breakout on 15m close
+            adx_1h_prev = (
+                compute_adx_pure(tail_1h[:-1, 2].tolist(), tail_1h[:-1, 3].tolist(), tail_1h[:-1, 4].tolist(), 14)
+                if len(tail_1h) >= 30
+                else None
+            )
             c5 = self.s5_scanner.on_bar_15m(
                 pair=bar.symbol,
                 bar=bar,
@@ -932,6 +941,9 @@ class StrategistService:
                 atr_15=atr_15_val if atr_15_val > 0 else None,
                 risk_cfg=self.config.risk,
                 micro_snapshot=micro_snap,
+                closes_1h=tail_1h[:, 4] if len(tail_1h) >= 11 else None,
+                adx_1h_prev=adx_1h_prev,
+                sniper_cfg=getattr(self.config, 'sniper_v13', None),
             )
             if c5:
                 candidates.append(c5)
@@ -951,6 +963,8 @@ class StrategistService:
                     atr_1h=atr_1h_val,
                     adx_1h=adx_1h,
                     regime_4h=regime,
+                    closes_15m=tail_15m[:, 4] if len(tail_15m) >= 11 else None,
+                    sniper_cfg=getattr(self.config, 'sniper_v13', None),
                 )
                 if c6:
                     candidates.append(c6)

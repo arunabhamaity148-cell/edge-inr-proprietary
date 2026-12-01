@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from datetime import UTC, datetime
 
 from edge.bus.schemas import Bar, Candidate, SubScores
@@ -12,7 +13,12 @@ from edge.execution.cost_model import (
     evaluate_b0_cost_gate,
     get_tier_sl_floor_dist,
 )
-from edge.features.sniper_edges import MicrostructureSnapshot, SymbolMicrostructureState
+from edge.features.indicators import compute_ker
+from edge.features.sniper_edges import (
+    MicrostructureSnapshot,
+    SymbolMicrostructureState,
+    compute_structural_sl_corridor,
+)
 from edge.strategies.confluence import CoreAnchoredConfluence, clip_z
 
 # Session schedule in UTC: name -> (open_minutes_utc, k_min, s_cap)
@@ -88,12 +94,13 @@ class S6ORBScanner:
     VERSION = "2.0"
     TTL_S = 3600
     MAX_HOLD_H = 12
-    __slots__ = ("_confluence", "_micro", "_sessions", "_vwap")
+    __slots__ = ("_closes_15m", "_confluence", "_micro", "_sessions", "_vwap")
 
     def __init__(self) -> None:
         self._sessions: dict[tuple[str, str, str], _SessionORState] = {}
         self._micro: dict[tuple[str, str], SymbolMicrostructureState] = {}
         self._vwap: dict[tuple[str, str], _DailyVWAPTracker] = {}
+        self._closes_15m: dict[tuple[str, str], deque[float]] = {}
         self._confluence = CoreAnchoredConfluence(anchor_t1_z=1.2, anchor_t2_z=1.0)
 
     def _get_state(self, norm_key: str, session_name: str, venue: str = "") -> _SessionORState:
@@ -125,6 +132,8 @@ class S6ORBScanner:
         atr_1h: float | None = None,
         adx_1h: float | None = None,
         regime_4h: object = None,
+        closes_15m: object = None,
+        sniper_cfg: object = None,
     ) -> Candidate | None:
         """Update Asia/London/NY 30m OR state on closed 15m bar and emit v1.1 ORB Candidate."""
         if (
@@ -156,6 +165,9 @@ class S6ORBScanner:
         venue_key = (getattr(bar, "venue", "") or "").strip().lower()
         bar_ts = int(bar.close_ts or bar.open_ts or 0)
 
+        c15_ring = self._closes_15m.setdefault((venue_key, norm_key), deque(maxlen=15))
+        c15_ring.append(bar.close)
+        sniper_on = bool(getattr(sniper_cfg, 'enabled', False)) if sniper_cfg is not None else False
         vwap_trk = self._vwap.setdefault((venue_key, norm_key), _DailyVWAPTracker())
         cur_vwap = float(vwap_px) if (vwap_px is not None and math.isfinite(vwap_px) and vwap_px > 0.0) else vwap_trk.update(bar, day_key)
 
@@ -251,10 +263,39 @@ class S6ORBScanner:
             else:
                 continue
 
+            if sniper_on:
+                ker_src = closes_15m if (closes_15m is not None and len(closes_15m) >= 11) else list(c15_ring)
+                ker_10 = compute_ker(ker_src, n=10)
+                if ker_10 < float(getattr(sniper_cfg, "s6_ker_10_15m_min", 0.38) or 0.38):
+                    continue
+                body = abs(bar.close - bar.open)
+                if body <= 1e-12:
+                    continue
+                if d == 1:
+                    outside_body = max(0.0, bar.close - max(bar.open, st.or_high))
+                else:
+                    outside_body = max(0.0, min(bar.open, st.or_low) - bar.close)
+                if (outside_body / body) < float(getattr(sniper_cfg, "s6_body_outside_orb_min", 0.65) or 0.65):
+                    continue
+
             direction = "LONG" if d == 1 else "SHORT"
             entry_px = bar.close
             tier_floor_dist = get_tier_sl_floor_dist(pair, entry_px, tier_sl_floor_bps=floor_map)
-            sl_dist = max(tier_floor_dist, 1.15 * atr_15, min(s_cap * atr_15, or_30m + (0.20 * atr_15)))
+            if sniper_on and getattr(sniper_cfg, "sl_corridor_enabled", True):
+                swing_dist = max(0.0, (entry_px - st.or_low) if d == 1 else (st.or_high - entry_px))
+                sl_res = compute_structural_sl_corridor(
+                    pair=pair,
+                    direction=direction,
+                    entry_px=entry_px,
+                    atr15=atr_15,
+                    d_swing_5bar_pct=(swing_dist / entry_px) if entry_px > 0 else 0.0,
+                    sl_bounds_pct=getattr(sniper_cfg, "sl_bounds_pct", None),
+                )
+                if not sl_res.passed:
+                    continue
+                sl_dist = max(tier_floor_dist, entry_px * sl_res.sl_pct)
+            else:
+                sl_dist = max(tier_floor_dist, 1.15 * atr_15, min(s_cap * atr_15, or_30m + (0.20 * atr_15)))
             sl = entry_px - (d * sl_dist)
 
             if atr_1h is not None and not check_tp2_feasibility(sl_dist, atr_1h):
@@ -264,8 +305,10 @@ class S6ORBScanner:
             if not b0.passed:
                 continue
 
-            tp1 = entry_px + d * (1.5 * sl_dist)
-            tp2 = entry_px + d * (3.0 * sl_dist)
+            brk_tp1_r = float(getattr(sniper_cfg, "brk_tp1_r", 1.5) or 1.5) if sniper_on else 1.5
+            brk_tp2_r = float(getattr(sniper_cfg, "brk_tp2_r", 2.5) or 2.5) if sniper_on else 3.0
+            tp1 = entry_px + d * (brk_tp1_r * sl_dist)
+            tp2 = entry_px + d * (brk_tp2_r * sl_dist)
             breakout_atr = close_disp / atr_15
 
             z_core = max(1.0, breakout_atr / 0.25)

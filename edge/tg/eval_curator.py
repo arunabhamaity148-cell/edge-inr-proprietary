@@ -317,11 +317,14 @@ class EvalCurator:
         tp2_str = format_price(tp2)
         entry_mid_plain = format_price(entry_mid, include_commas=False)
 
-        # TP levels block (omit TP3 completely if <= 0 or 0% tranche)
+        # TP levels block (v1.3: single 100% TP1 for Mean-Reversion; omit 0% tranches)
         tp_lines = [
             f"🎯 <b>TP1 ({tp1_pct}%):</b> <code>${tp1_str}</code> (<code>+{tp1_pct_gain:.2f}% / +{tp1_r:.1f}R</code>)",
-            f"🚀 <b>TP2 ({tp2_pct}%):</b> <code>${tp2_str}</code> (<code>+{tp2_pct_gain:.2f}% / +{tp2_r:.1f}R</code>)",
         ]
+        if tp2 > 0.0 and tp2_pct > 0:
+            tp_lines.append(
+                f"🚀 <b>TP2 ({tp2_pct}%):</b> <code>${tp2_str}</code> (<code>+{tp2_pct_gain:.2f}% / +{tp2_r:.1f}R</code>)"
+            )
         if tp3 > 0.0 and tp3_pct > 0 and len(c.tp) >= 3:
             tp3_str = format_price(tp3)
             tp_lines.append(
@@ -343,7 +346,11 @@ class EvalCurator:
         coindcx_line = (
             f"• <b>CoinDCX {manual_lev}x:</b> Margin <code>₹{manual_margin_inr:,}</code> @ <code>{manual_lev}x</code> "
             f"| Est. Liq: <code>${format_price(est_liq_px)}</code>{lev_warn}\n"
-            f"• 📱 <b>CoinDCX Tip:</b> Full target TP1 (+{tp1_r:.1f}R) or 2 split ₹{half_margin_inr:,} orders (Order-1 TP1, Order-2 TP2)\n"
+            + (
+                f"• 📱 <b>CoinDCX Tip:</b> Single TP1 100% @ +{tp1_r:.1f}R (no split needed on CoinDCX mobile)\n"
+                if tp2_pct <= 0
+                else f"• 📱 <b>CoinDCX Tip:</b> Full target TP1 (+{tp1_r:.1f}R) or 2 split ₹{half_margin_inr:,} orders (Order-1 TP1, Order-2 TP2)\n"
+            )
         )
 
         card = (

@@ -11,9 +11,15 @@ import numpy as np
 
 from edge.bus.schemas import Candidate, SubScores
 from edge.execution.cost_model import evaluate_b0_cost_gate, get_tier_sl_floor_dist
-from edge.features.indicators import atr
+from edge.features.indicators import atr, compute_wick_and_clv
 from edge.features.regime import RegimeState
-from edge.features.sniper_edges import MicrostructureSnapshot, compute_absorption_ratio, compute_bar_delta
+from edge.features.sniper_edges import (
+    MicrostructureSnapshot,
+    compute_absorption_ratio,
+    compute_bar_delta,
+    compute_sniper_absorption,
+    compute_structural_sl_corridor,
+)
 from edge.strategies.confluence import (
     CoreAnchoredConfluence,
     clip_z,
@@ -59,8 +65,13 @@ class SweepFailScanner:
         closes_1h: np.ndarray | Sequence[float] | None = None,
         risk_cfg: Any = None,
         now_ms: int | None = None,
+        is_closed: bool = True,
+        rvol_tod: float | None = None,
+        sniper_cfg: Any = None,
     ) -> Candidate | None:
-        """Evaluate v1.1 S2-SWEEP trigger with Sweep_d(t), A_t >= 1.25, body_ratio <= 0.45, ADX_1h < 34."""
+        """Evaluate v1.1/v1.3 S2-SWEEP trigger with closed-bar wick/CLV & absorption gates."""
+        if not is_closed:
+            return None
         n = min(len(highs_15m), len(lows_15m), len(opens_15m), len(closes_15m), len(volumes_15m))
         if n < 22:
             return None
@@ -120,8 +131,9 @@ class SweepFailScanner:
 
         if not all(math.isfinite(x) for x in (eff_at, eff_dr, eff_z_div, eff_doi_15m)):
             return None
-        eff_rvol = micro_snapshot.rvol_tod if micro_snapshot is not None else 0.0
-        if not ((eff_at >= 0.85) or (eff_rvol >= 1.60 and body_ratio <= 0.40)):
+        eff_rvol = float(rvol_tod) if rvol_tod is not None else (micro_snapshot.rvol_tod if micro_snapshot is not None else 0.0)
+        sniper_on = bool(getattr(sniper_cfg, 'enabled', False)) if sniper_cfg is not None else False
+        if not sniper_on and not ((eff_at >= 0.85) or (eff_rvol >= 1.60 and body_ratio <= 0.40)):
             return None
         if eff_oi_valid and eff_doi_15m > 0.0030:
             return None
@@ -140,6 +152,9 @@ class SweepFailScanner:
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
         max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
 
+        wc = compute_wick_and_clv(o_t, h_t, l_t, c_t)
+        h20_ref = float(np.max(h_arr[-21:-1]))
+        l20_ref = float(np.min(l_arr[-21:-1]))
         for d in (1, -1):
             swept, wick_extreme = detect_sweep_reclaim(d, opens_15m, highs_15m, lows_15m, closes_15m, atr15)
             if not swept:
@@ -147,18 +162,62 @@ class SweepFailScanner:
             if not ((d * eff_dr >= -0.05) or (-d * eff_z_div >= 1.35)):
                 continue
 
+            if sniper_on:
+                clv_min = float(getattr(sniper_cfg, "clv_min", 0.60) or 0.60)
+                wick_min = float(getattr(sniper_cfg, "wick_ratio_min", 0.45) or 0.45)
+                clv_dir = wc["clv_long"] if d == 1 else wc["clv_short"]
+                wick_dir = wc["lower_wick_ratio"] if d == 1 else wc["upper_wick_ratio"]
+                if clv_dir < clv_min or wick_dir < wick_min:
+                    continue
+                if eff_rvol < float(getattr(sniper_cfg, "s2_rvol_tod_min", 1.75) or 1.75):
+                    continue
+                a_t_sniper = compute_sniper_absorption(eff_rvol, wc["body_eff"], wick_dir)
+                if a_t_sniper < float(getattr(sniper_cfg, "s2_a_t_sniper_min", 0.50) or 0.50):
+                    continue
+                pen_min = float(getattr(sniper_cfg, "s2_sweep_min_atr", 0.15) or 0.15) * atr15
+                pen_max = float(getattr(sniper_cfg, "s2_sweep_max_atr", 0.90) or 0.90) * atr15
+                if d == 1:
+                    pen = l20_ref - l_t
+                    reclosed_inside = c_t > l20_ref
+                else:
+                    pen = h_t - h20_ref
+                    reclosed_inside = c_t < h20_ref
+                if not (pen_min <= pen <= pen_max and reclosed_inside):
+                    continue
+
             direction = "LONG" if d == 1 else "SHORT"
             tier_floor_dist = get_tier_sl_floor_dist(pair, c_t, tier_sl_floor_bps=floor_map)
-            raw_stop_dist = abs(wick_extreme - c_t) + (0.25 * atr15)
-            sl_dist = max(tier_floor_dist, raw_stop_dist)
+            if sniper_on and getattr(sniper_cfg, "sl_corridor_enabled", True):
+                sl_res = compute_structural_sl_corridor(
+                    pair=pair,
+                    direction=direction,
+                    entry_px=c_t,
+                    atr15=atr15,
+                    highs_5=highs_15m[-5:],
+                    lows_5=lows_15m[-5:],
+                    sl_bounds_pct=getattr(sniper_cfg, "sl_bounds_pct", None),
+                )
+                if not sl_res.passed:
+                    continue
+                sl_dist = max(tier_floor_dist, c_t * sl_res.sl_pct)
+            else:
+                raw_stop_dist = abs(wick_extreme - c_t) + (0.25 * atr15)
+                sl_dist = max(tier_floor_dist, raw_stop_dist)
             sl = c_t - (d * sl_dist)
 
             b0 = evaluate_b0_cost_gate(pair, c_t, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
             if not b0.passed:
                 continue
 
-            tp1 = c_t + d * (1.5 * sl_dist)
-            tp2 = c_t + d * (3.0 * sl_dist)
+            if sniper_on:
+                mr_tp1_r = float(getattr(sniper_cfg, "mr_tp1_r", 1.2) or 1.2)
+                tp1 = c_t + d * (mr_tp1_r * sl_dist)
+                tp2 = c_t + d * ((mr_tp1_r + 0.8) * sl_dist)
+                tp_pct_out = [1.0, 0.0, 0.0]
+            else:
+                tp1 = c_t + d * (1.5 * sl_dist)
+                tp2 = c_t + d * (3.0 * sl_dist)
+                tp_pct_out = [0.50, 0.50, 0.0]
 
             z_core = max(1.0, eff_at / 1.5)
             z_abs = clip_z(eff_at - 1.0)
@@ -186,7 +245,7 @@ class SweepFailScanner:
                 entry_hi=float(c_t * 1.001),
                 sl=float(sl),
                 tp=[float(tp1), float(tp2), 0.0],
-                tp_pct=[0.50, 0.50, 0.0],
+                tp_pct=tp_pct_out,
                 risk_pct=float(getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005),
                 notional_inr=5000.0,
                 conf_raw=conf_raw,

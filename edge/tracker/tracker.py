@@ -119,6 +119,10 @@ class TradeTracker:
         poll_interval_s: float = 0.5,
         alert_callback: Callable[[TrackerEvent], Coroutine[Any, Any, None]] | None = None,
         pnl_ledger: Any | None = None,
+        be_offset_r: float = 0.12,
+        time_stop_hours: float = 4.0,
+        time_stop_max_r: float = 0.50,
+        time_stop_abs_pnl_r: float = 0.25,
     ) -> None:
         self.db = db
         self.nats = nats_client
@@ -126,6 +130,10 @@ class TradeTracker:
         self.poll_interval_s = poll_interval_s
         self.alert_callback = alert_callback
         self.pnl_ledger = pnl_ledger
+        self.be_offset_r = float(be_offset_r)
+        self.time_stop_hours = float(time_stop_hours)
+        self.time_stop_max_r = float(time_stop_max_r)
+        self.time_stop_abs_pnl_r = float(time_stop_abs_pnl_r)
         self._running = False
         self._pending_trades: dict[str, dict[str, Any]] = {}
         self._active_trades: dict[str, dict[str, Any]] = ActiveTradesDict(self)
@@ -208,6 +216,8 @@ class TradeTracker:
         trade["entry_price"] = float(fill_price)
         trade["qty"] = resolved_qty
         trade["remaining_qty"] = resolved_qty
+        trade.setdefault("filled_ts_ms", int(time.time() * 1000))
+        trade.setdefault("max_r_seen", 0.0)
         self._active_trades[sig_id] = trade
 
         # Reset tick wick cache to fill price so pre-fill ticks never cause instant false SL/TP (P0-3)
@@ -361,6 +371,7 @@ class TradeTracker:
                     )
                 )
 
+                eff_be_offset_r = float(trade.get("be_offset_r", self.be_offset_r))
                 res = TradeStateMachine.evaluate_step(
                     direction=direction,
                     entry_price=entry_px,
@@ -371,6 +382,7 @@ class TradeTracker:
                     current_price=eval_px,
                     current_state=cur_state,
                     epsilon=epsilon,
+                    be_offset_r=eff_be_offset_r,
                 )
 
                 if res.transitioned:
@@ -380,7 +392,15 @@ class TradeTracker:
                     alert_msg = res.alert_message
                     persist_sl: float | None = res.new_sl
 
-                    if res.new_state == TradeState.TP2_HIT.value and is_two_tranche:
+                    if res.new_state == TradeState.TP1_HIT.value and tp1_frac >= 0.999:
+                        final_state = TradeState.CLOSED.value
+                        is_terminal = True
+                        persist_sl = None
+                        alert_msg = (
+                            f"🎯 TP1 HIT (+{res.r_multiple:.1f}R)! Book 100% single target. "
+                            f"Trade fully closed at {format_price(res.current_price)}."
+                        )
+                    elif res.new_state == TradeState.TP2_HIT.value and is_two_tranche:
                         final_state = TradeState.CLOSED.value
                         is_terminal = True
                         persist_sl = None
@@ -508,6 +528,54 @@ class TradeTracker:
                                     error=str(ledger_err),
                                 )
                         self._active_trades.pop(sig_id, None)
+
+                else:
+                    # v1.3 4-Hour Dead-Trade Time-Stop Advisory
+                    cur_r = TradeStateMachine.calculate_r_multiple(direction, entry_px, initial_sl, current_price)
+                    prev_max_r = float(trade.get("max_r_seen", 0.0) or 0.0)
+                    max_r = max(prev_max_r, cur_r)
+                    trade["max_r_seen"] = max_r
+                    open_ts_ms = int(trade.get("filled_ts_ms") or trade.get("ts_utc") or now_ms)
+                    age_hours = max(0.0, (now_ms - open_ts_ms) / 3_600_000.0)
+                    if (
+                        cur_state == TradeState.ACTIVE.value
+                        and not trade.get("time_stop_alerted")
+                        and age_hours >= self.time_stop_hours
+                        and max_r < self.time_stop_max_r
+                        and abs(cur_r) < self.time_stop_abs_pnl_r
+                    ):
+                        trade["time_stop_alerted"] = True
+                        ts_msg = (
+                            f"⏱️ 4H DEAD-TRADE TIME-STOP ({age_hours:.1f}h): "
+                            f"Max R={max_r:+.2f}R (< +{self.time_stop_max_r:.2f}R), "
+                            f"Current={cur_r:+.2f}R (|PnL| < {self.time_stop_abs_pnl_r:.2f}R). "
+                            f"Consider closing at market ({format_price(current_price)}) to free margin."
+                        )
+                        ts_evt = TrackerEvent(
+                            sig_id=sig_id,
+                            state="TIME_STOP_ADVISORY",
+                            symbol=symbol,
+                            dir=direction,
+                            current_price=current_price,
+                            entry_price=entry_px,
+                            current_sl=current_sl,
+                            tp1=tp1,
+                            tp2=tp2,
+                            r_multiple=cur_r,
+                            message=ts_msg,
+                            ts=now_ms,
+                        )
+                        events.append(ts_evt)
+                        if self.nats is not None:
+                            try:
+                                await self.nats.publish(SUBJECT_TRACKER_EVENT, ts_evt)
+                            except Exception as nats_err:
+                                logger.warning("failed_to_publish_time_stop_event", error=str(nats_err))
+                        if self.alert_callback is not None:
+                            try:
+                                await self.alert_callback(ts_evt)
+                            except Exception as cb_err:
+                                logger.error("time_stop_alert_callback_failed", error=str(cb_err))
 
             except Exception:
                 logger.error("error_evaluating_trade", sig_id=sig_id, exc_info=True)

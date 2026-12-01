@@ -23,7 +23,8 @@ import pytest
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Bar, Candidate, FeatureEvent, Kill, SubScores, VetoDecision, encode
-from edge.config import EdgeConfig, RiskLimitsConfig, load_config
+from dataclasses import replace as _dc_replace
+from edge.config import EdgeConfig, RiskLimitsConfig, SniperV13Config, load_config
 from edge.execution.cost_model import compute_hybrid_atr_hurdle, resolve_tier_floor_pct
 from edge.ingest.binance import BinanceFeed
 from edge.store.db import Database, get_db_connection
@@ -209,7 +210,7 @@ def test_confidence_tiers_and_combined_multiplier_floor():
     assert cfg.veto.min_confidence_half_size == 0.70
     assert cfg.veto.min_confidence_watchlist == 0.65
 
-    engine = VetoEngine(cfg)
+    engine = VetoEngine(_dc_replace(cfg, sniper_v13=SniperV13Config(enabled=False)))
     ctx = GateContext.create_valid()
 
     # T1 (>= 0.78) -> 1.00x

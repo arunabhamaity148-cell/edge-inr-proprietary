@@ -172,8 +172,60 @@ telegram:
   post_close_delay_sec: 15
   manual_margin_inr: 2000
   manual_leverage: 10
+  send_t2_to_telegram: false
 
 resources:
   memory_high_mb: 240
   memory_max_mb: 320
   memory_kill_ratio: 0.85
+
+sniper_v13:
+  enabled: true
+  btc_lead_lag_enabled: true
+  btc_z_5m_veto: 1.50
+  btc_z_15m_veto: 1.25
+  btc_dr_5m_veto: 0.22
+  btc_reclaim_cooldown_s: 900
+  breadth_majors_min: 4
+  breadth_return_15m_pct: 0.0035
+  clv_min: 0.60
+  wick_ratio_min: 0.45
+  s5_a_t_sniper_min: 0.45
+  s5_rvol_tod_min: 1.50
+  s5_dr_min: 0.22
+  s5_htf_ker_1h_block: 0.35
+  s5_htf_adx_1h_block: 25.0
+  s2_a_t_sniper_min: 0.50
+  s2_rvol_tod_min: 1.75
+  s2_sweep_min_atr: 0.15
+  s2_sweep_max_atr: 0.90
+  s3_ker_10_15m_min: 0.36
+  s6_ker_10_15m_min: 0.38
+  s6_body_outside_orb_min: 0.65
+  fire_t1_min_score: 85.0
+  subscore_floor_setup: 82.0
+  subscore_floor_align: 78.0
+  subscore_floor_regime: 75.0
+  subscore_floor_rail: 80.0
+  confluence_bonus_2: 4.0
+  confluence_bonus_3plus: 7.0
+  confluence_window_s: 900
+  send_t2_to_telegram: false
+  max_daily_signals: 3
+  symbol_cooldown_minutes: 90
+  global_cooldown_minutes: 30
+  sl_corridor_enabled: true
+  min_liq_buffer_ratio: 2.30
+  sl_bounds_pct:
+    BTC: [0.0100, 0.0220]
+    ETH: [0.0115, 0.0250]
+    SOL: [0.0130, 0.0280]
+    DEFAULT: [0.0140, 0.0280]
+    MEME: [0.0140, 0.0300]
+  mr_tp1_r: 1.2
+  brk_tp1_r: 1.5
+  brk_tp2_r: 2.5
+  be_offset_r: 0.12
+  time_stop_hours: 4.0
+  time_stop_max_r: 0.50
+  time_stop_abs_pnl_r: 0.25

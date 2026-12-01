@@ -33,6 +33,7 @@ except (ImportError, RuntimeError, AttributeError) as exc:
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
+    Bar,
     Candidate,
     DepthEvent,
     FeatureEvent,
@@ -67,6 +68,7 @@ from edge.health.watchdog import normalize_proc_name
 from edge.news.harvester import NewsIntensityTracker
 from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import KillFunnelTracker, get_db_connection
+from edge.features.sniper_edges import BTCLeadLagState
 from edge.veto.gates import GateContext, VetoEngine
 from edge.veto.ledger import VetoLedger
 from edge.veto.risk_caps import EWMABetaTracker, OpenPositionRisk
@@ -139,6 +141,11 @@ class VetoService:
         self._kill_switch_active: bool = False
         self.paused: bool = False
         self._beta_tracker = EWMABetaTracker()
+        _s13_cfg = getattr(self.engine.config, 'sniper_v13', None)
+        self._btc_lead_lag = BTCLeadLagState(
+            cooldown_s=float(getattr(_s13_cfg, 'btc_reclaim_cooldown_s', 900) or 900),
+            breadth_return_15m_pct=float(getattr(_s13_cfg, 'breadth_return_15m_pct', 0.0035) or 0.0035),
+        )
 
         self._last_event_ts: float = time.time()
         if not getattr(self.engine.config.veto, "news_guard_enabled", True):
@@ -399,6 +406,25 @@ class VetoService:
             self._kill_switch_active = True
             self.paused = True
             logger.critical(f"[VETO] 🛑 Failed to read killswitch from DB on startup, failing closed (paused): {e}")
+
+    async def on_bar_msg(self, raw_bytes: bytes) -> None:
+        self._last_event_ts = time.time()
+        try:
+            bar = decode(raw_bytes, Bar)
+            if bar.timeframe in ("1m", "15m") and getattr(bar, "is_closed", True):
+                self._btc_lead_lag.on_bar(
+                    symbol=bar.symbol,
+                    timeframe=bar.timeframe,
+                    close=bar.close,
+                    volume=bar.volume,
+                    taker_buy_vol=getattr(bar, "taker_buy_vol", 0.0) or 0.0,
+                    high=bar.high,
+                    low=bar.low,
+                    close_ts=bar.close_ts,
+                    is_closed=bar.is_closed,
+                )
+        except Exception as exc:
+            logger.debug(f"[VETO] Bar decode error: {exc}")
 
     async def on_tick_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -1098,6 +1124,10 @@ class VetoService:
             rvol_tod=float(getattr(candidate, "rvol_tod", 0.0) or 0.0),
             directional_delta_ratio=(1.0 if candidate.dir.upper() == "LONG" else -1.0) * float(getattr(candidate, "bar_dr", 0.0) or 0.0),
             now_s=now,
+            btc_lead_lag=self._btc_lead_lag.snapshot(now_s=now),
+            atr_15_pct=(float(getattr(candidate, 'atr_15', 0.0) or 0.0) / max(1e-9, (candidate.entry_lo + candidate.entry_hi) / 2.0))
+            if float(getattr(candidate, 'atr_15', 0.0) or 0.0) > 0.0
+            else None,
         )
 
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
@@ -1152,6 +1182,15 @@ class VetoService:
                 open_position_risks=open_position_risks,
                 db_risk_metrics=db_risk_metrics,
             )
+            conf_bonus, has_conflict, conflict_reason = self.engine.confluence_tracker.evaluate_and_record(
+                pair=cand.pair,
+                direction=cand.dir,
+                strat=cand.strat,
+                ts_s=ctx.now_s if ctx.now_s is not None else time.time(),
+            )
+            ctx.confluence_bonus_pts = conf_bonus
+            ctx.signal_conflict = has_conflict
+            ctx.signal_conflict_reason = conflict_reason
             decision = self.engine.evaluate(cand, ctx)
 
             if decision.passed:
@@ -1299,6 +1338,7 @@ async def main() -> None:
     await bus.subscribe(SUBJECT_V2_SIGNAL, svc.on_candidate_msg)
 
     # Subscribe to live market context feeds
+    await bus.subscribe("v2.bar.>", svc.on_bar_msg)
     await bus.subscribe("v2.tick.>", svc.on_tick_msg)
     await bus.subscribe("v2.depth.>", svc.on_depth_msg)
     await bus.subscribe("v2.funding.>", svc.on_funding_msg)

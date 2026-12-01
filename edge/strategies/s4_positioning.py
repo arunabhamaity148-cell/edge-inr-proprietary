@@ -19,6 +19,7 @@ from edge.features.sniper_edges import (
     compute_absorption_ratio,
     compute_bar_delta,
     compute_kaufman_er,
+    compute_structural_sl_corridor,
 )
 from edge.strategies.confluence import CoreAnchoredConfluence, clip_z, detect_sweep_reclaim
 
@@ -119,6 +120,7 @@ class PositioningFadeScanner:
         ts_ms: int | float | None = None,
         schmitt_registry: dict[tuple[str, str], SchmittEpisodeState] | None = None,
         risk_cfg: Any = None,
+        sniper_cfg: Any = None,
     ) -> Candidate | None:
         """Scan S4 Positioning Fade with Hard Veto, Schmitt Trigger, Settlement Suppression, and Sweep_d."""
         highs = highs_15m if highs_15m is not None else highs_1h
@@ -241,16 +243,33 @@ class PositioningFadeScanner:
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
         max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
+        sniper_on = bool(getattr(sniper_cfg, "enabled", False)) if sniper_cfg is not None else False
         tier_floor_dist = get_tier_sl_floor_dist(pair, current_px, tier_sl_floor_bps=floor_map)
-        sl_dist = max(tier_floor_dist, abs(wick_extreme - current_px) + (0.25 * atr15))
+        if sniper_on and getattr(sniper_cfg, "sl_corridor_enabled", True):
+            sl_res = compute_structural_sl_corridor(
+                pair=pair,
+                direction=direction,
+                entry_px=current_px,
+                atr15=atr15,
+                highs_5=highs[-5:],
+                lows_5=lows[-5:],
+                sl_bounds_pct=getattr(sniper_cfg, "sl_bounds_pct", None),
+            )
+            if not sl_res.passed:
+                return None
+            sl_dist = max(tier_floor_dist, current_px * sl_res.sl_pct)
+        else:
+            sl_dist = max(tier_floor_dist, abs(wick_extreme - current_px) + (0.25 * atr15))
         sl = current_px - (d * sl_dist)
 
         b0 = evaluate_b0_cost_gate(pair, current_px, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
         if not b0.passed:
             return None
 
-        tp1 = current_px + d * (1.5 * sl_dist)
-        tp2 = current_px + d * (3.0 * sl_dist)
+        brk_tp1_r = float(getattr(sniper_cfg, "brk_tp1_r", 1.5) or 1.5) if sniper_on else 1.5
+        brk_tp2_r = float(getattr(sniper_cfg, "brk_tp2_r", 2.5) or 2.5) if sniper_on else 3.0
+        tp1 = current_px + d * (brk_tp1_r * sl_dist)
+        tp2 = current_px + d * (brk_tp2_r * sl_dist)
 
         scorer = cls._CONFLUENCE
         if confluence_cfg is not None:

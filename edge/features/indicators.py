@@ -208,3 +208,67 @@ def vwap(prices: np.ndarray, volumes: np.ndarray) -> float:
         return float(prices[-1]) if len(prices) > 0 else 0.0
     res = float(np.sum(prices * volumes) / total_vol)
     return res if math.isfinite(res) else 0.0
+
+
+def compute_ker(closes: np.ndarray | list[float] | tuple[float, ...], n: int = 10) -> float:
+    """Zero-cost Kaufman Efficiency Ratio over `n` bars: |C_t - C_{t-n}| / sum(|C_i - C_{i-1}|).
+
+    Returns a value in [0.0, 1.0]; returns 0.0 on insufficient or non-finite data.
+    """
+    period = max(1, int(n))
+    total = len(closes)
+    if total < period + 1:
+        return 0.0
+    start = total - period - 1
+    c_start = float(closes[start])
+    c_end = float(closes[-1])
+    if not (math.isfinite(c_start) and math.isfinite(c_end)):
+        return 0.0
+    direction = abs(c_end - c_start)
+    volatility = 0.0
+    prev = c_start
+    for i in range(start + 1, total):
+        cur = float(closes[i])
+        if not math.isfinite(cur):
+            return 0.0
+        volatility += abs(cur - prev)
+        prev = cur
+    if volatility <= 1e-12:
+        return 0.0
+    return float(max(0.0, min(1.0, direction / volatility)))
+
+
+def compute_wick_and_clv(
+    o: float,
+    h: float,
+    l: float,
+    c: float,
+) -> dict[str, float]:
+    """Compute zero-cost candle wick ratios, body efficiency, and Close Location Values (CLV).
+
+    Returns dict with keys:
+      bar_range, body_eff, upper_wick_ratio, lower_wick_ratio, clv_long, clv_short.
+    """
+    if not (math.isfinite(o) and math.isfinite(h) and math.isfinite(l) and math.isfinite(c)) or h <= l:
+        return {
+            "bar_range": 0.0,
+            "body_eff": 0.0,
+            "upper_wick_ratio": 0.0,
+            "lower_wick_ratio": 0.0,
+            "clv_long": 0.0,
+            "clv_short": 0.0,
+        }
+    bar_range = max(h - l, 1e-12)
+    body_eff = max(0.0, min(1.0, abs(c - o) / bar_range))
+    upper_wick = max(0.0, h - max(o, c))
+    lower_wick = max(0.0, min(o, c) - l)
+    clv_long = max(0.0, min(1.0, (c - l) / bar_range))
+    clv_short = max(0.0, min(1.0, (h - c) / bar_range))
+    return {
+        "bar_range": bar_range,
+        "body_eff": body_eff,
+        "upper_wick_ratio": upper_wick / bar_range,
+        "lower_wick_ratio": lower_wick / bar_range,
+        "clv_long": clv_long,
+        "clv_short": clv_short,
+    }

@@ -199,6 +199,7 @@ class TelegramConfig:
     post_close_delay_sec: int = 15
     manual_margin_inr: int = 2000
     manual_leverage: int = 10
+    send_t2_to_telegram: bool = False
 
 
 @dataclass(frozen=True)
@@ -216,6 +217,65 @@ class ConfluenceConfig:
     logistic_mid: float = 0.35
 
 
+
+@dataclass(frozen=True)
+class SniperV13Config:
+    """v1.3.0 High-Accuracy Sniper Mode configuration."""
+
+    enabled: bool = True
+    btc_lead_lag_enabled: bool = True
+    btc_z_5m_veto: float = 1.50
+    btc_z_15m_veto: float = 1.25
+    btc_dr_5m_veto: float = 0.22
+    btc_reclaim_cooldown_s: int = 900
+    breadth_majors_min: int = 4
+    breadth_return_15m_pct: float = 0.0035
+    clv_min: float = 0.60
+    wick_ratio_min: float = 0.45
+    s5_a_t_sniper_min: float = 0.45
+    s5_rvol_tod_min: float = 1.50
+    s5_dr_min: float = 0.22
+    s5_htf_ker_1h_block: float = 0.35
+    s5_htf_adx_1h_block: float = 25.0
+    s2_a_t_sniper_min: float = 0.50
+    s2_rvol_tod_min: float = 1.75
+    s2_sweep_min_atr: float = 0.15
+    s2_sweep_max_atr: float = 0.90
+    s3_ker_10_15m_min: float = 0.36
+    s6_ker_10_15m_min: float = 0.38
+    s6_body_outside_orb_min: float = 0.65
+    fire_t1_min_score: float = 85.0
+    subscore_floor_setup: float = 82.0
+    subscore_floor_align: float = 78.0
+    subscore_floor_regime: float = 75.0
+    subscore_floor_rail: float = 80.0
+    confluence_bonus_2: float = 4.0
+    confluence_bonus_3plus: float = 7.0
+    confluence_window_s: int = 900
+    send_t2_to_telegram: bool = False
+    max_daily_signals: int = 3
+    symbol_cooldown_minutes: int = 90
+    global_cooldown_minutes: int = 30
+    sl_corridor_enabled: bool = True
+    min_liq_buffer_ratio: float = 2.30
+    sl_bounds_pct: dict[str, list[float]] = field(
+        default_factory=lambda: {
+            "BTC": [0.0100, 0.0220],
+            "ETH": [0.0115, 0.0250],
+            "SOL": [0.0130, 0.0280],
+            "DEFAULT": [0.0140, 0.0280],
+            "MEME": [0.0140, 0.0300],
+        }
+    )
+    mr_tp1_r: float = 1.2
+    brk_tp1_r: float = 1.5
+    brk_tp2_r: float = 2.5
+    be_offset_r: float = 0.12
+    time_stop_hours: float = 4.0
+    time_stop_max_r: float = 0.50
+    time_stop_abs_pnl_r: float = 0.25
+
+
 @dataclass(frozen=True)
 class EdgeConfig:
     env: str = "paper"  # "production" | "paper" | "test" | "backtest"
@@ -230,6 +290,7 @@ class EdgeConfig:
     confluence: ConfluenceConfig = field(default_factory=ConfluenceConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     resources: SystemResourceConfig = field(default_factory=SystemResourceConfig)
+    sniper_v13: SniperV13Config = field(default_factory=SniperV13Config)
     default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
 
 
@@ -464,6 +525,19 @@ def validate_config(config: EdgeConfig) -> None:
         )
     if not (0.50 < res.memory_kill_ratio <= 1.0):
         raise ConfigValidationError(f"memory_kill_ratio ({res.memory_kill_ratio}) must be in (0.50, 1.0]")
+
+
+    # v1.3 Sniper Mode validation
+    s13 = config.sniper_v13
+    if not (50.0 <= s13.fire_t1_min_score <= 100.0):
+        raise ConfigValidationError(f"sniper_v13.fire_t1_min_score ({s13.fire_t1_min_score}) must be in [50, 100]")
+    if s13.min_liq_buffer_ratio < 1.0:
+        raise ConfigValidationError(f"sniper_v13.min_liq_buffer_ratio ({s13.min_liq_buffer_ratio}) must be >= 1.0")
+    if s13.max_daily_signals < 1:
+        raise ConfigValidationError("sniper_v13.max_daily_signals must be >= 1")
+    for sym_k, bounds in s13.sl_bounds_pct.items():
+        if len(bounds) != 2 or bounds[0] <= 0.0 or bounds[0] >= bounds[1]:
+            raise ConfigValidationError(f"sniper_v13.sl_bounds_pct[{sym_k}] invalid: {bounds}")
 
     # NATS & DB paths
     if not config.nats.url:

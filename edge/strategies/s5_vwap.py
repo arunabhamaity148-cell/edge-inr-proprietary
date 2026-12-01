@@ -10,10 +10,13 @@ from datetime import UTC, datetime
 
 from edge.bus.schemas import Bar, Candidate, SubScores
 from edge.execution.cost_model import evaluate_b0_cost_gate, get_tier_sl_floor_dist
+from edge.features.indicators import compute_ker, compute_wick_and_clv
 from edge.features.sniper_edges import (
     MicrostructureSnapshot,
     SymbolMicrostructureState,
     compute_kaufman_er,
+    compute_sniper_absorption,
+    compute_structural_sl_corridor,
 )
 from edge.strategies.confluence import CoreAnchoredConfluence, clip_z
 
@@ -101,8 +104,16 @@ class S5VWAPScanner:
         absorption_ratio: float | None = None,
         dr: float | None = None,
         er_16: float | None = None,
+        rvol_tod: float | None = None,
+        z_cvd_div: float | None = None,
+        closes_1h: object = None,
+        ker_1h: float | None = None,
+        adx_1h_prev: float | None = None,
+        sniper_cfg: object = None,
     ) -> Candidate | None:
-        """Update O(1) VWAP state on closed 15m bar and return Candidate under v1.1 triggers."""
+        """Update O(1) VWAP state on closed 15m bar and return Candidate under v1.1/v1.3 triggers."""
+        if not getattr(bar, "is_closed", True):
+            return None
         if (
             not (
                 math.isfinite(bar.open)
@@ -226,38 +237,108 @@ class S5VWAPScanner:
             return None
 
         d = -1 if prev_z_vwap > 0.0 else 1
-        if (d * eff_dr) < 0.0:
-            return None
-        if not (eff_at >= 0.80 or (d * eff_dr) >= 0.12):
-            return None
-
         direction = "SHORT" if d == -1 else "LONG"
+        sniper_on = bool(getattr(sniper_cfg, "enabled", False)) if sniper_cfg is not None else False
+        eff_rvol = (
+            float(rvol_tod)
+            if rvol_tod is not None
+            else (micro_snapshot.rvol_tod if micro_snapshot is not None else snap_fallback.rvol_tod)
+        )
+        eff_z_div = (
+            float(z_cvd_div)
+            if z_cvd_div is not None
+            else (micro_snapshot.z_cvd_div if micro_snapshot is not None else snap_fallback.z_cvd_div)
+        )
+
+        if sniper_on:
+            wc = compute_wick_and_clv(bar.open, bar.high, bar.low, bar.close)
+            clv_min = float(getattr(sniper_cfg, "clv_min", 0.60) or 0.60)
+            wick_min = float(getattr(sniper_cfg, "wick_ratio_min", 0.45) or 0.45)
+            clv_dir = wc["clv_short"] if d == -1 else wc["clv_long"]
+            wick_dir = wc["upper_wick_ratio"] if d == -1 else wc["lower_wick_ratio"]
+            if clv_dir < clv_min or wick_dir < wick_min:
+                return None
+            a_t_sniper = compute_sniper_absorption(eff_rvol, wc["body_eff"], wick_dir)
+            if a_t_sniper < float(getattr(sniper_cfg, "s5_a_t_sniper_min", 0.45) or 0.45):
+                return None
+            if eff_rvol < float(getattr(sniper_cfg, "s5_rvol_tod_min", 1.50) or 1.50):
+                return None
+            min_dr = float(getattr(sniper_cfg, "s5_dr_min", 0.22) or 0.22)
+            if not ((d * eff_dr) >= min_dr or (-d * eff_z_div) >= 1.35):
+                return None
+
+            # 1H HTF Shield: block counter-trend fade when 1H is in strong expansion
+            eff_ker_1h = (
+                float(ker_1h)
+                if (ker_1h is not None and math.isfinite(ker_1h))
+                else (compute_ker(closes_1h, n=10) if (closes_1h is not None and len(closes_1h) >= 11) else 0.0)
+            )
+            htf_trend = 0
+            if closes_1h is not None and len(closes_1h) >= 11:
+                c1h_diff = float(closes_1h[-1]) - float(closes_1h[-11])
+                htf_trend = 1 if c1h_diff > 0.0 else (-1 if c1h_diff < 0.0 else 0)
+            ker_block = float(getattr(sniper_cfg, "s5_htf_ker_1h_block", 0.35) or 0.35)
+            adx_block = float(getattr(sniper_cfg, "s5_htf_adx_1h_block", 25.0) or 25.0)
+            adx_rising = (
+                math.isfinite(adx_1h)
+                and adx_1h >= adx_block
+                and (adx_1h_prev is None or (math.isfinite(adx_1h_prev) and adx_1h > adx_1h_prev))
+            )
+            htf_expanding = (eff_ker_1h >= ker_block) or adx_rising
+            if htf_expanding and (htf_trend == -d or (htf_trend == 0 and adx_rising)):
+                return None
+        else:
+            if (d * eff_dr) < 0.0:
+                return None
+            if not (eff_at >= 0.80 or (d * eff_dr) >= 0.12):
+                return None
+
         entry_px = bar.close
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
         floor_map = getattr(risk_cfg, "tier_sl_floor_bps", None) if risk_cfg is not None else None
         max_cr = float(getattr(risk_cfg, "max_cost_ratio", 0.20) or 0.20)
         tier_floor_dist = get_tier_sl_floor_dist(pair, entry_px, tier_sl_floor_bps=floor_map)
 
-        if d == -1:
-            bar_ext_dist = max(0.0, bar.high - entry_px) + (0.35 * eff_atr)
-            sl_dist = max(tier_floor_dist, bar_ext_dist)
-            sl = entry_px + sl_dist
-            tp1 = vwap
-            tp2 = vwap - (0.75 * sigma_vwap)
-            reward_tp1 = entry_px - tp1
-            reward_tp2 = entry_px - tp2
+        if sniper_on and getattr(sniper_cfg, "sl_corridor_enabled", True):
+            swing_dist = max(0.0, (bar.high - entry_px) if d == -1 else (entry_px - bar.low))
+            sl_res = compute_structural_sl_corridor(
+                pair=pair,
+                direction=direction,
+                entry_px=entry_px,
+                atr15=eff_atr,
+                d_swing_5bar_pct=(swing_dist / entry_px) if entry_px > 0 else 0.0,
+                sl_bounds_pct=getattr(sniper_cfg, "sl_bounds_pct", None),
+            )
+            if not sl_res.passed:
+                return None
+            sl_dist = max(tier_floor_dist, entry_px * sl_res.sl_pct)
+            sl = entry_px - (d * sl_dist)
+            mr_tp1_r = float(getattr(sniper_cfg, "mr_tp1_r", 1.2) or 1.2)
+            tp1 = entry_px + d * (mr_tp1_r * sl_dist)
+            tp2 = entry_px + d * ((mr_tp1_r + 0.8) * sl_dist)
+            tp_pct_out = [1.0, 0.0, 0.0]
         else:
-            bar_ext_dist = max(0.0, entry_px - bar.low) + (0.35 * eff_atr)
-            sl_dist = max(tier_floor_dist, bar_ext_dist)
-            sl = entry_px - sl_dist
-            tp1 = vwap
-            tp2 = vwap + (0.75 * sigma_vwap)
-            reward_tp1 = tp1 - entry_px
-            reward_tp2 = tp2 - entry_px
+            if d == -1:
+                bar_ext_dist = max(0.0, bar.high - entry_px) + (0.35 * eff_atr)
+                sl_dist = max(tier_floor_dist, bar_ext_dist)
+                sl = entry_px + sl_dist
+                tp1 = vwap
+                tp2 = vwap - (0.75 * sigma_vwap)
+                reward_tp1 = entry_px - tp1
+                reward_tp2 = entry_px - tp2
+            else:
+                bar_ext_dist = max(0.0, entry_px - bar.low) + (0.35 * eff_atr)
+                sl_dist = max(tier_floor_dist, bar_ext_dist)
+                sl = entry_px - sl_dist
+                tp1 = vwap
+                tp2 = vwap + (0.75 * sigma_vwap)
+                reward_tp1 = tp1 - entry_px
+                reward_tp2 = tp2 - entry_px
 
-        # Require TP1 >= 0.75R and TP2 >= 1.50R (beyond TP1 in trade direction)
-        if reward_tp1 < (0.75 * sl_dist) or reward_tp2 < (1.50 * sl_dist) or reward_tp2 <= reward_tp1:
-            return None
+            # Require TP1 >= 0.75R and TP2 >= 1.50R (beyond TP1 in trade direction)
+            if reward_tp1 < (0.75 * sl_dist) or reward_tp2 < (1.50 * sl_dist) or reward_tp2 <= reward_tp1:
+                return None
+            tp_pct_out = [0.50, 0.50, 0.0]
 
         # Hard Cost Gate B0
         b0 = evaluate_b0_cost_gate(pair, entry_px, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
@@ -288,7 +369,7 @@ class S5VWAPScanner:
             entry_hi=float(entry_px * 1.0005),
             sl=float(sl),
             tp=[float(tp1), float(tp2), 0.0],
-            tp_pct=[0.50, 0.50, 0.0],
+            tp_pct=tp_pct_out,
             risk_pct=float(getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005),
             notional_inr=5000.0,
             conf_raw=conf_raw,

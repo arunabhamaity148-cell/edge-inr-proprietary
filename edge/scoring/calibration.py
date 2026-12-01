@@ -7,6 +7,7 @@ Blueprint §3.6:
 - Penalty ladder integration: C_final = C_cal * product(1 - penalty_i).
 """
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -133,11 +134,12 @@ class CalibrationBin:
 class CompositeScorer:
     """Computes raw confidence C_raw and applies isotonic probability calibration."""
 
-    W_SETUP = 0.30
-    W_ALIGN = 0.20
+    # v1.3 Anti-Weak-Link Weighted Geometric Mean weights (sum = 1.0)
+    W_SETUP = 0.35
+    W_ALIGN = 0.30
     W_REGIME = 0.20
     W_RAIL = 0.15
-    W_NEWS = 0.15
+    W_NEWS = 0.00
 
     def __init__(self, is_fitted: bool = False):
         self.is_fitted = is_fitted
@@ -152,16 +154,57 @@ class CompositeScorer:
         self.cal_knots = cal_k
         self.is_fitted = True
 
-    def compute_raw(self, subs: SubScores) -> float:
-        """Compute raw confidence C_raw from component sub-scores."""
-        c_raw = (
-            self.W_SETUP * subs.setup
-            + self.W_ALIGN * subs.align
-            + self.W_REGIME * subs.regime
-            + self.W_RAIL * subs.rail
-            + self.W_NEWS * subs.news
+    @staticmethod
+    def _to_100(val: float) -> float:
+        if not math.isfinite(val) or val <= 0.0:
+            return 1e-6
+        return float(min(100.0, val * 100.0 if val <= 1.0 else val))
+
+    def compute_geometric_score(self, subs: SubScores) -> float:
+        """Compute v1.3 Anti-Weak-Link Weighted Geometric Mean scaled to [0, 100].
+
+        score_geom = exp(0.35*ln(setup) + 0.30*ln(align) + 0.20*ln(regime) + 0.15*ln(rail)).
+        """
+        s = self._to_100(subs.setup)
+        a = self._to_100(subs.align)
+        g = self._to_100(subs.regime)
+        r = self._to_100(subs.rail)
+        score = math.exp(
+            self.W_SETUP * math.log(s)
+            + self.W_ALIGN * math.log(a)
+            + self.W_REGIME * math.log(g)
+            + self.W_RAIL * math.log(r)
         )
-        return float(np.clip(c_raw, 0.0, 1.0))
+        return round(float(max(0.0, min(100.0, score))), 2)
+
+    def check_subscore_floors(
+        self,
+        subs: SubScores,
+        *,
+        setup_min: float = 82.0,
+        align_min: float = 78.0,
+        regime_min: float = 75.0,
+        rail_min: float = 80.0,
+    ) -> tuple[bool, list[str]]:
+        """Verify hard v1.3 sub-score floors (0-100 scale)."""
+        failures: list[str] = []
+        s = self._to_100(subs.setup)
+        a = self._to_100(subs.align)
+        g = self._to_100(subs.regime)
+        r = self._to_100(subs.rail)
+        if s < setup_min:
+            failures.append(f"VETO_SUBSCORE_FLOOR_SETUP_{s:.1f}_LT_{setup_min:.0f}")
+        if a < align_min:
+            failures.append(f"VETO_SUBSCORE_FLOOR_ALIGN_{a:.1f}_LT_{align_min:.0f}")
+        if g < regime_min:
+            failures.append(f"VETO_SUBSCORE_FLOOR_REGIME_{g:.1f}_LT_{regime_min:.0f}")
+        if r < rail_min:
+            failures.append(f"VETO_SUBSCORE_FLOOR_RAIL_{r:.1f}_LT_{rail_min:.0f}")
+        return len(failures) == 0, failures
+
+    def compute_raw(self, subs: SubScores) -> float:
+        """Compute raw confidence C_raw in [0, 1] via v1.3 Weighted Geometric Mean."""
+        return float(np.clip(self.compute_geometric_score(subs) / 100.0, 0.0, 1.0))
 
     def calibrate(self, c_raw: float) -> float:
         """Apply piecewise-linear isotonic interpolation C_cal = isotonic(C_raw) if fitted."""

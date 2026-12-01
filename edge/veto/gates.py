@@ -45,7 +45,13 @@ from typing import Any
 from edge.bus.schemas import Candidate, VetoDecision
 from edge.config import EdgeConfig
 from edge.execution.cost_model import get_tier_ev_hurdle_bps
+from edge.features.sniper_edges import (
+    BTCLeadLagSnapshot,
+    compute_structural_sl_corridor,
+    evaluate_btc_lead_lag_veto,
+)
 from edge.scoring.calibration import CompositeScorer
+from edge.strategies.confluence import MultiStrategyConfluenceTracker
 from edge.veto.risk_caps import evaluate_signed_g17, extract_base_symbol
 
 logger = logging.getLogger("edge.veto.gates")
@@ -135,6 +141,14 @@ class GateContext:
     enforce_budget: bool = False
     record_budget_signal: bool = False
 
+    # v1.3 Sniper Mode context
+    btc_lead_lag: BTCLeadLagSnapshot | None = None
+    confluence_bonus_pts: float = 0.0
+    signal_conflict: bool = False
+    signal_conflict_reason: str = ""
+    d_swing_5bar_pct: float | None = None
+    atr_15_pct: float | None = None
+
     @classmethod
     def create_valid(cls, **kwargs: Any) -> GateContext:
         """Create a baseline passing market context for testing/simulation (P1-32)."""
@@ -177,11 +191,13 @@ class BudgetController:
         "_dead_zone_q_boost",
         "_last_sl_ts",
         "_last_sl_ts_by_sym",
+        "_max_daily_signals",
         "_max_q",
         "_max_strat_24h",
         "_max_sym_4h",
         "_max_sym_24h",
         "_min_global_spacing_s",
+        "_symbol_cooldown_s",
         "_min_q",
         "_pair_dir_lock_until",
         "_pair_lock_s",
@@ -190,13 +206,21 @@ class BudgetController:
         "_target_n24",
     )
 
-    def __init__(self, veto_cfg: Any = None) -> None:
+    def __init__(self, veto_cfg: Any = None, sniper_cfg: Any = None) -> None:
         self._base_q: float = float(getattr(veto_cfg, "budget_q_base", 72.0) or 72.0)
         self._min_q: float = float(getattr(veto_cfg, "budget_q_min", 62.0) or 62.0)
         self._max_q: float = float(getattr(veto_cfg, "budget_q_max", 88.0) or 88.0)
         self._target_n24: int = int(getattr(veto_cfg, "budget_target_n24", 5) or 5)
         self._dead_zone_q_boost: float = float(getattr(veto_cfg, "budget_dead_zone_q_boost", 10.0) or 10.0)
-        spacing_min = int(getattr(veto_cfg, "min_global_spacing_min", 45) or 45)
+        sniper_on = bool(getattr(sniper_cfg, "enabled", False)) if sniper_cfg is not None else False
+        if sniper_on:
+            spacing_min = int(getattr(sniper_cfg, "global_cooldown_minutes", 30) or 30)
+            self._max_daily_signals: int = int(getattr(sniper_cfg, "max_daily_signals", 3) or 3)
+            self._symbol_cooldown_s: float = float(int(getattr(sniper_cfg, "symbol_cooldown_minutes", 90) or 90) * 60)
+        else:
+            spacing_min = int(getattr(veto_cfg, "min_global_spacing_min", 45) or 45)
+            self._max_daily_signals = 0
+            self._symbol_cooldown_s = 0.0
         self._min_global_spacing_s: float = float(spacing_min * 60)
         self._max_strat_24h: int = int(getattr(veto_cfg, "max_strategy_per_24h", 2) or 2)
         self._max_sym_4h: int = int(getattr(veto_cfg, "max_symbol_per_4h", 1) or 1)
@@ -277,7 +301,17 @@ class BudgetController:
         if now_s < lock_until:
             reasons.append(f"BUDGET_PAIR_DIR_24H_SL_LOCK_{base}_{dir_u}")
 
-        # Global spacing >= 45m (2x = 90m if SL occurred since last fired signal)
+        # v1.3 Anti-churn daily signal cap (max_daily_signals = 3)
+        if self._max_daily_signals > 0 and len(self._signals) >= self._max_daily_signals:
+            reasons.append(f"BUDGET_MAX_DAILY_SIGNALS_{len(self._signals)}_GE_{self._max_daily_signals}")
+
+        # v1.3 Symbol cooldown (90m)
+        if self._symbol_cooldown_s > 0.0:
+            sym_recent = [ts for ts, b, _, _ in self._signals if b == base and (now_s - ts) < self._symbol_cooldown_s]
+            if sym_recent:
+                reasons.append(f"BUDGET_SYMBOL_COOLDOWN_90M_{base}")
+
+        # Global spacing >= 45m (or 30m in Sniper Mode; 2x if SL occurred since last fired signal)
         if self._signals:
             last_sig_ts = self._signals[-1][0]
             eff_global_spacing = (
@@ -315,7 +349,13 @@ class VetoEngine:
     def __init__(self, config: EdgeConfig) -> None:
         self.config = config
         self.scorer = CompositeScorer()
-        self.budget_controller = BudgetController(getattr(config, "veto", None))
+        sniper_cfg = getattr(config, "sniper_v13", None)
+        self.budget_controller = BudgetController(getattr(config, "veto", None), sniper_cfg=sniper_cfg)
+        self.confluence_tracker = MultiStrategyConfluenceTracker(
+            window_s=float(getattr(sniper_cfg, "confluence_window_s", 900) or 900),
+            bonus_2=float(getattr(sniper_cfg, "confluence_bonus_2", 4.0) or 4.0),
+            bonus_3plus=float(getattr(sniper_cfg, "confluence_bonus_3plus", 7.0) or 7.0),
+        )
         self.news_guard_enabled: bool = getattr(config.veto, "news_guard_enabled", True)
         if not self.news_guard_enabled:
             logger.warning("[VETO] News Guard is DISABLED (A/B Test).")
@@ -809,11 +849,107 @@ class VetoEngine:
             m_g11 = 0.0
 
         # ====================================================
+        # v1.3 SNIPER MODE HARD GATES (BTC Lead-Lag, Conflict, 10x SL Corridor & Liq Buffer)
+        # ====================================================
+        s13 = getattr(self.config, "sniper_v13", None)
+        s13_enabled = bool(getattr(s13, "enabled", False)) if s13 is not None else False
+
+        if s13_enabled and getattr(s13, "btc_lead_lag_enabled", True) and ctx.btc_lead_lag is not None:
+            btc_vetoed, btc_reason = evaluate_btc_lead_lag_veto(
+                candidate.pair,
+                direction,
+                ctx.btc_lead_lag,
+                z_5m_veto=float(getattr(s13, "btc_z_5m_veto", 1.50) or 1.50),
+                z_15m_veto=float(getattr(s13, "btc_z_15m_veto", 1.25) or 1.25),
+                dr_5m_veto=float(getattr(s13, "btc_dr_5m_veto", 0.22) or 0.22),
+                breadth_majors_min=int(getattr(s13, "breadth_majors_min", 4) or 4),
+            )
+            if btc_vetoed:
+                penalties["G_BTC_LEAD_LAG"] = 1.0
+                reasons.append(btc_reason)
+
+        if s13_enabled and ctx.signal_conflict:
+            penalties["G_CONFLUENCE_CONFLICT"] = 1.0
+            reasons.append(ctx.signal_conflict_reason or "VETO_SIGNAL_CONFLICT")
+
+        # 10x Structural SL Corridor + min_liq_buffer_ratio >= 2.30 (protects XAUUSDT / T4_GOLD)
+        if s13_enabled and getattr(s13, "sl_corridor_enabled", True) and candidate.is_futures:
+            base_coin = extract_base_symbol(candidate.pair)
+            if base_coin != "XAU":
+                entry_mid_sl = (candidate.entry_lo + candidate.entry_hi) / 2.0
+                if entry_mid_sl > 0.0 and candidate.sl > 0.0:
+                    sl_pct_actual = abs(entry_mid_sl - candidate.sl) / entry_mid_sl
+                    bounds_map = getattr(s13, "sl_bounds_pct", None) or {}
+                    sl_atr_val = (
+                        entry_mid_sl * float(ctx.atr_15_pct)
+                        if (ctx.atr_15_pct is not None and math.isfinite(ctx.atr_15_pct) and ctx.atr_15_pct > 0.0)
+                        else (float(candidate.atr_15) if float(getattr(candidate, "atr_15", 0.0) or 0.0) > 0.0 else 0.0)
+                    )
+                    if sl_atr_val > 0.0:
+                        corridor_res = compute_structural_sl_corridor(
+                            pair=candidate.pair,
+                            direction=direction,
+                            entry_px=entry_mid_sl,
+                            atr15=sl_atr_val,
+                            d_swing_5bar_pct=ctx.d_swing_5bar_pct,
+                            sl_bounds_pct=bounds_map,
+                        )
+                        if not corridor_res.passed:
+                            penalties["G_SL_TOO_WIDE"] = 1.0
+                            reasons.append(corridor_res.veto_reason)
+                        elif sl_pct_actual > corridor_res.sl_max_pct + 1e-6:
+                            penalties["G_SL_TOO_WIDE"] = 1.0
+                            reasons.append(
+                                f"VETO_SL_TOO_WIDE_{sl_pct_actual*100:.2f}PCT_GT_{corridor_res.sl_max_pct*100:.2f}PCT"
+                            )
+                    # 10x leverage liquidation buffer ratio >= 2.30
+                    min_liq_buf = float(getattr(s13, "min_liq_buffer_ratio", 2.30) or 2.30)
+                    manual_lev = float(getattr(getattr(self.config, "telegram", None), "manual_leverage", 10) or 10)
+                    liq_dist_manual = max(0.005, (1.0 / max(1.0, manual_lev)) - 0.005)
+                    liq_buf_ratio = (liq_dist_manual / sl_pct_actual) if sl_pct_actual > 0.0 else 99.0
+                    if liq_buf_ratio < min_liq_buf or (
+                        ctx.liq_distance_sl_mult is not None
+                        and math.isfinite(ctx.liq_distance_sl_mult)
+                        and ctx.liq_distance_sl_mult < min_liq_buf
+                    ):
+                        penalties["G_LIQ_BUFFER_LOW"] = 1.0
+                        reasons.append(f"VETO_LIQ_BUFFER_LOW_{liq_buf_ratio:.2f}_LT_{min_liq_buf:.2f}")
+
+        # v1.3 Hard Sub-Score Floors (setup >= 82, align >= 78, regime >= 75, rail >= 80)
+        subs_populated = (
+            candidate.sub_scores is not None
+            and (
+                candidate.sub_scores.setup > 0.0
+                or candidate.sub_scores.align > 0.0
+                or candidate.sub_scores.regime > 0.0
+                or candidate.sub_scores.rail > 0.0
+            )
+        )
+        if s13_enabled and subs_populated:
+            floors_ok, floor_reasons = self.scorer.check_subscore_floors(
+                candidate.sub_scores,
+                setup_min=float(getattr(s13, "subscore_floor_setup", 82.0) or 82.0),
+                align_min=float(getattr(s13, "subscore_floor_align", 78.0) or 78.0),
+                regime_min=float(getattr(s13, "subscore_floor_regime", 75.0) or 75.0),
+                rail_min=float(getattr(s13, "subscore_floor_rail", 80.0) or 80.0),
+            )
+            if not floors_ok:
+                penalties["G_SUBSCORE_FLOOR"] = 1.0
+                reasons.extend(floor_reasons)
+
+        # ====================================================
         # PROBABILISTIC COMPOSITE SCORING, BUDGET & MULTIPLICATIVE M_total
         # ====================================================
         conf_cal = round(self.scorer.calibrate(candidate.conf_raw), 3)
-        total_penalty = round(sum(penalties.values()), 3)
-        final_score = round(conf_cal - total_penalty, 3)
+        if s13_enabled and subs_populated:
+            geom_01 = self.scorer.compute_raw(candidate.sub_scores)
+            base_conf = min(conf_cal, geom_01)
+            conf_bonus_01 = max(0.0, float(ctx.confluence_bonus_pts or 0.0)) / 100.0
+            total_penalty = round(sum(penalties.values()), 3)
+            final_score = round(min(1.0, base_conf + conf_bonus_01) - total_penalty, 3)
+        else:
+            total_penalty = round(sum(penalties.values()), 3)
+            final_score = round(conf_cal - total_penalty, 3)
         conf_final = max(0.0, final_score)
 
         has_hard_veto = any(p >= 1.0 for p in penalties.values())
@@ -857,7 +993,8 @@ class VetoEngine:
             size_multiplier = 0.0
             reasons.append(f"WATCHLIST_SCORE_{final_score:.3f}_LT_{t2_half:.2f}")
         else:
-            if final_score >= t1_fire or q_score >= (t1_fire * 100.0):
+            eff_t1_fire = (float(getattr(s13, "fire_t1_min_score", 85.0) or 85.0) / 100.0) if s13_enabled else t1_fire
+            if final_score >= eff_t1_fire or q_score >= (eff_t1_fire * 100.0):
                 cand_action = "FIRE_T1"
                 tier_mult = 1.00
             else:

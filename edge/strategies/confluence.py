@@ -291,3 +291,78 @@ def detect_sweep_reclaim(
         and lower_wick_ratio >= (0.45 - 1e-9)
     )
     return ok, l_t
+
+
+class MultiStrategyConfluenceTracker:
+    """O(1)-bounded 15m cross-strategy confluence bonus & directional conflict detector (v1.3)."""
+
+    __slots__ = ("_bonus_2", "_bonus_3plus", "_events", "_window_s")
+
+    def __init__(
+        self,
+        window_s: float = 900.0,
+        bonus_2: float = 4.0,
+        bonus_3plus: float = 7.0,
+    ) -> None:
+        from collections import deque as _deque
+
+        self._window_s: float = float(window_s)
+        self._bonus_2: float = float(bonus_2)
+        self._bonus_3plus: float = float(bonus_3plus)
+        self._events: _deque[tuple[float, str, str, str]] = _deque(maxlen=64)
+
+    @staticmethod
+    def _base_sym(pair: str) -> str:
+        s = (pair or "").upper().strip()
+        if s.startswith("B-"):
+            s = s[2:]
+        for sep in ("/", ":", "-", "_"):
+            if sep in s:
+                s = s.split(sep, 1)[0]
+        for q in ("USDT", "USDC", "INR", "USD"):
+            if s.endswith(q) and len(s) > len(q):
+                s = s[: -len(q)]
+                break
+        return s
+
+    def _prune(self, now_s: float) -> None:
+        cutoff = now_s - self._window_s
+        while self._events and self._events[0][0] < cutoff:
+            self._events.popleft()
+
+    def evaluate_and_record(
+        self,
+        *,
+        pair: str,
+        direction: str,
+        strat: str,
+        ts_s: float,
+    ) -> tuple[float, bool, str]:
+        """Evaluate confluence bonus / conflict veto within 15m window and record event.
+
+        Returns `(bonus_pts, has_conflict, reason)`.
+        """
+        self._prune(ts_s)
+        base = self._base_sym(pair)
+        dir_u = (direction or "").upper().strip()
+        strat_u = (strat or "").upper().strip()
+
+        same_strats: set[str] = {strat_u}
+        opp_strats: set[str] = set()
+        for _ev_ts, ev_base, ev_strat, ev_dir in self._events:
+            if ev_base != base:
+                continue
+            if ev_dir == dir_u:
+                same_strats.add(ev_strat)
+            elif ev_dir in ("LONG", "SHORT") and ev_dir != dir_u:
+                opp_strats.add(ev_strat)
+
+        self._events.append((ts_s, base, strat_u, dir_u))
+
+        if opp_strats:
+            return 0.0, True, f"VETO_SIGNAL_CONFLICT_{base}_{dir_u}_VS_{','.join(sorted(opp_strats))}"
+        if len(same_strats) >= 3:
+            return self._bonus_3plus, False, f"CONFLUENCE_3PLUS_{len(same_strats)}_STRATS"
+        if len(same_strats) == 2:
+            return self._bonus_2, False, "CONFLUENCE_2_STRATS"
+        return 0.0, False, ""
