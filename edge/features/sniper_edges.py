@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import math
 from array import array
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -982,3 +983,404 @@ class MicrostructureTracker:
             oi_ts=oi_ts,
             now_ts=now_ts,
         )
+
+
+# =====================================================================
+# v1.3.0 High-Accuracy Sniper Mode Primitives (Zero-Pandas, Bounded O(1))
+# =====================================================================
+
+SNIPER_MAJORS_5: tuple[str, ...] = ("BTC", "ETH", "SOL", "BNB", "XRP")
+_MEME_COINS: frozenset[str] = frozenset({"DOGE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI", "MEME"})
+
+DEFAULT_SL_BOUNDS_PCT: dict[str, tuple[float, float]] = {
+    "BTC": (0.0100, 0.0220),
+    "ETH": (0.0115, 0.0250),
+    "SOL": (0.0130, 0.0280),
+    "DEFAULT": (0.0140, 0.0280),
+    "MEME": (0.0140, 0.0300),
+}
+
+
+def _extract_coin_fast(symbol: str) -> str:
+    s = (symbol or "").upper().strip()
+    if s.startswith("B-"):
+        s = s[2:]
+    for sep in ("/", ":", "-", "_"):
+        if sep in s:
+            s = s.split(sep, 1)[0]
+    for q in ("USDT", "USDC", "INR", "USD"):
+        if s.endswith(q) and len(s) > len(q):
+            s = s[: -len(q)]
+            break
+    return s
+
+
+def compute_sniper_absorption(
+    rvol: float,
+    body_eff: float,
+    wick_ratio_dir: float,
+) -> float:
+    """Bounded volume-normalized absorption A_t_sniper in [0.0, 1.0].
+
+    Formula: clip((rvol / 1.50) * (1 - body_eff) * wick_ratio_dir, 0.0, 1.0).
+    """
+    if not (math.isfinite(rvol) and math.isfinite(body_eff) and math.isfinite(wick_ratio_dir)):
+        return 0.0
+    if rvol <= 0.0 or wick_ratio_dir <= 0.0:
+        return 0.0
+    raw = (rvol / 1.50) * max(0.0, 1.0 - max(0.0, min(1.0, body_eff))) * max(0.0, min(1.0, wick_ratio_dir))
+    return float(max(0.0, min(1.0, raw)))
+
+
+@dataclass(frozen=True, slots=True)
+class StructuralSLResult:
+    passed: bool
+    sl_pct: float
+    sl_price: float
+    sl_raw_pct: float
+    sl_min_pct: float
+    sl_max_pct: float
+    veto_reason: str = ""
+
+
+def compute_structural_sl_corridor(
+    *,
+    pair: str,
+    direction: str,
+    entry_px: float,
+    atr15: float,
+    highs_5: Sequence[float] | None = None,
+    lows_5: Sequence[float] | None = None,
+    d_swing_5bar_pct: float | None = None,
+    sl_bounds_pct: dict[str, Sequence[float]] | None = None,
+) -> StructuralSLResult:
+    """v1.3 10x Structural SL Corridor + Never Blind-Clamp (crypto pairs only; excludes XAUUSDT/T4_GOLD).
+
+    Computes SL_raw = max(d_swing_5bar + 0.65 * atr15_pct, 1.60 * atr15_pct).
+    - If SL_raw < SL_min -> floor to SL_min.
+    - If SL_raw > SL_max -> NEVER clamp inside wick; reject with VETO_SL_TOO_WIDE.
+    """
+    coin = _extract_coin_fast(pair)
+    d_u = (direction or "LONG").upper()
+    if not (math.isfinite(entry_px) and entry_px > 0.0 and math.isfinite(atr15) and atr15 > 0.0):
+        return StructuralSLResult(False, 0.0, 0.0, 0.0, 0.0, 0.0, "VETO_SL_INVALID_INPUT")
+
+    # PROTECT XAUUSDT (T4_GOLD): never apply crypto 1.0%-1.4% SL floors
+    if coin == "XAU":
+        atr15_pct = atr15 / entry_px
+        sl_pct = max(0.0025, 1.20 * atr15_pct)
+        sl_px = entry_px * (1.0 - sl_pct) if d_u == "LONG" else entry_px * (1.0 + sl_pct)
+        return StructuralSLResult(True, sl_pct, sl_px, sl_pct, 0.0025, 0.0500, "")
+
+    bounds_map = sl_bounds_pct or DEFAULT_SL_BOUNDS_PCT
+    if coin in bounds_map:
+        b_lo, b_hi = float(bounds_map[coin][0]), float(bounds_map[coin][1])
+    elif coin in _MEME_COINS and "MEME" in bounds_map:
+        b_lo, b_hi = float(bounds_map["MEME"][0]), float(bounds_map["MEME"][1])
+    elif "DEFAULT" in bounds_map:
+        b_lo, b_hi = float(bounds_map["DEFAULT"][0]), float(bounds_map["DEFAULT"][1])
+    else:
+        b_lo, b_hi = 0.0140, 0.0280
+
+    atr15_pct = atr15 / entry_px
+    if d_swing_5bar_pct is not None and math.isfinite(d_swing_5bar_pct):
+        swing_pct = max(0.0, float(d_swing_5bar_pct))
+    elif d_u == "LONG" and lows_5 is not None and len(lows_5) > 0:
+        recent_low = min(float(x) for x in lows_5[-5:] if math.isfinite(float(x)))
+        swing_pct = max(0.0, (entry_px - recent_low) / entry_px)
+    elif d_u == "SHORT" and highs_5 is not None and len(highs_5) > 0:
+        recent_high = max(float(x) for x in highs_5[-5:] if math.isfinite(float(x)))
+        swing_pct = max(0.0, (recent_high - entry_px) / entry_px)
+    else:
+        swing_pct = 0.0
+
+    sl_raw = max(swing_pct + 0.65 * atr15_pct, 1.60 * atr15_pct)
+    if sl_raw > b_hi:
+        return StructuralSLResult(
+            passed=False,
+            sl_pct=sl_raw,
+            sl_price=entry_px * (1.0 - sl_raw) if d_u == "LONG" else entry_px * (1.0 + sl_raw),
+            sl_raw_pct=sl_raw,
+            sl_min_pct=b_lo,
+            sl_max_pct=b_hi,
+            veto_reason=f"VETO_SL_TOO_WIDE_{sl_raw*100:.2f}PCT_GT_{b_hi*100:.2f}PCT",
+        )
+
+    sl_eff = max(b_lo, sl_raw)
+    sl_px = entry_px * (1.0 - sl_eff) if d_u == "LONG" else entry_px * (1.0 + sl_eff)
+    return StructuralSLResult(
+        passed=True,
+        sl_pct=sl_eff,
+        sl_price=sl_px,
+        sl_raw_pct=sl_raw,
+        sl_min_pct=b_lo,
+        sl_max_pct=b_hi,
+        veto_reason="",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class BTCLeadLagSnapshot:
+    sigma_1m: float = 0.0
+    z_btc_5m: float = 0.0
+    z_btc_15m: float = 0.0
+    dr_btc_5m: float = 0.0
+    btc_close: float = 0.0
+    btc_vwap: float = 0.0
+    btc_ema20_15m: float = 0.0
+    btc_reclaim_bull_active: bool = False
+    btc_reclaim_bear_active: bool = False
+    majors_bull_count: int = 0
+    majors_bear_count: int = 0
+    is_ready: bool = False
+
+
+class BTCLeadLagState:
+    """O(1)-bounded adaptive BTC Lead-Lag & 5-Majors Breadth state tracker (zero pandas)."""
+
+    __slots__ = (
+        "_btc_15m_above_hist",
+        "_btc_15m_below_hist",
+        "_btc_15m_ema20",
+        "_btc_15m_ema_init",
+        "_btc_1m_closes",
+        "_btc_1m_log_rets",
+        "_btc_5m_vol_buy",
+        "_btc_last_15m_ts",
+        "_btc_last_1m_ts",
+        "_btc_reclaim_bear_until",
+        "_btc_reclaim_bull_until",
+        "_btc_vwap_day",
+        "_btc_vwap_pv",
+        "_btc_vwap_v",
+        "_cooldown_s",
+        "_majors_15m_closes",
+        "_majors_15m_ret",
+        "_majors_1m_closes",
+        "_ret_thresh",
+    )
+
+    def __init__(self, cooldown_s: float = 900.0, breadth_return_15m_pct: float = 0.0035) -> None:
+        self._cooldown_s: float = float(cooldown_s)
+        self._ret_thresh: float = float(breadth_return_15m_pct)
+        self._btc_1m_closes: deque[float] = deque(maxlen=65)
+        self._btc_1m_log_rets: deque[float] = deque(maxlen=60)
+        self._btc_5m_vol_buy: deque[tuple[float, float]] = deque(maxlen=5)
+        self._btc_last_1m_ts: int = 0
+        self._btc_last_15m_ts: int = 0
+        self._btc_15m_ema20: float = 0.0
+        self._btc_15m_ema_init: bool = False
+        self._btc_vwap_day: str = ""
+        self._btc_vwap_pv: float = 0.0
+        self._btc_vwap_v: float = 0.0
+        self._btc_15m_below_hist: deque[bool] = deque(maxlen=3)
+        self._btc_15m_above_hist: deque[bool] = deque(maxlen=3)
+        self._btc_reclaim_bull_until: float = 0.0
+        self._btc_reclaim_bear_until: float = 0.0
+        self._majors_15m_closes: dict[str, deque[float]] = {m: deque(maxlen=4) for m in SNIPER_MAJORS_5}
+        self._majors_1m_closes: dict[str, deque[float]] = {m: deque(maxlen=20) for m in SNIPER_MAJORS_5}
+        self._majors_15m_ret: dict[str, float] = {}
+
+    def on_bar(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        close: float,
+        volume: float = 0.0,
+        taker_buy_vol: float = 0.0,
+        high: float | None = None,
+        low: float | None = None,
+        close_ts: int = 0,
+        is_closed: bool = True,
+    ) -> None:
+        """Ingest 1m or 15m bar for BTC or any of the 5 majors."""
+        if not is_closed or not math.isfinite(close) or close <= 0.0:
+            return
+        coin = _extract_coin_fast(symbol)
+        if coin not in SNIPER_MAJORS_5:
+            return
+        tf = (timeframe or "").lower().strip()
+        ts_s = (close_ts / 1000.0) if close_ts > 1_000_000_000_000 else float(close_ts or 0.0)
+
+        if tf == "1m":
+            m1 = self._majors_1m_closes[coin]
+            m1.append(close)
+            if len(m1) >= 16 and m1[-16] > 0.0:
+                self._majors_15m_ret[coin] = (close - m1[-16]) / m1[-16]
+
+            if coin == "BTC":
+                if close_ts > 0 and close_ts <= self._btc_last_1m_ts:
+                    return
+                if close_ts > 0:
+                    self._btc_last_1m_ts = close_ts
+                if self._btc_1m_closes:
+                    prev_c = self._btc_1m_closes[-1]
+                    if prev_c > 0.0:
+                        self._btc_1m_log_rets.append(math.log(close / prev_c))
+                self._btc_1m_closes.append(close)
+                v = max(0.0, float(volume)) if math.isfinite(volume) else 0.0
+                tbv = max(0.0, min(v, float(taker_buy_vol))) if math.isfinite(taker_buy_vol) else 0.0
+                self._btc_5m_vol_buy.append((v, tbv))
+                # Update intraday UTC VWAP on 1m bars as well
+                if v > 0.0:
+                    day_key = datetime.fromtimestamp(ts_s if ts_s > 0 else 0.0, tz=UTC).strftime("%Y-%m-%d") if ts_s > 0 else self._btc_vwap_day
+                    if day_key and self._btc_vwap_day and day_key != self._btc_vwap_day:
+                        self._btc_vwap_pv = 0.0
+                        self._btc_vwap_v = 0.0
+                    if day_key:
+                        self._btc_vwap_day = day_key
+                    tp = ((high if high is not None else close) + (low if low is not None else close) + close) / 3.0
+                    self._btc_vwap_pv += tp * v
+                    self._btc_vwap_v += v
+
+        elif tf == "15m":
+            m15 = self._majors_15m_closes[coin]
+            if m15 and m15[-1] > 0.0:
+                self._majors_15m_ret[coin] = (close - m15[-1]) / m15[-1]
+            m15.append(close)
+
+            if coin == "BTC":
+                if close_ts > 0 and close_ts <= self._btc_last_15m_ts:
+                    return
+                if close_ts > 0:
+                    self._btc_last_15m_ts = close_ts
+                alpha = 2.0 / 21.0
+                if not self._btc_15m_ema_init:
+                    self._btc_15m_ema20 = close
+                    self._btc_15m_ema_init = True
+                else:
+                    self._btc_15m_ema20 = alpha * close + (1.0 - alpha) * self._btc_15m_ema20
+
+                v = max(0.0, float(volume)) if math.isfinite(volume) else 0.0
+                if v > 0.0 and self._btc_vwap_v <= 0.0:
+                    tp = ((high if high is not None else close) + (low if low is not None else close) + close) / 3.0
+                    self._btc_vwap_pv += tp * v
+                    self._btc_vwap_v += v
+
+                cur_vwap = (self._btc_vwap_pv / self._btc_vwap_v) if self._btc_vwap_v > 0.0 else close
+                was_below = any(self._btc_15m_below_hist)
+                was_above = any(self._btc_15m_above_hist)
+
+                now_above_both = close > self._btc_15m_ema20 and close > cur_vwap
+                now_below_both = close < self._btc_15m_ema20 and close < cur_vwap
+
+                ref_ts = ts_s if ts_s > 0.0 else float(len(self._btc_1m_closes))
+                if now_above_both and was_below:
+                    self._btc_reclaim_bull_until = max(self._btc_reclaim_bull_until, ref_ts + self._cooldown_s)
+                if now_below_both and was_above:
+                    self._btc_reclaim_bear_until = max(self._btc_reclaim_bear_until, ref_ts + self._cooldown_s)
+
+                self._btc_15m_below_hist.append(close < self._btc_15m_ema20 or close < cur_vwap)
+                self._btc_15m_above_hist.append(close > self._btc_15m_ema20 or close > cur_vwap)
+
+    def snapshot(self, now_s: float | None = None) -> BTCLeadLagSnapshot:
+        """Compute current BTC lead-lag z-scores, 5m delta ratio, reclaim cooldowns, and 5-major breadth."""
+        rets = self._btc_1m_log_rets
+        closes = self._btc_1m_closes
+        n_r = len(rets)
+        sigma_1m = 0.0
+        if n_r >= 5:
+            mean_r = sum(rets) / n_r
+            var_r = sum((r - mean_r) ** 2 for r in rets) / n_r
+            sigma_1m = max(1e-5, math.sqrt(max(0.0, var_r)))
+
+        btc_close = closes[-1] if closes else (self._majors_15m_closes["BTC"][-1] if self._majors_15m_closes["BTC"] else 0.0)
+        btc_vwap = (self._btc_vwap_pv / self._btc_vwap_v) if self._btc_vwap_v > 0.0 else btc_close
+
+        z_5m = 0.0
+        if sigma_1m > 0.0 and len(closes) >= 6 and closes[-6] > 0.0:
+            z_5m = math.log(closes[-1] / closes[-6]) / (sigma_1m * math.sqrt(5.0))
+
+        z_15m = 0.0
+        if sigma_1m > 0.0 and len(closes) >= 16 and closes[-16] > 0.0:
+            z_15m = math.log(closes[-1] / closes[-16]) / (sigma_1m * math.sqrt(15.0))
+
+        tot_v = sum(v for v, _ in self._btc_5m_vol_buy)
+        tot_buy = sum(b for _, b in self._btc_5m_vol_buy)
+        dr_5m = max(-1.0, min(1.0, (2.0 * tot_buy - tot_v) / tot_v)) if tot_v > 1e-12 else 0.0
+
+        ref_ts = float(now_s) if now_s is not None else (
+            (self._btc_last_1m_ts / 1000.0)
+            if self._btc_last_1m_ts > 1_000_000_000_000
+            else (
+                (self._btc_last_15m_ts / 1000.0)
+                if self._btc_last_15m_ts > 1_000_000_000_000
+                else 0.0
+            )
+        )
+        reclaim_bull = (ref_ts > 0.0 and ref_ts <= self._btc_reclaim_bull_until)
+        reclaim_bear = (ref_ts > 0.0 and ref_ts <= self._btc_reclaim_bear_until)
+
+        bull_cnt = sum(1 for m in SNIPER_MAJORS_5 if self._majors_15m_ret.get(m, 0.0) > self._ret_thresh)
+        bear_cnt = sum(1 for m in SNIPER_MAJORS_5 if self._majors_15m_ret.get(m, 0.0) < -self._ret_thresh)
+
+        return BTCLeadLagSnapshot(
+            sigma_1m=round(sigma_1m, 6),
+            z_btc_5m=round(z_5m, 3),
+            z_btc_15m=round(z_15m, 3),
+            dr_btc_5m=round(dr_5m, 3),
+            btc_close=btc_close,
+            btc_vwap=btc_vwap,
+            btc_ema20_15m=self._btc_15m_ema20,
+            btc_reclaim_bull_active=reclaim_bull,
+            btc_reclaim_bear_active=reclaim_bear,
+            majors_bull_count=bull_cnt,
+            majors_bear_count=bear_cnt,
+            is_ready=(n_r >= 5 or bool(self._majors_15m_ret) or reclaim_bull or reclaim_bear),
+        )
+
+
+def evaluate_btc_lead_lag_veto(
+    pair: str,
+    direction: str,
+    snap: BTCLeadLagSnapshot | None,
+    *,
+    z_5m_veto: float = 1.50,
+    z_15m_veto: float = 1.25,
+    dr_5m_veto: float = 0.22,
+    breadth_majors_min: int = 4,
+) -> tuple[bool, str]:
+    """Evaluate hard gate G_BTC_LEAD_LAG.
+
+    Returns (vetoed, reason_code). Excludes XAUUSDT (T4_GOLD).
+    """
+    if snap is None or not snap.is_ready:
+        return False, ""
+    coin = _extract_coin_fast(pair)
+    if coin == "XAU":
+        return False, ""
+    d_u = (direction or "").upper()
+    if coin == "BTC":
+        if d_u == "SHORT" and snap.z_btc_5m >= z_5m_veto:
+            return True, f"VETO_BTC_BULL_IMPULSE_5M_{snap.z_btc_5m:.2f}Z"
+        if d_u == "LONG" and snap.z_btc_5m <= -z_5m_veto:
+            return True, f"VETO_BTC_BEAR_IMPULSE_5M_{snap.z_btc_5m:.2f}Z"
+        return False, ""
+
+    # Non-BTC altcoins
+    if d_u == "SHORT":
+        if (
+            snap.z_btc_5m >= z_5m_veto
+            or snap.z_btc_15m >= z_15m_veto
+            or snap.btc_reclaim_bull_active
+            or (snap.dr_btc_5m >= dr_5m_veto and snap.btc_vwap > 0.0 and snap.btc_close > snap.btc_vwap)
+            or snap.majors_bull_count >= breadth_majors_min
+        ):
+            return True, (
+                f"VETO_BTC_BULL_IMPULSE_Z5M_{snap.z_btc_5m:.2f}_Z15M_{snap.z_btc_15m:.2f}"
+                f"_DR5M_{snap.dr_btc_5m:.2f}_BREADTH_{snap.majors_bull_count}"
+            )
+    elif d_u == "LONG":
+        if (
+            snap.z_btc_5m <= -z_5m_veto
+            or snap.z_btc_15m <= -z_15m_veto
+            or snap.btc_reclaim_bear_active
+            or (snap.dr_btc_5m <= -dr_5m_veto and snap.btc_vwap > 0.0 and 0.0 < snap.btc_close < snap.btc_vwap)
+            or snap.majors_bear_count >= breadth_majors_min
+        ):
+            return True, (
+                f"VETO_BTC_BEAR_IMPULSE_Z5M_{snap.z_btc_5m:.2f}_Z15M_{snap.z_btc_15m:.2f}"
+                f"_DR5M_{snap.dr_btc_5m:.2f}_BREADTH_{snap.majors_bear_count}"
+            )
+    return False, ""
