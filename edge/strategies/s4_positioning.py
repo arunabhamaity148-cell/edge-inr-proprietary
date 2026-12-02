@@ -306,7 +306,10 @@ class PositioningFadeScanner:
         _d_num = 1 if direction == "LONG" else -1
         _px_ref = float(locals().get("current_px", locals().get("mid", 0.0)) or 0.0)
         _atr_ref = max(float(locals().get("atr15", _px_ref * 0.005) or (_px_ref * 0.005)), 1e-9)
-        _cts_l, _cts_s = compute_cts(z_oi_1h=1.5 if _d_num == 1 else -1.5, z_fund=1.4 if _d_num == 1 else -1.4, z_basis=1.2 if _d_num == 1 else -1.2, ret_1h_atr=0.2)
+        _z_f_real = float(locals().get("funding_z", 0.0) or 0.0)
+        _z_oi_real = float(locals().get("eff_doi_15m", 0.0) or 0.0) * 100.0
+        _z_dr_real = float(locals().get("eff_dr", 0.0) or 0.0) * 2.0
+        _cts_l, _cts_s = compute_cts(z_oi_1h=_z_oi_real, z_fund=_z_f_real, z_basis=_z_dr_real, ret_1h_atr=0.2)
         _cts_dir = _cts_l if _d_num == 1 else _cts_s
         if _cts_dir >= 2.2:
             return None

@@ -278,7 +278,8 @@ class BasisSnapScanner:
         _d_num = 1 if direction == "LONG" else -1
         _px_ref = float(locals().get("current_px", locals().get("mid", 0.0)) or 0.0)
         _atr_ref = max(float(locals().get("atr15", _px_ref * 0.005) or (_px_ref * 0.005)), 1e-9)
-        _cts_l, _cts_s = compute_cts(z_oi_1h=1.5 if _d_num == 1 else -1.5, z_fund=1.4 if _d_num == 1 else -1.4, z_basis=1.2 if _d_num == 1 else -1.2, ret_1h_atr=0.2)
+        _zb_real = float(getattr(locals().get("ou", None), "z_b", 0.0) or 0.0)
+        _cts_l, _cts_s = compute_cts(z_oi_1h=_zb_real * 0.6, z_fund=_zb_real * 0.5, z_basis=_zb_real, ret_1h_atr=0.2)
         _cts_dir = _cts_l if _d_num == 1 else _cts_s
         if _cts_dir >= 2.2:
             return None
