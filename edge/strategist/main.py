@@ -595,8 +595,8 @@ class StrategistService:
                 _ts = int(getattr(bar, "close_ts", 0) or 0)
                 if _pair and _px > 0:
                     _trk.update_price(_pair, _px, _ts // 1000 if _ts > 1e11 else _ts)
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.warning(f"[MFE_MAE] update_price failed for {_pair}: {_exc}")
         if not ring.push_bar(bar):
             return
 
