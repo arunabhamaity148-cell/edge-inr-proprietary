@@ -925,11 +925,53 @@ class VetoEngine:
                 or candidate.sub_scores.rail > 0.0
             )
         )
+        # v1.4.0 Phase 1: Strategy-Specific Floors + XAU/Clock/Cost Gates
+        import datetime as _dt, time as _time
+        _strat = str(getattr(candidate, "strat", "") or "").upper()
+        _sym = str(getattr(candidate, "symbol", "") or "").upper()
+        _now_ts = float(ctx.now_s) if getattr(ctx, "now_s", None) else _time.time()
+        _utc = _dt.datetime.fromtimestamp(_now_ts, _dt.timezone.utc)
+
+        # 1. XAUUSDT Asia Dead-Zone (00:00-06:30 UTC / 05:30-12:00 IST) & Weekend Veto
+        if "XAU" in _sym:
+            _is_asia_dead = (_utc.hour < 6) or (_utc.hour == 6 and _utc.minute < 30)
+            _is_wknd = (_utc.weekday() == 4 and _utc.hour >= 21) or (_utc.weekday() == 5) or (_utc.weekday() == 6 and _utc.hour < 22)
+            if _strat in ("S6-ORB", "S3-COIL") and (_is_asia_dead or _is_wknd):
+                penalties["G_XAU_SESSION"] = 1.0
+                reasons.append("VETO_XAU_WEEKEND" if _is_wknd else "VETO_XAU_ASIA_DEADZONE")
+
+        # 2. Quarter-Hour Algo Burst Filter (:00/:15/:30/:45 first 20s) for Breakouts
+        if _strat in ("S6-ORB", "S3-COIL") and (_utc.minute % 15 == 0) and (_utc.second <= 20):
+            penalties["G_CLOCK_BURST"] = 1.0
+            reasons.append(f"VETO_QUARTER_HOUR_BURST_{_utc.minute:02d}m{_utc.second:02d}s")
+
+        # 3. Asset-Wise Minimum Structural SL / Cost Gate
+        _entry = float(getattr(candidate, "entry", 0.0) or getattr(candidate, "entry_price", 0.0) or 0.0)
+        _sl = float(getattr(candidate, "sl", 0.0) or getattr(candidate, "stop_loss", 0.0) or 0.0)
+        if _entry > 0.0 and _sl > 0.0:
+            _sl_bps = abs(_entry - _sl) / _entry * 10000.0
+            _min_sl_bps = 25.0 if "XAU" in _sym else (45.0 if any(x in _sym for x in ("BTC", "ETH")) else 50.0)
+            if _sl_bps < _min_sl_bps:
+                penalties["G_COST_MIN_SL"] = 1.0
+                reasons.append(f"VETO_SL_TOO_TIGHT_{_sl_bps:.1f}BPS_LT_{_min_sl_bps:.0f}BPS")
+
+        # 4. Strategy-Specific Setup & Align Floors
         if s13_enabled and subs_populated:
+            _setup_map = {
+                "S1-BASIS": 72.0,
+                "S2-SWEEP": 72.0,
+                "S4-POSN": 74.0,
+                "S5-VWAP": 76.0,
+                "S3-COIL": 82.0,
+                "S6-ORB": 84.0,
+            }
+            _default_setup = float(getattr(s13, "subscore_floor_setup", 82.0) or 82.0)
+            _setup_min = _setup_map.get(_strat, _default_setup)
+            _align_min = 60.0 if _strat in ("S1-BASIS", "S2-SWEEP") else float(getattr(s13, "subscore_floor_align", 78.0) or 78.0)
             floors_ok, floor_reasons = self.scorer.check_subscore_floors(
                 candidate.sub_scores,
-                setup_min=float(getattr(s13, "subscore_floor_setup", 82.0) or 82.0),
-                align_min=float(getattr(s13, "subscore_floor_align", 78.0) or 78.0),
+                setup_min=_setup_min,
+                align_min=_align_min,
                 regime_min=float(getattr(s13, "subscore_floor_regime", 75.0) or 75.0),
                 rail_min=float(getattr(s13, "subscore_floor_rail", 80.0) or 80.0),
             )
