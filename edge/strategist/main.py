@@ -628,7 +628,7 @@ class StrategistService:
             bar = decode(raw_bytes, Bar)
             self._last_event_ts = time.time()
 
-            if not bar.is_closed:
+            if not getattr(bar, "is_closed", True):
                 return
 
             if self._bootstrapping:
