@@ -87,6 +87,7 @@ from edge.features.sniper_edges import (
 from edge.ingest.backfill import bootstrap_klines
 from edge.risk.sizing import RiskManager
 from edge.store.db import KillFunnelTracker
+from edge.store.mfe_mae import MfeMaeTracker
 from edge.store.ring import Ring
 from edge.strategies import (
     BasisSnapScanner,
@@ -586,6 +587,16 @@ class StrategistService:
         key = f"{bar.venue}:{norm}:{bar.timeframe}"
         ring = self._get_bar_ring(key)
 
+        _trk = self._get_mfe_tracker()
+        if _trk is not None:
+            try:
+                _px = float(getattr(bar, "close", 0.0) or 0.0)
+                _pair = str(getattr(bar, "pair", "") or "")
+                _ts = int(getattr(bar, "close_ts", 0) or 0)
+                if _pair and _px > 0:
+                    _trk.update_price(_pair, _px, _ts // 1000 if _ts > 1e11 else _ts)
+            except Exception:
+                pass
         if not ring.push_bar(bar):
             return
 
@@ -598,6 +609,18 @@ class StrategistService:
         # Evaluate strategies on 1m (S1 OU basis), 15m (S2-S6), or 1h bar closures
         if bar.timeframe in ("1m", "15m", "1h"):
             await self._evaluate_scanners(bar, norm)
+
+    def _get_mfe_tracker(self) -> MfeMaeTracker | None:
+        t = getattr(self, "_mfe_tracker", None)
+        if t is None:
+            try:
+                _dbp = getattr(getattr(self, "config", None), "db", None)
+                _path = getattr(_dbp, "path", None) or "/var/lib/edge/edge.db"
+                t = MfeMaeTracker(str(_path))
+            except Exception:
+                t = None
+            self._mfe_tracker = t
+        return t
 
     async def on_bar_msg(self, raw_bytes: bytes) -> None:
         """On closed bar, update history and evaluate scanners (silent warm-up when paused)."""
@@ -1044,6 +1067,15 @@ class StrategistService:
     ) -> None:
         """Apply 14 Quantitative Edges, Crowding Orthogonalization, Dynamic Sizing, and EV Hurdle before emitting."""
         self.kill_funnel.record(raw_cand.strat, "CANDIDATE_RAW")
+        # _mfe_record_hook
+        try:
+            _trk = self._get_mfe_tracker()
+            _c = locals().get('cand') or locals().get('candidate') or locals().get('raw_cand')
+            if _trk is not None and _c is not None:
+                _epx = 0.5 * (float(getattr(_c, 'entry_lo', 0.0) or 0.0) + float(getattr(_c, 'entry_hi', 0.0) or 0.0))
+                _trk.record_signal(str(getattr(_c, 'sig_id', '')), str(getattr(_c, 'strat', '')), str(getattr(_c, 'pair', '')), str(getattr(_c, 'dir', '')), _epx, float(getattr(_c, 'sl', 0.0) or 0.0))
+        except Exception:
+            pass
         entry_mid = (raw_cand.entry_lo + raw_cand.entry_hi) / 2.0
         # P1-24: Retrieve real ATR for declared timeframe; refuse to score if unavailable
         feat = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
