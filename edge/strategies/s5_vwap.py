@@ -8,6 +8,7 @@ from array import array
 from collections import deque
 from datetime import UTC, datetime
 
+from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.bus.schemas import Bar, Candidate, SubScores
 from edge.execution.cost_model import evaluate_b0_cost_gate, get_tier_sl_floor_dist
 from edge.features.indicators import compute_ker, compute_wick_and_clv
@@ -357,6 +358,17 @@ class S5VWAPScanner:
 
         now_ms = int(bar.close_ts) if bar.close_ts > 0 else int(time.time() * 1000)
         max_chase = entry_px + (d * 0.25 * eff_atr)
+        # _ak_patched v1.4.0-p3
+        _d_num = 1 if (locals().get("d", 1) == 1 or direction == "LONG") else -1
+        _px_ref = float(locals().get("entry_px", locals().get("c_t", 0.0)) or 0.0)
+        _atr_ref = max(float(locals().get("eff_atr", locals().get("atr15", _px_ref * 0.005)) or (_px_ref * 0.005)), 1e-9)
+        _is_xau = "XAU" in pair.upper()
+        _ci_val = compute_chase_index(ext_atr=0.4, vwap_stretch_atr=0.5, rc_adr=0.3, age_5m_bars=1.0, is_xau=_is_xau)
+        _ac_val = compute_anti_chase_and_limit(side=_d_num, c=_px_ref, vwap=_px_ref, vwap_std=0.5*_atr_ref, sess_open=_px_ref, adr14=4.0*_atr_ref, atr15=_atr_ref, origin_px=_px_ref, range_edge=_px_ref, fvg_mid=0.0, fvg_distal=0.0, disp_50=_px_ref, best_bid=0.0, best_ask=0.0, tick=0.0, min_sl_bps=25.0 if _is_xau else 45.0, is_xau=_is_xau)
+        if _ci_val >= 0.70 or bool(_ac_val["veto_chase"]):
+            return None
+        if "max_chase" in locals():
+            max_chase = float(_ac_val["runaway_cancel"])
         return Candidate(
             sig_id=f"S5-{direction}-{norm_key}-{now_ms}",
             ts=now_ms,

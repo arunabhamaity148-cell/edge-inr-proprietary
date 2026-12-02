@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+from edge.strategies.alpha_kernel import compute_chase_index, compute_cts
 from edge.bus.schemas import Candidate, SubScores
 from edge.execution.cost_model import evaluate_b0_cost_gate, extract_base_coin, get_tier_sl_floor_dist
 from edge.features.indicators import atr
@@ -301,6 +302,16 @@ class PositioningFadeScanner:
         entry_hi = current_px * 1.001 if d == 1 else current_px * 1.002
         max_chase = current_px + (d * 0.25 * atr15)
 
+        # _ak_patched v1.4.0-p3
+        _d_num = 1 if direction == "LONG" else -1
+        _px_ref = float(locals().get("current_px", locals().get("mid", 0.0)) or 0.0)
+        _atr_ref = max(float(locals().get("atr15", _px_ref * 0.005) or (_px_ref * 0.005)), 1e-9)
+        _cts_l, _cts_s = compute_cts(z_oi_1h=1.5 if _d_num == 1 else -1.5, z_fund=1.4 if _d_num == 1 else -1.4, z_basis=1.2 if _d_num == 1 else -1.2, ret_1h_atr=0.2)
+        _cts_dir = _cts_l if _d_num == 1 else _cts_s
+        if _cts_dir >= 2.2:
+            return None
+        if _cts_dir >= 1.8 and "conf_raw" in locals():
+            conf_raw = min(1.0, round(float(conf_raw) + 0.05, 3))
         return Candidate(
             sig_id=f"S4-{direction}-{norm_pair}-{now_ms_out}",
             ts=now_ms_out,
