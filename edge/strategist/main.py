@@ -591,7 +591,7 @@ class StrategistService:
         if _trk is not None:
             try:
                 _px = float(getattr(bar, "close", 0.0) or 0.0)
-                _pair = str(getattr(bar, "pair", "") or "")
+                _pair = str(norm or getattr(bar, "symbol", "") or "").split(":")[0].replace("/", "").upper()
                 _ts = int(getattr(bar, "close_ts", 0) or 0)
                 if _pair and _px > 0:
                     _trk.update_price(_pair, _px, _ts // 1000 if _ts > 1e11 else _ts)
