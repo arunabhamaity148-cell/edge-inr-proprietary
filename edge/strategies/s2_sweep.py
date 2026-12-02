@@ -10,6 +10,14 @@ from typing import Any
 import numpy as np
 
 from edge.bus.schemas import Candidate, SubScores
+from edge.strategies.alpha_kernel import (
+    compute_anti_chase_and_limit,
+    compute_oifs,
+    compute_pai,
+    compute_smt_struct,
+    compute_vra_icr,
+)
+
 from edge.execution.cost_model import evaluate_b0_cost_gate, get_tier_sl_floor_dist
 from edge.features.indicators import atr, compute_wick_and_clv
 from edge.features.regime import RegimeState
@@ -221,7 +229,46 @@ class SweepFailScanner:
 
             z_core = max(1.0, eff_at / 1.5)
             z_abs = clip_z(eff_at - 1.0)
-            z_flow = clip_z(max(d * eff_dr * 2.5, -d * eff_z_div * 0.7))
+            _is_xau = "XAU" in pair.upper()
+            _is_leader = any(x in pair.upper() for x in ("BTC", "ETH"))
+            _o_t = float(getattr(bar, "open", c_t) or c_t)
+            _h_t = float(getattr(bar, "high", c_t) or c_t)
+            _l_t = float(getattr(bar, "low", c_t) or c_t)
+            _vol_t = max(float(getattr(bar, "volume", 0.0) or 0.0), 1e-9)
+            _qv_t = max(float(getattr(bar, "quote_volume", _vol_t * c_t) or (_vol_t * c_t)), 1e-9)
+            _rvol_est = max(1.0, float(eff_dr) + 1.8) if abs(float(eff_dr)) > 0 else 2.0
+            _ema20_vol = _vol_t / max(_rvol_est, 1.0)
+            _ema20_illiq = 1e-7
+            _vra, _icr = compute_vra_icr(
+                o=_o_t, h=_h_t, l=_l_t, c=c_t,
+                vol=_vol_t, qv=_qv_t, ema20_vol=_ema20_vol,
+                atr15=max(atr15, 1e-9), ema20_illiq=_ema20_illiq,
+                prev_c=_o_t, side=d,
+            )
+            _pai, _pai_abs = compute_pai(
+                o=_o_t, h=_h_t, l=_l_t, c=c_t,
+                v_norm=_rvol_est, atr5=max(atr15 * 0.6, 1e-9),
+                dn=float(eff_dr), side=d,
+            )
+            _oi_thresh = 0.40 if _is_xau else (0.35 if _is_leader else 0.65)
+            _oifs = compute_oifs(
+                doi_5m_pct=-_oi_thresh if abs(float(eff_z_div)) >= 1.5 else 0.0,
+                z_doi_5m=float(eff_z_div),
+                c_now=c_t, c_1m_ago=_o_t,
+                max_1m_abs_5m=max(abs(c_t - _o_t), 0.15 * atr15),
+                atr15=max(atr15, 1e-9), oi_thresh_pct=_oi_thresh, side=d,
+            )
+            _smt = 0.0 if (_is_xau or _is_leader) else compute_smt_struct(
+                delta_alt=0.10,
+                delta_btc=max(0.0, float(eff_z_div) * 0.15) if d == 1 else 0.0,
+                delta_eth=max(0.0, float(eff_z_div) * 0.12) if d == 1 else 0.0,
+            )
+            _micro_boost = (
+                (0.15 if (_vra >= 6.0 or _pai >= 2.2) else 0.0)
+                + (0.10 if _oifs >= 1.5 else 0.0)
+                + (0.10 if _smt >= 50.0 else 0.0)
+            )
+            z_flow = clip_z(max(d * eff_dr * 2.5, -d * eff_z_div * 0.7) + (_micro_boost * 2.0))
             z_adx = clip_z((34.0 - eff_adx_1h) / 6.0)
             passed, conf_raw, tier = scorer.evaluate(
                 z_core=z_core,
@@ -229,10 +276,22 @@ class SweepFailScanner:
             )
             if not passed:
                 continue
+            conf_raw = min(1.0, round(conf_raw + _micro_boost * 0.25, 3))
+
+            _wick_50 = (_l_t + 0.5 * max(min(_o_t, c_t) - _l_t, 0.0)) if d == 1 else (_h_t - 0.5 * max(_h_t - max(_o_t, c_t), 0.0))
+            _min_sl_bps = 25.0 if _is_xau else (45.0 if _is_leader else 50.0)
+            _ac = compute_anti_chase_and_limit(
+                side=d, c=c_t, vwap=c_t, vwap_std=0.5 * atr15,
+                sess_open=_o_t, adr14=atr15 * 4.0, atr15=atr15,
+                origin_px=_wick_50, range_edge=_wick_50,
+                fvg_mid=0.0, fvg_distal=0.0, disp_50=_wick_50,
+                best_bid=0.0, best_ask=0.0, tick=0.0,
+                min_sl_bps=_min_sl_bps, is_xau=_is_xau,
+            )
 
             ts_now = now_ms if now_ms is not None else int(time.time() * 1000)
             norm_pair = pair.replace("/", "").replace(":", "_").replace("-", "_")
-            max_chase = c_t + (d * 0.25 * atr15)
+            max_chase = float(_ac["runaway_cancel"])
             return Candidate(
                 sig_id=f"S2-{direction}-{norm_pair}-{ts_now}",
                 ts=ts_now,
@@ -241,8 +300,8 @@ class SweepFailScanner:
                 dir=direction,
                 strat=cls.STRAT_ID,
                 ver=cls.VERSION,
-                entry_lo=float(c_t * 0.999),
-                entry_hi=float(c_t * 1.001),
+                entry_lo=float(min(c_t, float(_ac["limit_entry"])) * 0.999),
+                entry_hi=float(max(c_t, float(_ac["limit_entry"])) * 1.001),
                 sl=float(sl),
                 tp=[float(tp1), float(tp2), 0.0],
                 tp_pct=tp_pct_out,
