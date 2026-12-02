@@ -7,6 +7,7 @@ import time
 from collections import deque
 from datetime import UTC, datetime
 
+from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.bus.schemas import Bar, Candidate, SubScores
 from edge.execution.cost_model import (
     check_tp2_feasibility,
@@ -279,7 +280,31 @@ class S6ORBScanner:
                     continue
 
             direction = "LONG" if d == 1 else "SHORT"
-            entry_px = bar.close
+            _is_xau = "XAU" in pair.upper()
+            _range_edge = st.or_high if d == 1 else st.or_low
+            _bar_open = float(getattr(bar, "open", bar.close) or bar.close)
+            _disp_50 = 0.5 * (_bar_open + bar.close)
+            _vwap_ref = cur_vwap if cur_vwap > 0 else bar.close
+            _vwap_stretch = (bar.close - _vwap_ref) / max(atr_15, 1e-9)
+            _min_sl_bps = 25.0 if _is_xau else (45.0 if any(x in pair.upper() for x in ("BTC", "ETH")) else 50.0)
+            _ci = compute_chase_index(
+                ext_atr=close_disp / max(atr_15, 1e-9),
+                vwap_stretch_atr=_vwap_stretch,
+                rc_adr=min(1.0, abs(bar.close - _vwap_ref) / max(atr_15 * 4.0, 1e-9)),
+                age_5m_bars=1.0,
+                is_xau=_is_xau,
+            )
+            _ac = compute_anti_chase_and_limit(
+                side=d, c=bar.close, vwap=_vwap_ref, vwap_std=0.5 * atr_15,
+                sess_open=_range_edge, adr14=atr_15 * 4.0, atr15=atr_15,
+                origin_px=_range_edge, range_edge=_range_edge,
+                fvg_mid=0.0, fvg_distal=0.0, disp_50=_disp_50,
+                best_bid=0.0, best_ask=0.0, tick=0.0,
+                min_sl_bps=_min_sl_bps, is_xau=_is_xau,
+            )
+            if _ci >= 0.70 or bool(_ac["veto_chase"]):
+                continue
+            entry_px = float(_ac["limit_entry"]) if _ci >= 0.40 else bar.close
             tier_floor_dist = get_tier_sl_floor_dist(pair, entry_px, tier_sl_floor_bps=floor_map)
             if sniper_on and getattr(sniper_cfg, "sl_corridor_enabled", True):
                 swing_dist = max(0.0, (entry_px - st.or_low) if d == 1 else (st.or_high - entry_px))
@@ -325,7 +350,7 @@ class S6ORBScanner:
 
             st.triggered = True
             now_ms = int(bar.close_ts) if bar.close_ts > 0 else int(time.time() * 1000)
-            max_chase = entry_px + (d * 0.25 * atr_15)
+            max_chase = float(_ac["runaway_cancel"])
             emitted = Candidate(
                 sig_id=f"S6-{sess_name}-{direction}-{norm_key}-{now_ms}",
                 ts=now_ms,
@@ -349,11 +374,11 @@ class S6ORBScanner:
                     rail=0.86,
                     news=0.95,
                 ),
-                ttl_s=self.TTL_S,
+                ttl_s=int(_ac["ttl_minutes"]) * 60,
                 max_hold_h=self.MAX_HOLD_H,
                 reason=(
                     f"S6 {sess_name} ORB {direction}: OR={or_30m/atr_15:.2f} ATR15, "
-                    f"RVOL_tod={eff_rvol:.2f}, dr={eff_dr:+.2f}, VWAP={cur_vwap:.2f}"
+                    f"RVOL_tod={eff_rvol:.2f}, dr={eff_dr:+.2f}, VWAP={cur_vwap:.2f}, CI={_ci:.2f}, HR={_ac['headroom_score']:.0f}"
                 ),
                 inval=[f"15m close beyond SL {sl:.4f}"],
                 feature_vector=[or_30m, eff_rvol, eff_dr, breakout_atr, cur_vwap, atr_15],
