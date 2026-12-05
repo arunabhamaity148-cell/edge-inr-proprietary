@@ -231,11 +231,11 @@ class SweepFailScanner:
             z_abs = clip_z(eff_at - 1.0)
             _is_xau = "XAU" in pair.upper()
             _is_leader = any(x in pair.upper() for x in ("BTC", "ETH"))
-            _o_t = float(getattr(bar, "open", c_t) or c_t)
-            _h_t = float(getattr(bar, "high", c_t) or c_t)
-            _l_t = float(getattr(bar, "low", c_t) or c_t)
-            _vol_t = max(float(getattr(bar, "volume", 0.0) or 0.0), 1e-9)
-            _qv_t = max(float(getattr(bar, "quote_volume", _vol_t * c_t) or (_vol_t * c_t)), 1e-9)
+            _o_t = float(opens_15m[-1]) if len(opens_15m) else float(c_t)
+            _h_t = float(highs_15m[-1]) if len(highs_15m) else float(c_t)
+            _l_t = float(lows_15m[-1]) if len(lows_15m) else float(c_t)
+            _vol_t = max(float(volumes_15m[-1]) if len(volumes_15m) else 0.0, 1e-9)
+            _qv_t = max(_vol_t * float(c_t), 1e-9)
             _rvol_est = max(1.0, float(eff_dr) + 1.8) if abs(float(eff_dr)) > 0 else 2.0
             _ema20_vol = _vol_t / max(_rvol_est, 1.0)
             _ema20_illiq = 1e-7
