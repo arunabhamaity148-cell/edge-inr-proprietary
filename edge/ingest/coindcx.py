@@ -439,13 +439,15 @@ class CoinDCXFeed:
             await asyncio.sleep(self._orderbook_poll_interval)
 
     async def _execute_rest_poll(self) -> None:
-        """Execute decoupled REST polling: tickers every interval, candles throttled."""
+        """Execute decoupled REST polling: tickers every cycle, orderbooks every 15s, candles every 30s."""
         await self.poll_rest_tickers()
-        for p in self.pairs:
-            if not self._running:
-                break
-            await self.poll_rest_orderbook(p)
         now = time.time()
+        if now - getattr(self, "_last_ob_poll_ts", 0.0) >= self._orderbook_poll_interval:
+            self._last_ob_poll_ts = now
+            for p in self.pairs:
+                if not self._running:
+                    break
+                await self.poll_rest_orderbook(p)
         if now - self._last_candle_poll_ts >= self._candle_poll_interval:
             self._last_candle_poll_ts = now
             for p in self.pairs:

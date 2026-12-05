@@ -305,7 +305,7 @@ class BinanceFeed:
                 await self.on_mark_cb(mark_event)
 
             if self.on_funding_cb:
-                ann_rate = funding_rate * 3.0 * 365.0
+                ann_rate = funding_rate * (24.0 / max(1, InstrumentRegistry.get_funding_interval_h(sym, venue="binance"))) * 365.0
                 fund_event = FundingEvent(
                     venue="binance",
                     symbol=sym,

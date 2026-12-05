@@ -263,7 +263,7 @@ class VetoService:
         try:
             conn = sqlite3.connect(str(p), timeout=5.0)
             conn.execute("PRAGMA busy_timeout=5000;")
-            conn.execute("PRAGMA cache_size=-16000;")
+            conn.execute("PRAGMA cache_size = -8000;")
             conn.execute("PRAGMA mmap_size=0;")
             # 1. Open positions (ACTIVE / PENDING / TP1_HIT / TP2_HIT)
             cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');")
@@ -348,7 +348,7 @@ class VetoService:
         try:
             conn = sqlite3.connect(str(p), timeout=5.0)
             conn.execute("PRAGMA busy_timeout=5000;")
-            conn.execute("PRAGMA cache_size=-16000;")
+            conn.execute("PRAGMA cache_size = -8000;")
             conn.execute("PRAGMA mmap_size=0;")
             risk_cfg = getattr(self.engine.config, "risk", None)
             base_r = float(getattr(risk_cfg, "base_risk_pct", None) or getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005)

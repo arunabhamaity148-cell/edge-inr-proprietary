@@ -1270,7 +1270,7 @@ class StrategistService:
         elr_hist = np.array(self._elr_history[norm_sym], dtype=np.float64)
         elr_z = robust_zscore(elr, elr_hist) if len(elr_hist) >= 5 else 0.0
 
-        fr_ann = abs(funding_rate) * 3.0 * 365.0
+        fr_ann = funding_rate * (24.0 / max(1, InstrumentRegistry.get_funding_interval_h(norm_sym, venue=raw_cand.venue))) * 365.0
         frag_idx, frag_scaler = calculate_i9_fragility(
             elr_z=max(0.0, elr_z),
             delta_oi_z=max(0.0, delta_oi * 10.0),
@@ -1352,7 +1352,7 @@ class StrategistService:
             adl_top_band=False,
             current_notional=100000.0,
         )
-        e_i14 = 1.0 if (adl_side_pre != "OPPOSE") else 0.0
+        e_i14 = 1.0 if adl_side_pre in (raw_cand.dir.upper(), "NEUTRAL") else 0.0
 
         # --- COMPUTE 14 EDGES WEIGHTED SCORE (S_edge) ---
         weighted_edge_score = calculate_14_edges_weighted_score(

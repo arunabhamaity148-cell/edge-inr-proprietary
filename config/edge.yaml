@@ -190,13 +190,13 @@ sniper_v13:
   breadth_return_15m_pct: 0.0035
   clv_min: 0.60
   wick_ratio_min: 0.45
-  s5_a_t_sniper_min: 0.45
-  s5_rvol_tod_min: 1.50
-  s5_dr_min: 0.22
+  s5_a_t_sniper_min: 0.35
+  s5_rvol_tod_min: 1.25
+  s5_dr_min: 0.15
   s5_htf_ker_1h_block: 0.35
   s5_htf_adx_1h_block: 25.0
-  s2_a_t_sniper_min: 0.50
-  s2_rvol_tod_min: 1.75
+  s2_a_t_sniper_min: 0.35
+  s2_rvol_tod_min: 1.35
   s2_sweep_min_atr: 0.15
   s2_sweep_max_atr: 0.90
   s3_ker_10_15m_min: 0.36

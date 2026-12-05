@@ -1160,7 +1160,7 @@ class BTCLeadLagState:
         "_ret_thresh",
     )
 
-    def __init__(self, cooldown_s: float = 900.0, breadth_return_15m_pct: float = 0.0035) -> None:
+    def __init__(self, cooldown_s: float = 900.0, breadth_return_15m_pct: float = 0.0065) -> None:
         self._cooldown_s: float = float(cooldown_s)
         self._ret_thresh: float = float(breadth_return_15m_pct)
         self._btc_1m_closes: deque[float] = deque(maxlen=65)
@@ -1282,8 +1282,8 @@ class BTCLeadLagState:
         sigma_1m = 0.0
         if n_r >= 5:
             mean_r = sum(rets) / n_r
-            var_r = sum((r - mean_r) ** 2 for r in rets) / n_r
-            sigma_1m = max(1e-5, math.sqrt(max(0.0, var_r)))
+            var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, n_r - 1)
+            sigma_1m = max(0.00035, math.sqrt(max(0.0, var_r)))
 
         btc_close = closes[-1] if closes else (self._majors_15m_closes["BTC"][-1] if self._majors_15m_closes["BTC"] else 0.0)
         btc_vwap = (self._btc_vwap_pv / self._btc_vwap_v) if self._btc_vwap_v > 0.0 else btc_close
@@ -1365,7 +1365,7 @@ def evaluate_btc_lead_lag_veto(
             or snap.z_btc_15m >= z_15m_veto
             or snap.btc_reclaim_bull_active
             or (snap.dr_btc_5m >= dr_5m_veto and snap.btc_vwap > 0.0 and snap.btc_close > snap.btc_vwap)
-            or snap.majors_bull_count >= breadth_majors_min
+            or (snap.majors_bull_count >= breadth_majors_min and snap.z_btc_5m > 0.25 and snap.dr_btc_5m > 0.0)
         ):
             return True, (
                 f"VETO_BTC_BULL_IMPULSE_Z5M_{snap.z_btc_5m:.2f}_Z15M_{snap.z_btc_15m:.2f}"
@@ -1377,7 +1377,7 @@ def evaluate_btc_lead_lag_veto(
             or snap.z_btc_15m <= -z_15m_veto
             or snap.btc_reclaim_bear_active
             or (snap.dr_btc_5m <= -dr_5m_veto and snap.btc_vwap > 0.0 and 0.0 < snap.btc_close < snap.btc_vwap)
-            or snap.majors_bear_count >= breadth_majors_min
+            or (snap.majors_bear_count >= breadth_majors_min and snap.z_btc_5m < -0.25 and snap.dr_btc_5m < 0.0)
         ):
             return True, (
                 f"VETO_BTC_BEAR_IMPULSE_Z5M_{snap.z_btc_5m:.2f}_Z15M_{snap.z_btc_15m:.2f}"

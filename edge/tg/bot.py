@@ -1562,7 +1562,7 @@ class TelegramBridge:
                     )
                     lines.append(f"• {label}: NO SIGNAL. Reason: {scoped_block}")
                 else:
-                    lines.append(f"• {label}: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)")
+                    lines.append(f"• {label}: NO SIGNAL. Reason: Scanning — no qualifying setup triggered recently.")
 
             await message.reply("\n".join(lines))
 
