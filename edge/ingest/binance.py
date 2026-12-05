@@ -13,6 +13,7 @@ Blueprint §1.5 & Institutional Forensic Upgrade:
 """
 
 from __future__ import annotations
+from edge.common.instruments import InstrumentRegistry
 
 import asyncio
 import json
