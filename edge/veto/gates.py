@@ -961,7 +961,7 @@ class VetoEngine:
                 "S4-POSN": 74.0,
                 "S5-VWAP": 76.0,
                 "S3-COIL": 82.0,
-                "S6-ORB": 84.0,
+                "S6-ORB": 78.0,
             }
             _default_setup = float(getattr(s13, "subscore_floor_setup", 82.0) or 82.0)
             _setup_min = _setup_map.get(_strat, _default_setup)

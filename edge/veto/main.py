@@ -786,8 +786,8 @@ class VetoService:
         )
         f_hist = self._funding_history.get(norm)
         funding_z = (
-            round(float(robust_zscore(fr_raw, np.array(f_hist, dtype=np.float64), eps=1e-5)), 3)
-            if (fr_raw is not None and f_hist is not None and len(f_hist) >= 5)
+            round(float(robust_zscore(fr_raw, np.array(f_hist, dtype=np.float64), eps=5e-5)), 3)
+            if (fr_raw is not None and f_hist is not None and len(f_hist) >= 30)
             else 0.0
         )
 
@@ -873,7 +873,7 @@ class VetoService:
         basis_ann_z = 0.0
         b_hist = self._basis_history.get((exec_venue, norm), self._basis_history.get(("binance", norm)))
         if b_hist is not None and len(b_hist) >= 30 and basis_bps is not None:
-            basis_ann_z = round(float(robust_zscore(basis_bps, np.array(b_hist, dtype=np.float32), eps=0.5)), 2)
+            basis_ann_z = round(float(robust_zscore(basis_bps, np.array(b_hist, dtype=np.float32), eps=2.5)), 2)
 
         # P2-3: Fix adv_ratio unit mismatch and compute real effective_leverage
         usdt_rate = (

@@ -89,7 +89,7 @@ class CoinDCXFeed:
         self._ws_consecutive_failures: int = 0
         self._rest_error_attempts: int = 0
         self._rest_only_until: float = 0.0
-        self._rest_fallback_interval: float = max(1.0, 1.0 / max(0.1, rate_limit_hz))
+        self._rest_fallback_interval: float = max(3.0, 1.0 / max(0.1, rate_limit_hz))
         self._last_candle_poll_ts: float = 0.0
         self._candle_poll_interval: float = 30.0  # Throttled to avoid REST 429
         self._orderbook_poll_interval: float = 15.0  # Throttled parallel depth refresh while WS is up
