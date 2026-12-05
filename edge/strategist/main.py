@@ -306,10 +306,33 @@ class StrategistService:
             logger.debug(f"[STRATEGIST] Could not read killswitch from DB: {e}")
 
     async def flush_kill_funnel(self) -> int:
-        """Flush strategist kill-funnel counters to local SQLite or via NATS to Gate node."""
+        """Flush strategist kill-funnel counters via NATS to Gate node (VPS-B), or local SQLite in single-node/test mode."""
         counts = self.kill_funnel.snapshot()
         if not counts:
             return 0
+
+        is_remote_core = str(getattr(self.config, "node_id", "VPS-A") or "VPS-A").upper() == "VPS-A"
+        bus_ready = self.bus is not None and hasattr(self.bus, "publish") and getattr(self.bus, "is_connected", False)
+
+        if is_remote_core and bus_ready:
+            pending = dict(self.kill_funnel._counts)
+            self.kill_funnel._counts = {}
+            try:
+                payload = json.dumps({
+                    "counts": [
+                        {"date_utc": d, "strategy": s, "gate_or_stage": g, "count": int(c)}
+                        for (d, s, g), c in pending.items()
+                        if c > 0
+                    ]
+                }).encode("utf-8")
+                await self.bus.publish(SUBJECT_KILL_FUNNEL, payload)
+                return len(pending)
+            except Exception as exc:
+                for k, v in pending.items():
+                    self.kill_funnel._counts[k] = self.kill_funnel._counts.get(k, 0) + v
+                logger.warning(f"[STRATEGIST] Remote kill-funnel publish failed; counts preserved: {exc}")
+                return 0
+
         dbp = getattr(self.config.db, "path", "")
         if dbp and Path(dbp).exists():
             try:
@@ -317,28 +340,8 @@ class StrategistService:
             except Exception as exc:
                 logger.warning(f"[STRATEGIST] Kill-funnel flush error: {exc}")
                 return 0
-
-        if self.bus is None or not hasattr(self.bus, "publish"):
-            logger.warning("[STRATEGIST] Kill-funnel flush deferred: local DB absent and NATS bus unavailable.")
-            return 0
-
-        pending = dict(self.kill_funnel._counts)
-        self.kill_funnel._counts = {}
-        try:
-            payload = json.dumps({
-                "counts": [
-                    {"date_utc": d, "strategy": s, "gate_or_stage": g, "count": int(c)}
-                    for (d, s, g), c in pending.items()
-                    if c > 0
-                ]
-            }).encode("utf-8")
-            await self.bus.publish(SUBJECT_KILL_FUNNEL, payload)
-            return len(pending)
-        except Exception as exc:
-            for k, v in pending.items():
-                self.kill_funnel._counts[k] = self.kill_funnel._counts.get(k, 0) + v
-            logger.warning(f"[STRATEGIST] Remote kill-funnel publish failed; counts preserved in memory: {exc}")
-            return 0
+        logger.warning("[STRATEGIST] Kill-funnel flush deferred: NATS disconnected and local DB absent.")
+        return 0
 
     def _get_bar_ring(self, key: str) -> Ring:
         if key not in self._bar_rings:
@@ -594,7 +597,8 @@ class StrategistService:
                 _pair = str(norm or getattr(bar, "symbol", "") or "").split(":")[0].replace("/", "").upper()
                 _ts = int(getattr(bar, "close_ts", 0) or 0)
                 if _pair and _px > 0:
-                    _trk.update_price(_pair, _px, _ts // 1000 if _ts > 1e11 else _ts)
+                    if not silent_mode and bar.timeframe == "1m":
+                        await asyncio.to_thread(_trk.update_price, _pair, _px, _ts // 1000 if _ts > 1e11 else _ts)
             except Exception as _exc:
                 logger.warning(f"[MFE_MAE] update_price failed for {_pair}: {_exc}")
         if not ring.push_bar(bar):
@@ -617,7 +621,8 @@ class StrategistService:
                 _dbp = getattr(getattr(self, "config", None), "db", None)
                 _path = getattr(_dbp, "path", None) or "/var/lib/edge/edge.db"
                 t = MfeMaeTracker(str(_path))
-            except Exception:
+            except Exception as exc:
+                logger.error(f"[MFE_MAE] Init failed: {exc}", exc_info=True)
                 t = None
             self._mfe_tracker = t
         return t

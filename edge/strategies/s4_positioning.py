@@ -293,26 +293,13 @@ class PositioningFadeScanner:
             return None
 
         # Consume Schmitt trigger episode only when trade fires
+        _z_oi_real = float(micro_snapshot.doi_z) if (micro_snapshot is not None and micro_snapshot.oi_valid) else 0.0
+        _cts_l, _cts_s = compute_cts(z_oi_1h=_z_oi_real, z_fund=float(funding_z), z_basis=0.0, ret_1h_atr=0.0)
+        _cts_faded_side = _cts_l if c_sign == 1 else _cts_s
+        if _cts_faded_side >= 1.8:
+            conf_raw = min(1.0, round(float(conf_raw) + 0.05, 3))
         st.status = "CONSUMED"
         st.below_one_streak = 0
-
-        now_ms_out = int(ts_ms) if (ts_ms is not None and ts_ms > 0) else int(time.time() * 1000)
-        norm_pair = pair.replace("/", "").replace(":", "_").replace("-", "_")
-        entry_lo = current_px * 0.998 if d == 1 else current_px * 0.999
-        entry_hi = current_px * 1.001 if d == 1 else current_px * 1.002
-        max_chase = current_px + (d * 0.25 * atr15)
-
-        # _ak_patched v1.4.0-p3
-        _d_num = 1 if direction == "LONG" else -1
-        _px_ref = float(locals().get("current_px", locals().get("mid", 0.0)) or 0.0)
-        _atr_ref = max(float(locals().get("atr15", _px_ref * 0.005) or (_px_ref * 0.005)), 1e-9)
-        _z_f_real = float(locals().get("funding_z", 0.0) or 0.0)
-        _z_oi_real = float(locals().get("eff_doi_15m", 0.0) or 0.0) * 100.0
-        _z_dr_real = float(locals().get("eff_dr", 0.0) or 0.0) * 2.0
-        _cts_l, _cts_s = compute_cts(z_oi_1h=_z_oi_real, z_fund=_z_f_real, z_basis=_z_dr_real, ret_1h_atr=0.2)
-        _cts_dir = _cts_l if _d_num == 1 else _cts_s
-        if _cts_dir >= 2.2:
-            return None
         if _cts_dir >= 1.8 and "conf_raw" in locals():
             conf_raw = min(1.0, round(float(conf_raw) + 0.05, 3))
         return Candidate(

@@ -928,7 +928,7 @@ class VetoEngine:
         # v1.4.0 Phase 1: Strategy-Specific Floors + XAU/Clock/Cost Gates
         import datetime as _dt, time as _time
         _strat = str(getattr(candidate, "strat", "") or "").upper()
-        _sym = str(getattr(candidate, "symbol", "") or "").upper()
+        _sym = str(getattr(candidate, "pair", "") or "").upper()
         _now_ts = float(ctx.now_s) if getattr(ctx, "now_s", None) else _time.time()
         _utc = _dt.datetime.fromtimestamp(_now_ts, _dt.timezone.utc)
 
@@ -941,9 +941,7 @@ class VetoEngine:
                 reasons.append("VETO_XAU_WEEKEND" if _is_wknd else "VETO_XAU_ASIA_DEADZONE")
 
         # 2. Quarter-Hour Algo Burst Filter (:00/:15/:30/:45 first 20s) for Breakouts
-        if _strat in ("S6-ORB", "S3-COIL") and (_utc.minute % 15 == 0) and (_utc.second <= 20):
-            penalties["G_CLOCK_BURST"] = 1.0
-            reasons.append(f"VETO_QUARTER_HOUR_BURST_{_utc.minute:02d}m{_utc.second:02d}s")
+        # G_CLOCK_BURST disabled (Batch 1): 15m close bars arrive at :00/:15/:30/:45 + 0.5-3s
 
         # 3. Asset-Wise Minimum Structural SL / Cost Gate
         _entry = float(getattr(candidate, "entry", 0.0) or getattr(candidate, "entry_price", 0.0) or 0.0)

@@ -411,7 +411,11 @@ class VetoService:
         self._last_event_ts = time.time()
         try:
             bar = decode(raw_bytes, Bar)
-            if bar.timeframe in ("1m", "15m") and getattr(bar, "is_closed", True):
+            if (
+                (bar.venue or "").strip().lower() == "binance"
+                and bar.timeframe in ("1m", "15m")
+                and getattr(bar, "is_closed", True)
+            ):
                 self._btc_lead_lag.on_bar(
                     symbol=bar.symbol,
                     timeframe=bar.timeframe,
@@ -424,7 +428,7 @@ class VetoService:
                     is_closed=bar.is_closed,
                 )
         except Exception as exc:
-            logger.debug(f"[VETO] Bar decode error: {exc}")
+            logger.warning(f"[VETO] Bar decode error: {exc}")
 
     async def on_tick_msg(self, raw_bytes: bytes) -> None:
         try:

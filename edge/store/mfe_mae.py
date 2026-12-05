@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+import math
+
+def _norm_exc_pair(pair: str) -> str:
+    s = (pair or "").upper().strip()
+    if s.startswith(("B-", "B_")):
+        s = s[2:]
+    if ":" in s:
+        s = s.split(":", 1)[0]
+    return s.replace("/", "").replace("-", "").replace("_", "")
+
+
 import sqlite3
 import time
 from pathlib import Path
@@ -67,6 +78,7 @@ class MfeMaeTracker:
         sl_px: float,
         opened_ts: int | None = None,
     ) -> None:
+        pair = _norm_exc_pair(pair)
         if entry_px <= 0.0:
             return
         now_ts = int(opened_ts if opened_ts and opened_ts > 0 else time.time())
@@ -87,19 +99,26 @@ class MfeMaeTracker:
             )
 
     def update_price(self, pair: str, px: float, ts: int | None = None, max_age_s: int = 14400) -> int:
-        if px <= 0.0:
+        if not math.isfinite(px) or px <= 0.0:
             return 0
+        norm_pair = _norm_exc_pair(pair)
         now_ts = int(ts if ts and ts > 0 else time.time())
         cutoff_ts = now_ts - max_age_s
         updated = 0
         with self._connect() as conn:
+            conn.execute(
+                "UPDATE signal_excursions SET status = 'EXPIRED', updated_ts = ? "
+                "WHERE status = 'OPEN' AND opened_ts < ?;",
+                (now_ts, cutoff_ts),
+            )
             rows = conn.execute(
                 """
                 SELECT sig_id, dir, entry_px, risk_dist, opened_ts, high_px, low_px, mfe_bps, mae_bps
                 FROM signal_excursions
-                WHERE pair = ? AND status = 'OPEN';
+                WHERE replace(replace(replace(upper(pair), '_', ''), '/', ''), '-', '') = ?
+                  AND status = 'OPEN';
                 """,
-                (pair,),
+                (norm_pair,),
             ).fetchall()
             for sig_id, direction, entry_px, risk_dist, opened_ts, hi_px, lo_px, prev_mfe, prev_mae in rows:
                 new_hi = max(float(hi_px), float(px))
@@ -122,12 +141,8 @@ class MfeMaeTracker:
                         mfe_bps = ?, mae_bps = ?, mfe_r = ?, mae_r = ?, status = ?
                     WHERE sig_id = ?;
                     """,
-                    (
-                        now_ts, new_hi, new_lo,
-                        round(mfe_bps, 2), round(mae_bps, 2),
-                        round(mfe_r, 3), round(mae_r, 3),
-                        new_status, sig_id,
-                    ),
+                    (now_ts, new_hi, new_lo, round(mfe_bps, 2), round(mae_bps, 2),
+                     round(mfe_r, 3), round(mae_r, 3), new_status, sig_id),
                 )
                 updated += 1
         return updated
