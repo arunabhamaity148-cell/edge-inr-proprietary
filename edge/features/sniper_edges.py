@@ -1363,7 +1363,7 @@ def evaluate_btc_lead_lag_veto(
         if (
             snap.z_btc_5m >= z_5m_veto
             or snap.z_btc_15m >= z_15m_veto
-            or snap.btc_reclaim_bull_active
+            or (snap.btc_reclaim_bull_active and snap.z_btc_5m > 0.25 and snap.dr_btc_5m > 0.0)
             or (snap.dr_btc_5m >= dr_5m_veto and snap.btc_vwap > 0.0 and snap.btc_close > snap.btc_vwap)
             or (snap.majors_bull_count >= breadth_majors_min and snap.z_btc_5m > 0.25 and snap.dr_btc_5m > 0.0)
         ):
@@ -1375,7 +1375,7 @@ def evaluate_btc_lead_lag_veto(
         if (
             snap.z_btc_5m <= -z_5m_veto
             or snap.z_btc_15m <= -z_15m_veto
-            or snap.btc_reclaim_bear_active
+            or (snap.btc_reclaim_bear_active and snap.z_btc_5m < -0.25 and snap.dr_btc_5m < 0.0)
             or (snap.dr_btc_5m <= -dr_5m_veto and snap.btc_vwap > 0.0 and 0.0 < snap.btc_close < snap.btc_vwap)
             or (snap.majors_bear_count >= breadth_majors_min and snap.z_btc_5m < -0.25 and snap.dr_btc_5m < 0.0)
         ):
