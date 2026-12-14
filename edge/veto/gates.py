@@ -37,6 +37,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -201,6 +202,7 @@ class BudgetController:
         "_min_q",
         "_pair_dir_lock_until",
         "_pair_lock_s",
+        "_persist_path",
         "_signals",
         "_sl_cooldown_mult",
         "_target_n24",
@@ -235,6 +237,41 @@ class BudgetController:
         self._last_sl_ts_by_sym: dict[str, float] = {}
         self._consec_sl_by_pair_dir: dict[tuple[str, str], int] = {}
         self._pair_dir_lock_until: dict[tuple[str, str], float] = {}
+        self._persist_path: str | None = None
+
+    # ---- Optional SQLite persistence (survives veto restarts) ----
+    def enable_persistence(self, path: str) -> None:
+        """Load budget history from `path` and write-through on every change. Never raises."""
+        try:
+            with sqlite3.connect(path, timeout=5.0) as c:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("CREATE TABLE IF NOT EXISTS budget_signals(ts REAL, base TEXT, strat TEXT, dir TEXT)")
+                c.execute("CREATE TABLE IF NOT EXISTS budget_sl(base TEXT, dir TEXT, consec INTEGER, lock_until REAL, last_sl_ts REAL, PRIMARY KEY(base, dir))")
+                now = time.time()
+                c.execute("DELETE FROM budget_signals WHERE ts < ?", (now - 86400.0,))
+                for ts, b, st, d in c.execute("SELECT ts, base, strat, dir FROM budget_signals ORDER BY ts"):
+                    self._signals.append((float(ts), b, st, d))
+                for b, d, n, lock, last_sl in c.execute("SELECT base, dir, consec, lock_until, last_sl_ts FROM budget_sl"):
+                    self._consec_sl_by_pair_dir[(b, d)] = int(n)
+                    if lock and lock > now:
+                        self._pair_dir_lock_until[(b, d)] = float(lock)
+                    if last_sl:
+                        self._last_sl_ts_by_sym[b] = max(self._last_sl_ts_by_sym.get(b, 0.0), float(last_sl))
+                        self._last_sl_ts = max(self._last_sl_ts, float(last_sl))
+            self._persist_path = path
+            logger.info(f"[BUDGET] Persistence enabled at {path}: {len(self._signals)} signals restored")
+        except Exception as exc:  # fail soft: budget still works in memory
+            self._persist_path = None
+            logger.warning(f"[BUDGET] Persistence disabled ({exc}); running in-memory only")
+
+    def _persist(self, sql: str, args: tuple) -> None:
+        if not self._persist_path:
+            return
+        try:
+            with sqlite3.connect(self._persist_path, timeout=2.0) as c:
+                c.execute(sql, args)
+        except Exception as exc:
+            logger.warning(f"[BUDGET] persist failed: {exc}")
 
     @property
     def has_history(self) -> bool:
@@ -257,7 +294,9 @@ class BudgetController:
     def record_signal(self, pair: str, direction: str, strat: str, ts_s: float | None = None) -> None:
         t = float(ts_s) if ts_s is not None else time.time()
         self._prune(t)
-        self._signals.append((t, extract_base_symbol(pair), strat.upper(), direction.upper()))
+        row = (t, extract_base_symbol(pair), strat.upper(), direction.upper())
+        self._signals.append(row)
+        self._persist("INSERT INTO budget_signals(ts, base, strat, dir) VALUES (?,?,?,?)", row)
 
     def record_outcome(self, pair: str, direction: str, outcome: str, ts_s: float | None = None) -> None:
         """Track SL outcomes for 2x cooldown and 24h directional lock after 2 consecutive SLs."""
@@ -274,6 +313,11 @@ class BudgetController:
                 self._pair_dir_lock_until[key] = t + self._pair_lock_s
         else:
             self._consec_sl_by_pair_dir[key] = 0
+        self._persist(
+            "INSERT OR REPLACE INTO budget_sl(base, dir, consec, lock_until, last_sl_ts) VALUES (?,?,?,?,?)",
+            (base, key[1], self._consec_sl_by_pair_dir.get(key, 0),
+             self._pair_dir_lock_until.get(key, 0.0), self._last_sl_ts_by_sym.get(base, 0.0)),
+        )
 
     def check(
         self,

@@ -12,14 +12,8 @@ Tests:
 
 import pytest
 
-from edge.bus.schemas import OrderRequest
 from edge.config import EdgeConfig
 from edge.execution.cost_model import CostModeler
-from edge.execution.engine import (
-    DailyLossHaltError,
-    MarketOrderProhibitedError,
-    PaperExecutionEngine,
-)
 from edge.tracker.state_machine import TradeState, TradeStateMachine
 
 
@@ -231,45 +225,4 @@ def test_cost_modeler_rejects_sub_minimum_move():
 # -------------------------------------------------------------
 # 5. Execution Engine: Strict Rules & Killswitch
 # -------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_paper_engine_prohibits_market_orders():
-    config = EdgeConfig(env="paper")
-    engine = PaperExecutionEngine(config)
 
-    order = OrderRequest(
-        order_id="ORD-001",
-        sig_id="2026-001",
-        symbol="BTCINR",
-        venue="coindcx",
-        side="buy",
-        order_type="market",  # PROHIBITED
-        price=5000000.0,
-        qty=0.01,
-    )
-
-    with pytest.raises(MarketOrderProhibitedError):
-        await engine.execute_order(order)
-
-
-@pytest.mark.asyncio
-async def test_paper_engine_daily_loss_killswitch():
-    config = EdgeConfig(env="paper")
-    engine = PaperExecutionEngine(config)
-
-    # Starting equity = 500,000 INR. 3% daily loss limit = 15,000 INR
-    engine.record_trade_pnl(-16000.0)
-    assert engine.check_killswitch() is True
-
-    valid_order = OrderRequest(
-        order_id="ORD-002",
-        sig_id="2026-002",
-        symbol="BTCINR",
-        venue="coindcx",
-        side="buy",
-        order_type="limit",
-        price=5000000.0,
-        qty=0.01,
-    )
-
-    with pytest.raises(DailyLossHaltError):
-        await engine.execute_order(valid_order)

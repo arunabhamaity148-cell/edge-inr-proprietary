@@ -346,7 +346,9 @@ async def test_p0_4_edge_cmd_stream_split_and_7day_retention() -> None:
             return SimpleNamespace(
                 config=SimpleNamespace(subjects=[*JETSTREAM_SUBJECTS, "edge.cmd.>"], max_bytes=1024, max_age=86400)
             )
-        raise RuntimeError("stream not found")
+        from nats.js.errors import NotFoundError
+
+        raise NotFoundError()
 
     mock_js.stream_info = AsyncMock(side_effect=_stream_info)
     mock_js.update_stream = AsyncMock()

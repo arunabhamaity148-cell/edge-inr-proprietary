@@ -53,6 +53,7 @@ from edge.bus.subjects import (
 )
 from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
+from edge.common.logger import log_decode_error
 from edge.config import load_config
 from edge.execution.cost_model import (
     CostModeler,
@@ -367,7 +368,7 @@ class StrategistService:
             self._latest_price_ts[norm] = now
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[STRATEGIST] Tick decode error: {e}")
+            log_decode_error(logger, f"[STRATEGIST] Tick decode error: {e}")
 
     async def on_oi_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -382,7 +383,7 @@ class StrategistService:
             self.micro_tracker.record_oi(norm, now_ms, oi.open_interest)
             self._last_event_ts = time.time()
         except Exception as e:
-            logger.debug(f"[STRATEGIST] OI decode error: {e}")
+            log_decode_error(logger, f"[STRATEGIST] OI decode error: {e}")
 
     async def on_feature_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -394,7 +395,7 @@ class StrategistService:
             self._latest_features_by_sym[norm] = (now, feat)
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[STRATEGIST] Feature decode error: {e}")
+            log_decode_error(logger, f"[STRATEGIST] Feature decode error: {e}")
 
     async def on_funding_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -411,7 +412,7 @@ class StrategistService:
                 self._last_funding_sample_ts[norm] = now
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[STRATEGIST] Funding decode error: {e}")
+            log_decode_error(logger, f"[STRATEGIST] Funding decode error: {e}")
 
     async def on_mark_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -428,7 +429,7 @@ class StrategistService:
                 self._last_mark_sample_ts[norm] = now
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[STRATEGIST] Mark decode error: {e}")
+            log_decode_error(logger, f"[STRATEGIST] Mark decode error: {e}")
 
     async def _poll_usdt_inr_loop(self) -> None:
         """Poll CoinDCX public ticker for USDTINR once per minute with persistent session reuse (P1-13)."""
@@ -776,8 +777,29 @@ class StrategistService:
         else:
             funding_z = 0.0
 
+        # Audit fix 1.5: legacy funding_z is clipped to [-1, +3], so negative funding extremes
+        # (crowded shorts -> S4 LONG fade) can never reach |z| >= 1.85. The symmetric z keeps the
+        # negative tail. Gated by sniper_v13.ab_s4_symmetric_funding_z (default off = shadow log only).
+        funding_z_sym = funding_z
+        if len(funding_hist_list) >= 5:
+            funding_z_sym = EWMAStandardizer.zscore_latest(
+                funding_hist_list[-1440:],
+                funding_rate,
+                window=1440,
+                sigma_min=1e-5,
+                lo=-3.0,
+                hi=3.0,
+            )
+        _s13_cfg = getattr(self.config, "sniper_v13", None)
+        _s4_sym_on = bool(getattr(_s13_cfg, "ab_s4_symmetric_funding_z", False))
+        if not _s4_sym_on and funding_z_sym <= -1.85 and abs(funding_z) < 1.85:
+            logger.info(
+                f"[S4-SHADOW] {norm_sym}: symmetric funding z={funding_z_sym:.2f} would arm S4 LONG "
+                f"(legacy clipped z={funding_z:.2f}); flag ab_s4_symmetric_funding_z is off"
+            )
+
         # Persistent extreme funding trigger (>= 0.025%/8h) so 24h EWMA doesn't wash out sustained crowding
-        s4_funding_z = funding_z
+        s4_funding_z = funding_z_sym if _s4_sym_on else funding_z
         if math.isfinite(funding_rate) and abs(funding_rate) >= 0.00025 and abs(s4_funding_z) < 1.85:
             sign_f = 1.0 if funding_rate > 0.0 else -1.0
             s4_funding_z = sign_f * min(3.5, 2.0 + (abs(funding_rate) - 0.00025) / 0.0002)

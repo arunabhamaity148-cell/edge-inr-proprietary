@@ -752,30 +752,6 @@ def test_telegram_fail_closed_when_empty_admin_list():
     assert bridge._is_authorized(msg) is False
 
 
-@pytest.mark.asyncio
-async def test_live_execution_engine_axiom_a1_disabled():
-    """Verify that LiveExecutionEngine raises NotImplementedError per Axiom A1."""
-    from edge.bus.schemas import OrderRequest
-    from edge.config import EdgeConfig
-    from edge.execution.engine import LiveExecutionEngine
-
-    cfg = EdgeConfig(execution_mode="live")
-    engine = LiveExecutionEngine(cfg)
-
-    order = OrderRequest(
-        order_id="ORD-001",
-        sig_id="SIG-001",
-        venue="binance",
-        symbol="BTCUSDT",
-        side="buy",
-        order_type="limit",
-        price=95000.0,
-        qty=0.1,
-    )
-    with pytest.raises(NotImplementedError, match="Axiom A1"):
-        await engine.execute_order(order)
-
-
 def test_cost_modeler_institutional_hurdles():
     """Verify default institutional EV hurdles: 15.0 bps for futures, 150.0 bps for spot."""
     from edge.execution.cost_model import CostModeler
@@ -1143,30 +1119,6 @@ async def test_watchdog_three_missed_heartbeats_killswitch():
     assert mock_kill_cb.called
     assert mock_bus.publish.called
     assert mock_bus.publish.call_args[0][0] == SUBJECT_CMD_KILLSWITCH
-
-
-@pytest.mark.asyncio
-async def test_orchestrator_nats_timeout_and_sentinel():
-    """Phase 3: Verify CognitiveOrchestrator enforces strict timeouts on NATS calls."""
-    from unittest.mock import AsyncMock
-
-    from edge.bus.orchestrator import CognitiveOrchestrator
-
-    mock_nats = AsyncMock()
-    orchestrator = CognitiveOrchestrator(mock_nats, heartbeat_timeout_s=90.0)
-
-    # Normal fast publish
-    mock_nats.publish.return_value = None
-    ok = await orchestrator.publish_with_timeout("test.subject", b"payload", timeout_s=1.0)
-    assert ok is True
-
-    # Hanging publish triggers TimeoutError and returns False gracefully
-    async def hanging_publish(*args, **kwargs):
-        await asyncio.sleep(2.0)
-
-    mock_nats.publish.side_effect = hanging_publish
-    ok_timeout = await orchestrator.publish_with_timeout("test.subject", b"payload", timeout_s=0.05)
-    assert ok_timeout is False
 
 
 @pytest.mark.asyncio

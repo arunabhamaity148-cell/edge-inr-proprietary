@@ -242,3 +242,28 @@ def resolve_memory_max_mb(
     if config_max_mb is not None and int(config_max_mb) > 0:
         return int(config_max_mb)
     return int(default_max_mb)
+
+
+_RL_STATE: dict[str, list[float]] = {}  # key -> [last_emit_ts, suppressed_count]
+
+
+def log_decode_error(log, msg: str, interval_s: float = 60.0) -> None:
+    """Rate-limited WARNING for message-decode/handler failures (was debug-level and invisible in prod).
+
+    Emits at most one WARNING per `interval_s` per message prefix and reports how many were suppressed.
+    """
+    import time as _t
+
+    key = msg.split(":", 1)[0][:80]
+    now = _t.monotonic()
+    st = _RL_STATE.get(key)
+    if st is None:
+        _RL_STATE[key] = [now, 0.0]
+        log.warning(msg)
+        return
+    if now - st[0] >= interval_s:
+        n = int(st[1])
+        st[0], st[1] = now, 0.0
+        log.warning(f"{msg} (+{n} similar suppressed in last {interval_s:.0f}s)" if n else msg)
+    else:
+        st[1] += 1.0

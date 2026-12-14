@@ -52,7 +52,7 @@ JETSTREAM_SUBJECTS: Final[list[str]] = [
     "v2.oi.>",
     "v2.liq.>",
 ]
-JETSTREAM_MAX_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MB cap
+JETSTREAM_MAX_BYTES: Final[int] = 48 * 1024 * 1024  # 48 MB cap (+4 MB EDGE_CMD must fit in nats.conf max_file_store)
 JETSTREAM_MAX_AGE_DEFAULT_S: Final[int] = 86400  # 24 hours max age default
 
 # Dedicated JetStream stream for operator commands (killswitch/risk override) with 7-day retention

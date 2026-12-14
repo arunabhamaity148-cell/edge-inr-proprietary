@@ -185,12 +185,25 @@ class AsyncNatsBus:
         subjects: list[str],
         max_bytes: int,
         max_age: int,
-    ) -> None:
-        """Create or update a single JetStream stream to match expected subjects and retention."""
+    ) -> bool:
+        """Create or update a JetStream stream. Returns True on success; failures are logged at ERROR."""
         if not self.js:
-            return
+            return False
+        from nats.js.errors import NotFoundError
+
         try:
-            info = await self.js.stream_info(name)
+            try:
+                info = await self.js.stream_info(name)
+            except NotFoundError:
+                await self.js.add_stream(
+                    name=name,
+                    subjects=subjects,
+                    max_bytes=max_bytes,
+                    max_age=max_age,
+                    storage="file",
+                )
+                logger.info("[NATS] Created JetStream stream '%s' (max_bytes=%d).", name, max_bytes)
+                return True
             cfg = getattr(info, "config", None)
             existing_subjects = list(getattr(cfg, "subjects", None) or [])
             existing_max_bytes = getattr(cfg, "max_bytes", None)
@@ -211,17 +224,15 @@ class AsyncNatsBus:
                     max_age=max_age,
                     storage="file",
                 )
-        except Exception:
-            try:
-                await self.js.add_stream(
-                    name=name,
-                    subjects=subjects,
-                    max_bytes=max_bytes,
-                    max_age=max_age,
-                    storage="file",
-                )
-            except Exception as e:
-                logger.debug(f"[NATS] Stream check/create notice for {name}: {e}")
+            return True
+        except Exception as e:
+            logger.error(
+                "[NATS] JetStream stream '%s' could NOT be created/updated: %s "
+                "(check max_file_store in nats.conf vs sum of stream max_bytes)",
+                name,
+                e,
+            )
+            return False
 
     async def _ensure_stream(self) -> None:
         """Ensure JetStream EDGE and EDGE_CMD streams exist and stay synced (Blueprint §1.6)."""

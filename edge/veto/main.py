@@ -62,6 +62,7 @@ from edge.bus.subjects import (
 )
 from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
+from edge.common.logger import log_decode_error
 from edge.config import load_config
 from edge.features.indicators import robust_zscore
 from edge.health.watchdog import normalize_proc_name
@@ -447,7 +448,7 @@ class VetoService:
                 self._record_btc_price(evt_ts, tick.price)
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[VETO] Tick decode error: {e}")
+            log_decode_error(logger, f"[VETO] Tick decode error: {e}")
 
     async def on_depth_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -508,7 +509,7 @@ class VetoService:
                         self._latest_depth_mult[norm] = dm
                 self._last_event_ts = time.time()
         except Exception as e:
-            logger.debug(f"[VETO] Depth decode error: {e}")
+            log_decode_error(logger, f"[VETO] Depth decode error: {e}")
 
     async def on_liq_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -518,7 +519,7 @@ class VetoService:
             self._latest_cascade_intensity[norm] = (now, float(liq.cascade_intensity))
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[VETO] Liquidation decode error: {e}")
+            log_decode_error(logger, f"[VETO] Liquidation decode error: {e}")
 
     async def on_tracker_event_msg(self, raw_bytes: bytes) -> None:
         """Feed closed/SL/TP1 tracker outcomes into BudgetController for SL cooldown & 24h directional lock."""
@@ -536,7 +537,7 @@ class VetoService:
                 )
                 self._last_event_ts = time.time()
         except Exception as e:
-            logger.debug(f"[VETO] TrackerEvent decode error: {e}")
+            log_decode_error(logger, f"[VETO] TrackerEvent decode error: {e}")
 
     async def on_oi_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -554,7 +555,7 @@ class VetoService:
                 q_oi.popleft()
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[VETO] OI decode error: {e}")
+            log_decode_error(logger, f"[VETO] OI decode error: {e}")
 
     async def on_funding_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -574,7 +575,7 @@ class VetoService:
                 self._last_funding_sample_ts[norm] = now
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[VETO] Funding decode error: {e}")
+            log_decode_error(logger, f"[VETO] Funding decode error: {e}")
 
     async def on_mark_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -599,7 +600,7 @@ class VetoService:
                 self._record_btc_price(now, mark.mark_price)
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[VETO] Mark decode error: {e}")
+            log_decode_error(logger, f"[VETO] Mark decode error: {e}")
 
     async def on_feature_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -619,7 +620,7 @@ class VetoService:
             self._rvol_history[key].append(float(feat.rvol_20))
             self._last_event_ts = time.time()
         except Exception as e:
-            logger.debug(f"[VETO] Feature decode error: {e}")
+            log_decode_error(logger, f"[VETO] Feature decode error: {e}")
 
     async def on_news_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -639,14 +640,14 @@ class VetoService:
                 logger.warning(f"[VETO] Macro blackout armed until +{ttl_s:.0f}s: {news.title}")
             self._last_event_ts = now
         except Exception as e:
-            logger.debug(f"[VETO] News decode error: {e}")
+            log_decode_error(logger, f"[VETO] News decode error: {e}")
 
     async def on_heartbeat_msg(self, raw_bytes: bytes) -> None:
         try:
             beat = decode(raw_bytes, Heartbeat)
             self._agent_heartbeats[normalize_proc_name(beat.proc)] = time.time()
         except Exception as e:
-            logger.debug(f"[VETO] Heartbeat decode error: {e}")
+            log_decode_error(logger, f"[VETO] Heartbeat decode error: {e}")
 
     async def on_killswitch_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -1134,6 +1135,16 @@ class VetoService:
             else None,
         )
 
+    def _is_deliverable(self, action: str) -> bool:
+        """True if this decision reaches the trader (T2 only when send_t2_to_telegram is enabled)."""
+        if action != "FIRE_T2":
+            return True
+        cfg = self.engine.config
+        s13 = getattr(cfg, "sniper_v13", None)
+        tg = getattr(cfg, "telegram", None)
+        src = s13 if s13 is not None else tg
+        return bool(getattr(src, "send_t2_to_telegram", False))
+
     async def on_candidate_msg(self, raw_bytes: bytes) -> None:
         cand: Candidate | None = None
         try:
@@ -1199,12 +1210,17 @@ class VetoService:
 
             if decision.passed:
                 self.kill_funnel.record(cand.strat, decision.action)
-                self.engine.budget_controller.record_signal(
-                    cand.pair,
-                    cand.dir,
-                    cand.strat,
-                    ts_s=decision.ts / 1000.0,
-                )
+                # Audit fix 1.2: a FIRE_T2 that Telegram suppresses is not a delivered signal and
+                # must not consume daily budget, cooldowns or the per-strategy cap.
+                if self._is_deliverable(decision.action):
+                    self.engine.budget_controller.record_signal(
+                        cand.pair,
+                        cand.dir,
+                        cand.strat,
+                        ts_s=decision.ts / 1000.0,
+                    )
+                else:
+                    self.kill_funnel.record(cand.strat, "T2_SUPPRESSED_NO_BUDGET")
             elif decision.action == "WATCHLIST":
                 self.kill_funnel.record(cand.strat, "WATCHLIST")
             else:
@@ -1278,6 +1294,11 @@ async def main() -> None:
     await bus.connect()
 
     engine = VetoEngine(cfg)
+    if cfg.env != "test":
+        import os as _os
+        engine.budget_controller.enable_persistence(
+            _os.path.join(_os.path.dirname(cfg.db.path) or ".", "veto_budget.db")
+        )
     ledger = VetoLedger(cfg.db.path)
     pnl_ledger = PnLLedger.from_config(cfg)
     await pnl_ledger.initialize()

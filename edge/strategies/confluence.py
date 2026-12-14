@@ -49,12 +49,22 @@ class EWMAStandardizer:
         std = max(self.sigma_min, math.sqrt(self.var))
         return clip_z((directional_sign * (x - self.mean)) / std)
 
-    def zscore(self, x: float, directional_sign: float = 1.0) -> float:
-        """Compute clipped directional z-score against current EWMA stats without mutating state."""
+    def zscore(
+        self,
+        x: float,
+        directional_sign: float = 1.0,
+        lo: float = -1.0,
+        hi: float = 3.0,
+    ) -> float:
+        """Compute clipped directional z-score against current EWMA stats without mutating state.
+
+        Default clip [-1, +3] is for one-sided *activation* features. Pass lo=-3.0 for signed
+        quantities (e.g. funding) where the negative tail is a valid signal, not noise.
+        """
         if not math.isfinite(x) or self.count == 0:
             return 0.0
         std = max(self.sigma_min, math.sqrt(max(0.0, self.var)))
-        return clip_z((directional_sign * (x - self.mean)) / std)
+        return clip_z((directional_sign * (x - self.mean)) / std, lo, hi)
 
     @classmethod
     def zscore_latest(
@@ -65,6 +75,8 @@ class EWMAStandardizer:
         window: int = 100,
         sigma_min: float = 1e-4,
         directional_sign: float = 1.0,
+        lo: float = -1.0,
+        hi: float = 3.0,
     ) -> float:
         """Compute EWMA z-score of `target` over a history sequence in O(1) auxiliary memory."""
         if not math.isfinite(target):
@@ -76,7 +88,7 @@ class EWMAStandardizer:
                 stdzr.update(fv)
         if stdzr.count < 2:
             return 0.0
-        return stdzr.zscore(target, directional_sign=directional_sign)
+        return stdzr.zscore(target, directional_sign=directional_sign, lo=lo, hi=hi)
 
 
 class CoreAnchoredConfluence:

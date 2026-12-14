@@ -30,6 +30,7 @@ from edge.bus.subjects import (
     SUBJECT_VETO_DECISION,
 )
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
+from edge.common.logger import log_decode_error
 from edge.config import load_config
 from edge.store.db import init_db
 from edge.tg.bot import TelegramBridge
@@ -146,14 +147,14 @@ async def main() -> None:
             tick = decode(raw_bytes, Tick)
             bridge.record_market_price(tick.symbol, tick.price, venue=tick.venue)
         except Exception as exc:
-            logger.debug(f"[TG_BRIDGE] Tick decode error: {exc}")
+            log_decode_error(logger, f"[TG_BRIDGE] Tick decode error: {exc}")
 
     async def on_mark_msg(raw_bytes: bytes) -> None:
         try:
             mark = decode(raw_bytes, MarkPriceEvent)
             bridge.record_market_price(mark.symbol, mark.mark_price, venue=mark.venue)
         except Exception as exc:
-            logger.debug(f"[TG_BRIDGE] Mark decode error: {exc}")
+            log_decode_error(logger, f"[TG_BRIDGE] Mark decode error: {exc}")
 
     await bus.subscribe(SUBJECT_VETO_DECISION, on_veto_decision_msg)
     await bus.subscribe(SUBJECT_TRACKER_EVENT, on_tracker_event_msg)
