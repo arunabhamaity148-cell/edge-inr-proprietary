@@ -20,3 +20,9 @@ data/parquet/
 data/cold/
 local_credentials*
 .agents/.agents/
+
+# AI-tooling state (not part of the bot)
+.agents/
+.serena/
+.antigravityrules
+dbhub.toml

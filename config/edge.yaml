@@ -5,21 +5,16 @@ node_id: "VPS-A"
 
 nats:
   url: "nats://127.0.0.1:4222"
-  stream_name: "EDGE"
   connect_timeout_s: 5.0
   reconnect_delay_s: 2.0
   max_reconnect_attempts: 60
 
 db:
   path: "/var/lib/edge/edge.db"
-  wal_mode: true
-  busy_timeout_ms: 5000
-  mmap_size_bytes: 0 # Disable mmap so shared pages don't trip 256MB MemoryBreaker
   cache_size: -16000 # 16 MB page cache cap
   journal_size_limit: 33554432 # 32 MB WAL cap
 
 binance:
-  ws_url: "wss://fstream.binance.com/ws"
   fapi_url: "https://fapi.binance.com"
   symbols:
     - "BTC/USDT:USDT"
@@ -43,12 +38,9 @@ binance:
     - "15m"
     - "1h"
     - "4h"
-  depth_limit: 20
   stale_timeout_s: 60.0
 
 coindcx:
-  ws_url: "wss://stream.coindcx.com"
-  api_url: "https://api.coindcx.com"
   pairs:
     - "B-BTC_USDT"
     - "B-ETH_USDT"
@@ -61,7 +53,6 @@ risk:
   equity_inr: 500000.0 # Paper starting capital
   default_risk_pct: 0.005 # 0.50% base risk per trade (Phase 1 frequency scaling)
   max_risk_pct: 0.02 # 2% hard cap
-  quarter_kelly: true
   tax_drag_rate: 0.312 # 30% VDA + 4% cess
   tds_rate: 0.01 # 1% TDS
   daily_loss_limit_pct: 0.03 # -3% daily halt
@@ -132,7 +123,6 @@ veto:
   oi_drop_15m_hard_pct: 0.12
   oi_drop_1h_hard_pct: 0.20
   oi_drop_soft_pct: 0.04
-  btc_dd_4h_hard: 0.10
   max_cluster_positions: 2
   max_c2_same_dir: 1
   max_same_dir_crypto: 3
@@ -151,14 +141,10 @@ veto:
   max_symbol_per_24h: 2
   sl_cooldown_mult: 2.0
   pair_consec_sl_lock_hours: 24.0
-  premium_z_stress: 3.2
-  usdt_inr_prem_stress: 0.02
-  macro_blackout_min: 20
   dead_zone_start_ist: "02:30"
   dead_zone_end_ist: "06:30"
 
 confluence:
-  ewma_window: 100
   anchor_t1_z: 1.2
   anchor_t2_z: 1.0
   logistic_k: 1.8
@@ -174,7 +160,6 @@ telegram:
   manual_leverage: 10
 
 resources:
-  memory_high_mb: 240
   memory_max_mb: 320
   memory_kill_ratio: 0.85
 

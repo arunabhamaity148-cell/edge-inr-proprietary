@@ -1135,6 +1135,25 @@ class VetoService:
             else None,
         )
 
+    def _shadow_score_v2(self, cand: Candidate, ctx: GateContext, decision: VetoDecision) -> None:
+        """Shadow-only: log what score v2 / the trend gate would have done. Never alters the decision."""
+        try:
+            from edge.scoring.score_v2 import append_jsonl, compute_shadow_v2
+
+            rec = compute_shadow_v2(cand, ctx, decision, self.engine.scorer)
+            self.kill_funnel.record(cand.strat, f"V2SHADOW_{rec['effect']}")
+            if rec["effect"] != "SAME":
+                logger.info(
+                    f"[SCORE-V2-SHADOW] {cand.sig_id}: live={rec['action_live']}({rec['conf_final_live']:.2f}) "
+                    f"v2={rec['action_v2']}({rec['conf_final_v2']:.2f}) counter_trend={rec['counter_trend']} "
+                    f"btc_confirm={rec['btc_confirm']} flow_confirm={rec['flow_confirm']}"
+                )
+            path = getattr(self, "_shadow_v2_path", None)
+            if path:
+                append_jsonl(path, rec)
+        except Exception as exc:  # shadow code must never break live evaluation
+            log_decode_error(logger, f"[SCORE-V2-SHADOW] failed: {exc}")
+
     def _is_deliverable(self, action: str) -> bool:
         """True if this decision reaches the trader (T2 only when send_t2_to_telegram is enabled)."""
         if action != "FIRE_T2":
@@ -1207,6 +1226,7 @@ class VetoService:
             ctx.signal_conflict = has_conflict
             ctx.signal_conflict_reason = conflict_reason
             decision = self.engine.evaluate(cand, ctx)
+            self._shadow_score_v2(cand, ctx, decision)
 
             if decision.passed:
                 self.kill_funnel.record(cand.strat, decision.action)
@@ -1303,6 +1323,10 @@ async def main() -> None:
     pnl_ledger = PnLLedger.from_config(cfg)
     await pnl_ledger.initialize()
     svc = VetoService(engine, ledger, bus, pnl_ledger=pnl_ledger)
+    if cfg.env != "test":
+        import os as _os2
+
+        svc._shadow_v2_path = _os2.path.join(_os2.path.dirname(cfg.db.path) or ".", "score_v2_shadow.jsonl")
     await svc.load_killswitch_state()
     breaker = MemoryBreaker(memory_max_mb=125, kill_ratio=0.80, proc_name="P7:veto")
 

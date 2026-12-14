@@ -3,7 +3,7 @@
 RESEARCH_AND_OPTIMIZATION_REPORT.md §4.2:
 Hard Gates (Instant REJECT):
 - G01: Funding against you (Long & FR_ann > +25% or Short & FR_ann < -25%)
-- G02: Funding flip risk (sign flipped in expected hold and |FR| > budget)
+- G02: (removed; input was never produced)
 - G03: EV hurdle (EV_net < h_min after fees + slippage + carry)
 - G04: OI collapse (ΔOI_15m < -2σ liquidity withdrawal)
 - G05: OI squeeze extreme (z(ΔOI) > 3 and counter-trend at extreme)
@@ -546,10 +546,7 @@ class VetoEngine:
             penalties["G01_FUNDING_AGAINST_SHORT"] = p_g01
             reasons.append(f"G01_FUNDING_AGAINST_SHORT_{fr_ann*100:.1f}PCT_P_{p_g01:.2f}")
 
-        # G02: Funding flip risk
-        if ctx.funding_flipped_recently:
-            penalties["G02_FUNDING_FLIP_RISK"] = 0.25
-            reasons.append("G02_FUNDING_FLIP_RISK")
+        # G02 (funding flip) removed: `funding_flipped_recently` was never populated by any producer.
 
         # G03: Asset-Tier-Specific EV Hurdle (T1=12, T2/T3=15, T4_GOLD=6.5 futures / 150 spot)
         tier_ev_map = getattr(getattr(self.config, "risk", None), "tier_ev_hurdle_bps", None)
