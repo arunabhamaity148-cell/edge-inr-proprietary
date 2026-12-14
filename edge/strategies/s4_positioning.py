@@ -300,8 +300,11 @@ class PositioningFadeScanner:
             conf_raw = min(1.0, round(float(conf_raw) + 0.05, 3))
         st.status = "CONSUMED"
         st.below_one_streak = 0
-        if _cts_dir >= 1.8 and "conf_raw" in locals():
-            conf_raw = min(1.0, round(float(conf_raw) + 0.05, 3))
+        norm_pair = pair.replace("/", "").replace(":", "_").replace("-", "_")
+        now_ms_out = bar_ts_int if bar_ts_int > 0 else int(time.time() * 1000)
+        entry_lo = current_px * 0.9995
+        entry_hi = current_px * 1.0005
+        max_chase = current_px + (d * 0.25 * atr15)
         return Candidate(
             sig_id=f"S4-{direction}-{norm_pair}-{now_ms_out}",
             ts=now_ms_out,

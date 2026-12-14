@@ -254,6 +254,7 @@ class SniperV13Config:
     confluence_window_s: int = 900
     send_t2_to_telegram: bool = False
     ab_s4_symmetric_funding_z: bool = False
+    ab_s4_enabled: bool = False
     max_daily_signals: int = 3
     symbol_cooldown_minutes: int = 90
     global_cooldown_minutes: int = 30

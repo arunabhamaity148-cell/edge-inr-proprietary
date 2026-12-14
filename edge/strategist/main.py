@@ -951,7 +951,15 @@ class StrategistService:
                     sniper_cfg=getattr(self.config, 'sniper_v13', None),
                 )
                 if c4:
-                    candidates.append(c4)
+                    # S4's candidate-emit path crashed (NameError) on every fire until this fix, so it has
+                    # never produced a live signal. Keep it shadow-only until validated.
+                    if bool(getattr(getattr(self.config, "sniper_v13", None), "ab_s4_enabled", False)):
+                        candidates.append(c4)
+                    else:
+                        logger.info(
+                            f"[S4-SHADOW-CANDIDATE] {c4.sig_id} {c4.dir} conf_raw={c4.conf_raw:.2f} "
+                            f"entry~{c4.entry_lo:.4f} sl={c4.sl:.4f} (not published; ab_s4_enabled=false)"
+                        )
 
             # S3: Coil Release on 15m close aligned with 1H/4H context
             if has_valid_4h_regime and len(tail_15m) >= 30:
