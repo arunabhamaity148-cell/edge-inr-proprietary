@@ -195,6 +195,8 @@ sniper_v13:
   confluence_bonus_3plus: 7.0
   confluence_window_s: 900
   send_t2_to_telegram: false
+  ab_basis_eps_v2: false             # basis z eps 2.5 -> 0.5 (code comment/tests say 0.5); shadow-logs [BASIS-EPS-SHADOW] while off
+  ab_macro_calendar_enforce: false   # macro phase vetoes/size; off = shadow-log [MACRO-SHADOW] only
   ab_s4_enabled: false               # S4 emit path was broken (NameError) until Phase 2; keep shadow-only
   ab_s4_symmetric_funding_z: false   # Phase 2: enable after shadow logs show negative-funding S4 setups
   max_daily_signals: 3

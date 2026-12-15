@@ -1,0 +1,70 @@
+# Macro event calendar for the EDGE veto service (see edge/news/macro_calendar.py).
+# All times are LOCAL US Eastern wall-clock; conversion to UTC uses zoneinfo, so DST never breaks.
+#
+# Sources (checked 2026-12-14):
+#   FOMC  federalreserve.gov press release of 2026-11-12 (revised 2027 schedule). Decision day = 2nd day, 14:00 ET.
+#         The Oct 26-27 2027 meeting is a strategy meeting with NO policy decision, so it is intentionally omitted.
+#         The old Dec 7-8 2027 slot was replaced by Nov 16-17.
+#   CPI / NFP / PPI  bls.gov/schedule/2027 and the White House FY2027 Principal Federal Economic Indicators (OMB).
+#   PCE   bea.gov/news/schedule/next-year (Personal Income and Outlays).
+# Tier A = FOMC, CPI, NFP (full 4-phase treatment). Tier B = PCE, PPI (milder, shorter).
+# Agencies reschedule (e.g. CPI Oct 2025 was cancelled): re-verify every quarter.
+#
+# TODO(verify, left blank on purpose): PCE for Feb data (March 2027), Mar data (April 2027), May data (June 2027).
+#   Add as:  - {name: PCE, tier: B, local: "2027-MM-DD 08:30"}
+version: 1
+timezone: America/New_York
+events:
+  - {name: PCE, tier: B, local: "2026-12-23 08:30"}
+  - {name: NFP, tier: A, local: "2027-01-08 08:30"}
+  - {name: CPI, tier: A, local: "2027-01-13 08:30"}
+  - {name: PPI, tier: B, local: "2027-01-14 08:30"}
+  - {name: FOMC, tier: A, local: "2027-01-27 14:00"}
+  - {name: PCE, tier: B, local: "2027-01-28 08:30"}
+  - {name: NFP, tier: A, local: "2027-02-05 08:30"}
+  - {name: CPI, tier: A, local: "2027-02-11 08:30"}
+  - {name: PPI, tier: B, local: "2027-02-12 08:30"}
+  - {name: PCE, tier: B, local: "2027-02-25 08:30"}
+  - {name: NFP, tier: A, local: "2027-03-05 08:30"}
+  - {name: CPI, tier: A, local: "2027-03-10 08:30"}
+  - {name: PPI, tier: B, local: "2027-03-12 08:30"}
+  - {name: FOMC, tier: A, local: "2027-03-17 14:00"}
+  - {name: NFP, tier: A, local: "2027-04-02 08:30"}
+  - {name: CPI, tier: A, local: "2027-04-13 08:30"}
+  - {name: PPI, tier: B, local: "2027-04-14 08:30"}
+  - {name: FOMC, tier: A, local: "2027-04-28 14:00"}
+  - {name: NFP, tier: A, local: "2027-05-07 08:30"}
+  - {name: CPI, tier: A, local: "2027-05-12 08:30"}
+  - {name: PPI, tier: B, local: "2027-05-13 08:30"}
+  - {name: PCE, tier: B, local: "2027-05-27 08:30"}
+  - {name: NFP, tier: A, local: "2027-06-04 08:30"}
+  - {name: FOMC, tier: A, local: "2027-06-09 14:00"}
+  - {name: CPI, tier: A, local: "2027-06-10 08:30"}
+  - {name: PPI, tier: B, local: "2027-06-11 08:30"}
+  - {name: NFP, tier: A, local: "2027-07-02 08:30"}
+  - {name: CPI, tier: A, local: "2027-07-14 08:30"}
+  - {name: PPI, tier: B, local: "2027-07-15 08:30"}
+  - {name: FOMC, tier: A, local: "2027-07-28 14:00"}
+  - {name: PCE, tier: B, local: "2027-07-29 08:30"}
+  - {name: NFP, tier: A, local: "2027-08-06 08:30"}
+  - {name: PPI, tier: B, local: "2027-08-10 08:30"}
+  - {name: CPI, tier: A, local: "2027-08-11 08:30"}
+  - {name: PCE, tier: B, local: "2027-08-25 08:30"}
+  - {name: NFP, tier: A, local: "2027-09-03 08:30"}
+  - {name: PPI, tier: B, local: "2027-09-10 08:30"}
+  - {name: CPI, tier: A, local: "2027-09-14 08:30"}
+  - {name: FOMC, tier: A, local: "2027-09-15 14:00"}
+  - {name: PCE, tier: B, local: "2027-09-30 08:30"}
+  - {name: NFP, tier: A, local: "2027-10-08 08:30"}
+  - {name: CPI, tier: A, local: "2027-10-14 08:30"}
+  - {name: PPI, tier: B, local: "2027-10-15 08:30"}
+  - {name: PCE, tier: B, local: "2027-10-28 08:30"}
+  - {name: NFP, tier: A, local: "2027-11-05 08:30"}
+  - {name: CPI, tier: A, local: "2027-11-10 08:30"}
+  - {name: PPI, tier: B, local: "2027-11-12 08:30"}
+  - {name: FOMC, tier: A, local: "2027-11-17 14:00"}
+  - {name: PCE, tier: B, local: "2027-11-24 08:30"}
+  - {name: NFP, tier: A, local: "2027-12-03 08:30"}
+  - {name: CPI, tier: A, local: "2027-12-10 08:30"}
+  - {name: PPI, tier: B, local: "2027-12-15 08:30"}
+  - {name: PCE, tier: B, local: "2027-12-22 08:30"}

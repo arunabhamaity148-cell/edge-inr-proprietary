@@ -142,6 +142,13 @@ class GateContext:
     enforce_budget: bool = False
     record_budget_signal: bool = False
 
+    # Scheduled-macro phase (edge/news/macro_calendar.py); enforced only if sniper_v13.ab_macro_calendar_enforce
+    macro_phase: str = "NONE"
+    macro_event: str = ""
+    macro_size_mult: float = 1.0
+    macro_block_mr: bool = False
+    macro_block_breakout: bool = False
+
     # v1.3 Sniper Mode context
     btc_lead_lag: BTCLeadLagSnapshot | None = None
     confluence_bonus_pts: float = 0.0
@@ -785,6 +792,22 @@ class VetoEngine:
             m_g15 = 1.0
             penalties["G15_MACRO_BLACKOUT"] = 0.0
             penalties["G15_ADVERSE_NEWS"] = 0.0
+
+        # G15M: scheduled-macro phase (FOMC/CPI/NFP/PCE/PPI). Enforced only behind the A/B flag;
+        # when off, the veto service shadow-logs what this block would have done.
+        if (
+            ctx.macro_phase != "NONE"
+            and bool(getattr(getattr(self.config, "sniper_v13", None), "ab_macro_calendar_enforce", False))
+        ):
+            _breakout = is_s3 or is_s6
+            _mr = is_s2 or is_s4 or is_s5
+            if ctx.macro_phase == "BLACKOUT" or (_breakout and ctx.macro_block_breakout) or (_mr and ctx.macro_block_mr):
+                m_g15 = 0.0
+                penalties["G15M_MACRO_PHASE"] = 1.0
+                reasons.append(f"G15M_MACRO_{ctx.macro_phase}_{ctx.macro_event}")
+            else:
+                m_extra *= max(0.0, min(1.0, float(ctx.macro_size_mult)))
+                reasons.append(f"G15M_MACRO_{ctx.macro_phase}_{ctx.macro_event}_x{ctx.macro_size_mult:.2f}")
 
         # G16: ADL Queue Top Band
         if ctx.adl_top_band_active:

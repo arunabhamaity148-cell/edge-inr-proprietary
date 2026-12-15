@@ -34,6 +34,18 @@ def _action_from_score(score: float) -> str:
     return "VETO"
 
 
+def _macro_would_block(cand: Any, ctx: Any) -> bool:
+    ph = getattr(ctx, "macro_phase", "NONE")
+    if ph == "NONE":
+        return False
+    strat = str(cand.strat)
+    if ph == "BLACKOUT":
+        return True
+    if strat.startswith(("S3", "S6")) and getattr(ctx, "macro_block_breakout", False):
+        return True
+    return bool(strat.startswith(("S2", "S4", "S5")) and getattr(ctx, "macro_block_mr", False))
+
+
 def compute_shadow_v2(cand: Any, ctx: Any, decision: Any, scorer: Any) -> dict[str, Any]:
     """Return a JSON-serialisable shadow record. Pure function; no side effects."""
     subs = decision.sub_scores if decision.sub_scores is not None else cand.sub_scores
@@ -100,6 +112,10 @@ def compute_shadow_v2(cand: Any, ctx: Any, decision: Any, scorer: Any) -> dict[s
         "rail_v2": round(rail2, 3),
         "news_v2": round(news2, 3),
         "spread_bps": None if spread is None else round(float(spread), 2),
+        "macro_phase": getattr(ctx, "macro_phase", "NONE"),
+        "macro_event": getattr(ctx, "macro_event", ""),
+        "macro_size_mult": round(float(getattr(ctx, "macro_size_mult", 1.0)), 3),
+        "macro_would_block": _macro_would_block(cand, ctx),
     }
 
 

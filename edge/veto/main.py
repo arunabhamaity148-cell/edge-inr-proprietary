@@ -67,6 +67,8 @@ from edge.config import load_config
 from edge.features.indicators import robust_zscore
 from edge.health.watchdog import normalize_proc_name
 from edge.news.harvester import NewsIntensityTracker
+from edge.news.macro_calendar import MacroCalendar
+from edge.veto.shadow_outcomes import ShadowOutcomeTracker
 from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import KillFunnelTracker, get_db_connection
 from edge.features.sniper_edges import BTCLeadLagState
@@ -131,6 +133,8 @@ class VetoService:
         self._has_adverse_news: bool = False
         self._news_clearance_ts: float = 0.0
         self._macro_blackout_until: float = 0.0
+        self._macro_cal: MacroCalendar = MacroCalendar([])
+        self._shadow_tracker: ShadowOutcomeTracker | None = None
         self._news_tracker = NewsIntensityTracker()
         self._btc_prices: deque[tuple[float, float]] = deque(maxlen=240)
         self._last_btc_sample_ts: float = 0.0
@@ -598,6 +602,8 @@ class VetoService:
                 self._last_beta_sample_ts[norm] = now
             if "btc" in norm:
                 self._record_btc_price(now, mark.mark_price)
+            if self._shadow_tracker is not None:
+                self._shadow_tracker.on_price(norm, float(mark.mark_price), now)
             self._last_event_ts = now
         except Exception as e:
             log_decode_error(logger, f"[VETO] Mark decode error: {e}")
@@ -874,7 +880,18 @@ class VetoService:
         basis_ann_z = 0.0
         b_hist = self._basis_history.get((exec_venue, norm), self._basis_history.get(("binance", norm)))
         if b_hist is not None and len(b_hist) >= 30 and basis_bps is not None:
-            basis_ann_z = round(float(robust_zscore(basis_bps, np.array(b_hist, dtype=np.float32), eps=2.5)), 2)
+            _b_arr = np.array(b_hist, dtype=np.float32)
+            z_old = round(float(robust_zscore(basis_bps, _b_arr, eps=2.5)), 2)
+            z_new = round(float(robust_zscore(basis_bps, _b_arr, eps=0.5)), 2)
+            if bool(getattr(getattr(self.engine.config, "sniper_v13", None), "ab_basis_eps_v2", False)):
+                basis_ann_z = z_new
+            else:
+                basis_ann_z = z_old
+                if abs(z_new) > 2.5 >= abs(z_old):
+                    logger.info(
+                        f"[BASIS-EPS-SHADOW] {norm}: z(eps=0.5)={z_new:.2f} would trigger G09; live z(eps=2.5)={z_old:.2f}"
+                    )
+                    self.kill_funnel.record(candidate.strat, "BASIS_EPS_SHADOW_WOULD_TRIGGER")
 
         # P2-3: Fix adv_ratio unit mismatch and compute real effective_leverage
         usdt_rate = (
@@ -1130,10 +1147,36 @@ class VetoService:
             directional_delta_ratio=(1.0 if candidate.dir.upper() == "LONG" else -1.0) * float(getattr(candidate, "bar_dr", 0.0) or 0.0),
             now_s=now,
             btc_lead_lag=self._btc_lead_lag.snapshot(now_s=now),
+            **self._macro_ctx_kwargs(candidate, now),
             atr_15_pct=(float(getattr(candidate, 'atr_15', 0.0) or 0.0) / max(1e-9, (candidate.entry_lo + candidate.entry_hi) / 2.0))
             if float(getattr(candidate, 'atr_15', 0.0) or 0.0) > 0.0
             else None,
         )
+
+    def _macro_ctx_kwargs(self, candidate: Candidate, now: float) -> dict[str, Any]:
+        """Macro phase for this candidate's bar close (fail-soft: empty calendar -> phase NONE)."""
+        try:
+            ts_ms = float(getattr(candidate, "ts", 0) or 0)
+            close_s = ts_ms / 1000.0 if ts_ms > 1e11 else now
+            st = self._macro_cal.state_for_bar(close_s - 900.0, close_s)
+            return {
+                "macro_phase": st.phase,
+                "macro_event": st.event,
+                "macro_size_mult": st.size_mult,
+                "macro_block_mr": st.block_mr,
+                "macro_block_breakout": st.block_breakout,
+            }
+        except Exception:
+            return {}
+
+    def _shadow_record(self, cand: Candidate, decision: VetoDecision) -> None:
+        """Register every evaluated candidate for hypothetical-outcome tracking. Never raises."""
+        try:
+            if self._shadow_tracker is not None:
+                key = _norm_sym(cand.pair, venue=cand.venue.lower())
+                self._shadow_tracker.record(key, cand, decision, decision.ts / 1000.0)
+        except Exception as exc:
+            log_decode_error(logger, f"[SHADOW] record failed: {exc}")
 
     def _shadow_score_v2(self, cand: Candidate, ctx: GateContext, decision: VetoDecision) -> None:
         """Shadow-only: log what score v2 / the trend gate would have done. Never alters the decision."""
@@ -1142,6 +1185,14 @@ class VetoService:
 
             rec = compute_shadow_v2(cand, ctx, decision, self.engine.scorer)
             self.kill_funnel.record(cand.strat, f"V2SHADOW_{rec['effect']}")
+            if rec["macro_phase"] != "NONE" and not bool(
+                getattr(getattr(self.engine.config, "sniper_v13", None), "ab_macro_calendar_enforce", False)
+            ):
+                self.kill_funnel.record(cand.strat, f"MACRO_SHADOW_{rec['macro_phase']}")
+                logger.info(
+                    f"[MACRO-SHADOW] {cand.sig_id}: phase={rec['macro_phase']} event={rec['macro_event']} "
+                    f"size_mult={rec['macro_size_mult']:.2f} would_block={rec['macro_would_block']} live={rec['action_live']}"
+                )
             if rec["effect"] != "SAME":
                 logger.info(
                     f"[SCORE-V2-SHADOW] {cand.sig_id}: live={rec['action_live']}({rec['conf_final_live']:.2f}) "
@@ -1227,6 +1278,7 @@ class VetoService:
             ctx.signal_conflict_reason = conflict_reason
             decision = self.engine.evaluate(cand, ctx)
             self._shadow_score_v2(cand, ctx, decision)
+            self._shadow_record(cand, decision)
 
             if decision.passed:
                 self.kill_funnel.record(cand.strat, decision.action)
@@ -1327,6 +1379,10 @@ async def main() -> None:
         import os as _os2
 
         svc._shadow_v2_path = _os2.path.join(_os2.path.dirname(cfg.db.path) or ".", "score_v2_shadow.jsonl")
+        svc._macro_cal = MacroCalendar.load()
+        svc._shadow_tracker = ShadowOutcomeTracker(
+            _os2.path.join(_os2.path.dirname(cfg.db.path) or ".", "shadow_outcomes.db")
+        )
     await svc.load_killswitch_state()
     breaker = MemoryBreaker(memory_max_mb=125, kill_ratio=0.80, proc_name="P7:veto")
 

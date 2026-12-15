@@ -141,15 +141,22 @@ def test_v13_btc_lead_lag_veto_altcoins_btc_and_xau_exempt() -> None:
     v_xau, _ = evaluate_btc_lead_lag_veto("XAUUSDT", "SHORT", snap)
     assert v_xau is False
 
-    # Breadth >= 4/5 majors > +0.35% vetoes altcoin SHORT
+    # Breadth alone is too noisy on 15m perps (owner decision): it must NOT veto without BTC impulse + flow
     snap_breadth = BTCLeadLagSnapshot(majors_bull_count=4, is_ready=True)
     v_br, _ = evaluate_btc_lead_lag_veto("LINKUSDT", "SHORT", snap_breadth)
-    assert v_br is True
+    assert v_br is False
+    # ...but breadth WITH z_btc_5m > 0.25 and positive dr_btc_5m vetoes altcoin SHORT
+    snap_breadth_ok = BTCLeadLagSnapshot(majors_bull_count=4, z_btc_5m=0.30, dr_btc_5m=0.10, is_ready=True)
+    v_br2, _ = evaluate_btc_lead_lag_veto("LINKUSDT", "SHORT", snap_breadth_ok)
+    assert v_br2 is True
 
     # Reclaim cooldown vetoes altcoin SHORT
-    snap_rec = BTCLeadLagSnapshot(btc_reclaim_bull_active=True, is_ready=True)
+    snap_rec = BTCLeadLagSnapshot(btc_reclaim_bull_active=True, z_btc_5m=0.30, dr_btc_5m=0.10, is_ready=True)
     v_rec, _ = evaluate_btc_lead_lag_veto("ETHUSDT", "SHORT", snap_rec)
     assert v_rec is True
+    # reclaim flag alone (no BTC impulse/flow) does not veto (stricter-by-design)
+    v_rec0, _ = evaluate_btc_lead_lag_veto("ETHUSDT", "SHORT", BTCLeadLagSnapshot(btc_reclaim_bull_active=True, is_ready=True))
+    assert v_rec0 is False
 
     # Wired inside VetoEngine
     cfg = load_config("config/edge.yaml")

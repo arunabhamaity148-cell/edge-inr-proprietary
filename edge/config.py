@@ -255,6 +255,8 @@ class SniperV13Config:
     send_t2_to_telegram: bool = False
     ab_s4_symmetric_funding_z: bool = False
     ab_s4_enabled: bool = False
+    ab_basis_eps_v2: bool = False
+    ab_macro_calendar_enforce: bool = False
     max_daily_signals: int = 3
     symbol_cooldown_minutes: int = 90
     global_cooldown_minutes: int = 30
