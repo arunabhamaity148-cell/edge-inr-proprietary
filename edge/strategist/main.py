@@ -57,13 +57,14 @@ from edge.common.logger import log_decode_error
 from edge.config import load_config
 from edge.execution.cost_model import (
     CostModeler,
-    check_tp2_feasibility,
     compute_hybrid_atr_hurdle,
+    evaluate_breakout_feasibility,
     evaluate_b0_cost_gate,
     get_rt_cost_bps,
     get_tier_ev_hurdle_bps,
     resolve_symbol_tier,
 )
+from edge.features.funding_z import canonical_funding_z
 from edge.features.indicators import atr, ema, realized_volatility, robust_zscore, rsi, rvol
 from edge.features.main import _format_indicator_precision
 from edge.features.regime import RegimeClassifier, RegimeState
@@ -1167,7 +1168,9 @@ class StrategistService:
 
         funding_rate = self._latest_funding.get(norm_sym, 0.0)
         funding_hist = np.array(self._funding_history.get(norm_sym, []), dtype=np.float64)
-        if len(funding_hist) >= 5:
+        if bool(getattr(getattr(self.config, "sniper_v13", None), "ab_funding_z_unify", False)):
+            funding_z = canonical_funding_z(funding_rate, self._funding_history.get(norm_sym, []))
+        elif len(funding_hist) >= 5:
             funding_z = robust_zscore(funding_rate, funding_hist, eps=1e-5)
         else:
             funding_z = 0.0
@@ -1371,10 +1374,29 @@ class StrategistService:
         if "S3" in strat_u or "S6" in strat_u:
             feat_1h_gate = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
             atr_1h_gate = feat_1h_gate.atr_14 if (feat_1h_gate and feat_1h_gate.atr_14 > 0) else 0.0
-            if atr_1h_gate > 0.0 and not check_tp2_feasibility(abs(entry_mid - raw_cand.sl), atr_1h_gate):
-                self.kill_funnel.record(raw_cand.strat, "STRAT_TP2_FEASIBILITY")
-                logger.info(f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by TP2 Feasibility Gate (3*SL > 3.5*ATR1h)")
-                return
+            if atr_1h_gate > 0.0:
+                _sl_d = abs(entry_mid - raw_cand.sl)
+                _tp = list(raw_cand.tp)
+                _tp1_r = abs(_tp[0] - entry_mid) / _sl_d if _sl_d > 0 and _tp and _tp[0] > 0 else 1.5
+                _tp2_r = abs(_tp[1] - entry_mid) / _sl_d if _sl_d > 0 and len(_tp) > 1 and _tp[1] > 0 else 2.5
+                _s13 = getattr(self.config, "sniper_v13", None)
+                feas = evaluate_breakout_feasibility(
+                    _sl_d,
+                    atr_1h_gate,
+                    _tp1_r,
+                    _tp2_r,
+                    v2_enabled=bool(getattr(_s13, "ab_s3_s6_feasibility_v2", False)),
+                    max_atr_1h_mult=float(getattr(_s13, "s3s6_tp2_atr1h_mult", 3.5) or 3.5),
+                )
+                if not feas.passed:
+                    self.kill_funnel.record(raw_cand.strat, "STRAT_TP2_FEASIBILITY")
+                    if feas.v2_ok and not feas.legacy_ok:
+                        self.kill_funnel.record(raw_cand.strat, "S3S6_V2_SHADOW_WOULD_PASS")
+                    logger.info(
+                        f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by TP2 Feasibility Gate "
+                        f"(atr1h/sl={feas.atr_to_sl:.2f}, legacy_ok={feas.legacy_ok}, v2_ok={feas.v2_ok})"
+                    )
+                    return
 
         # I14: Carry Tilt & ADL Queue Directional Bias (w=0.04)
         _, adl_side_pre = evaluate_i14_adl_tilt(

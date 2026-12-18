@@ -257,6 +257,9 @@ class SniperV13Config:
     ab_s4_enabled: bool = False
     ab_basis_eps_v2: bool = False
     ab_macro_calendar_enforce: bool = False
+    ab_s3_s6_feasibility_v2: bool = False
+    s3s6_tp2_atr1h_mult: float = 3.5
+    ab_funding_z_unify: bool = False
     max_daily_signals: int = 3
     symbol_cooldown_minutes: int = 90
     global_cooldown_minutes: int = 30

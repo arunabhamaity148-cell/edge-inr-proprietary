@@ -238,6 +238,52 @@ def evaluate_b0_cost_gate(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class BreakoutFeasibility:
+    passed: bool  # what the live path must obey (legacy unless the v2 flag is on)
+    legacy_ok: bool  # 3.0R target vs 3.5 x ATR_1h (the historical gate)
+    v2_ok: bool  # the trade's REAL TP2 multiple vs the same 3.5 x ATR_1h
+    atr_to_sl: float  # ATR_1h / SL distance (legacy needs >= 0.857, v2 needs tp2_r/3.5)
+    p_touch_tp1: float  # informational only (never used for the decision)
+    p_touch_tp2: float
+
+
+def _p_touch(dist: float, atr_1h: float, hold_h: float, atr_to_sigma: float = 1.6) -> float:
+    """Driftless random-walk probability of touching +dist within hold_h (reflection principle). Informational."""
+    if not (dist > 0.0 and atr_1h > 0.0 and hold_h > 0.0):
+        return 0.0
+    sigma_h = (atr_1h / atr_to_sigma) * math.sqrt(hold_h)
+    return float(math.erfc((dist / sigma_h) / math.sqrt(2.0)))
+
+
+def evaluate_breakout_feasibility(
+    sl_dist: float,
+    atr_1h: float,
+    tp1_r: float,
+    tp2_r: float,
+    *,
+    v2_enabled: bool = False,
+    max_atr_1h_mult: float = 3.5,
+    hold_h: float = 4.0,
+) -> BreakoutFeasibility:
+    """S3/S6 feasibility. Legacy tests a hard-coded 3.0R target although sniper breakouts exit 50% at tp1_r and
+    50% at tp2_r (2.5R). v2 tests the real TP2 multiple against the same ATR_1h budget. Never raises."""
+    try:
+        legacy_ok = check_tp2_feasibility(sl_dist, atr_1h)
+        v2_ok = check_tp2_feasibility(sl_dist, atr_1h, tp2_r_mult=float(tp2_r), max_atr_1h_mult=max_atr_1h_mult)
+        ok_in = math.isfinite(sl_dist) and math.isfinite(atr_1h) and sl_dist > 0.0 and atr_1h > 0.0
+        return BreakoutFeasibility(
+            passed=bool(v2_ok if v2_enabled else legacy_ok),
+            legacy_ok=bool(legacy_ok),
+            v2_ok=bool(v2_ok),
+            atr_to_sl=(atr_1h / sl_dist) if ok_in else 0.0,
+            p_touch_tp1=_p_touch(tp1_r * sl_dist, atr_1h, hold_h) if ok_in else 0.0,
+            p_touch_tp2=_p_touch(tp2_r * sl_dist, atr_1h, hold_h) if ok_in else 0.0,
+        )
+    except Exception:
+        return BreakoutFeasibility(False, False, False, 0.0, 0.0, 0.0)
+
+
 def check_tp2_feasibility(
     sl_dist: float,
     atr_1h: float,

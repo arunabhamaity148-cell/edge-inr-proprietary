@@ -64,6 +64,7 @@ from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.common.logger import log_decode_error
 from edge.config import load_config
+from edge.features.funding_z import canonical_funding_z, funding_bucket
 from edge.features.indicators import robust_zscore
 from edge.health.watchdog import normalize_proc_name
 from edge.news.harvester import NewsIntensityTracker
@@ -572,7 +573,7 @@ class VetoService:
             self._latest_funding_rate[(venue, norm)] = float(fund.funding_rate)
             self._latest_funding_rate[norm] = float(fund.funding_rate)
             if norm not in self._funding_history:
-                self._funding_history[norm] = deque(maxlen=500)
+                self._funding_history[norm] = deque(maxlen=1440)  # 24h; legacy z still uses the last 500
             last_sample = self._last_funding_sample_ts.get(norm, 0.0)
             if (now - last_sample >= 60.0) or len(self._funding_history[norm]) == 0:
                 self._funding_history[norm].append(float(fund.funding_rate))
@@ -793,10 +794,24 @@ class VetoService:
         )
         f_hist = self._funding_history.get(norm)
         funding_z = (
-            round(float(robust_zscore(fr_raw, np.array(f_hist, dtype=np.float64), eps=5e-5)), 3)
+            round(float(robust_zscore(fr_raw, np.array(list(f_hist)[-500:], dtype=np.float64), eps=5e-5)), 3)
             if (fr_raw is not None and f_hist is not None and len(f_hist) >= 30)
             else 0.0
         )
+        _fz_canon = canonical_funding_z(fr_raw, f_hist)
+        if bool(getattr(getattr(self.engine.config, "sniper_v13", None), "ab_funding_z_unify", False)):
+            funding_z = _fz_canon
+        else:
+            _vc = getattr(self.engine.config, "veto", None)
+            _pen = float(getattr(_vc, "funding_abs_z_penalty", 2.0))
+            _hard = float(getattr(_vc, "funding_abs_z_hard", 3.0))
+            _b_old, _b_new = funding_bucket(funding_z, _pen, _hard), funding_bucket(_fz_canon, _pen, _hard)
+            if _b_old != _b_new:
+                logger.info(
+                    f"[FUNDING-Z-SHADOW] {norm}: legacy z={funding_z:.2f} ({_b_old}) vs canonical z={_fz_canon:.2f} ({_b_new}); "
+                    "ab_funding_z_unify=false"
+                )
+                self.kill_funnel.record(candidate.strat, f"FUNDING_Z_SHADOW_{_b_old}_TO_{_b_new}")
 
         # 5. Live SQLite context queries (open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk_pct) (P1-4)
         if db_risk_metrics is not None:

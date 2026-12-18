@@ -196,6 +196,9 @@ sniper_v13:
   confluence_window_s: 900
   send_t2_to_telegram: false
   ab_basis_eps_v2: false             # basis z eps 2.5 -> 0.5 (code comment/tests say 0.5); shadow-logs [BASIS-EPS-SHADOW] while off
+  ab_s3_s6_feasibility_v2: false     # S3/S6 gate tests the REAL TP2 multiple (2.5R) instead of a hard-coded 3.0R; shadow-logs [S3-S6-SHADOW]
+  s3s6_tp2_atr1h_mult: 3.5           # TP2 distance must be <= this x ATR_1h (unchanged from legacy)
+  ab_funding_z_unify: false          # one canonical funding z (robust MAD, 1440 samples) for veto G01 + strategist I1
   ab_macro_calendar_enforce: false   # macro phase vetoes/size; off = shadow-log [MACRO-SHADOW] only
   ab_s4_enabled: false               # S4 emit path was broken (NameError) until Phase 2; keep shadow-only
   ab_s4_symmetric_funding_z: false   # Phase 2: enable after shadow logs show negative-funding S4 setups

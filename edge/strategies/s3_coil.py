@@ -7,13 +7,15 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
+import logging
+
 import numpy as np
 
 from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.bus.schemas import Candidate, SubScores
 from edge.execution.cost_model import (
-    check_tp2_feasibility,
     evaluate_b0_cost_gate,
+    evaluate_breakout_feasibility,
     get_tier_sl_floor_dist,
 )
 from edge.features.indicators import atr, compute_ker, ema
@@ -71,6 +73,9 @@ def compute_bbw_kcw_ratios(
             bb_lower_last = sma - bb_mult * std
 
     return ratios, bb_upper_last, bb_lower_last
+
+
+logger = logging.getLogger("edge.strategies.s3")
 
 
 class CoilReleaseScanner:
@@ -235,8 +240,25 @@ class CoilReleaseScanner:
         if eff_atr_1h is None and highs_1h is not None and lows_1h is not None and closes_1h is not None and len(closes_1h) >= 15:
             a1h = atr(np.asarray(highs_1h, dtype=np.float64), np.asarray(lows_1h, dtype=np.float64), np.asarray(closes_1h, dtype=np.float64), 14)
             eff_atr_1h = float(a1h[-1]) if len(a1h) > 0 else None
-        if eff_atr_1h is not None and not check_tp2_feasibility(sl_dist, eff_atr_1h):
-            return None
+        if eff_atr_1h is not None:
+            _tp1_r = float(getattr(sniper_cfg, "brk_tp1_r", 1.5) or 1.5) if sniper_on else 1.5
+            _tp2_r = float(getattr(sniper_cfg, "brk_tp2_r", 2.5) or 2.5) if sniper_on else 3.0
+            feas = evaluate_breakout_feasibility(
+                sl_dist,
+                eff_atr_1h,
+                _tp1_r,
+                _tp2_r,
+                v2_enabled=bool(getattr(sniper_cfg, "ab_s3_s6_feasibility_v2", False)),
+                max_atr_1h_mult=float(getattr(sniper_cfg, "s3s6_tp2_atr1h_mult", 3.5) or 3.5),
+            )
+            if not feas.passed:
+                if feas.v2_ok and not feas.legacy_ok:
+                    logger.info(
+                        f"[S3-S6-SHADOW] S3 {pair}: legacy feasibility rejected a triggered setup that v2 would pass "
+                        f"(atr1h/sl={feas.atr_to_sl:.2f}, need>={_tp2_r / 3.5:.2f} v2 vs {3.0 / 3.5:.2f} legacy; "
+                        f"p_touch tp1={feas.p_touch_tp1:.2f} tp2={feas.p_touch_tp2:.2f}; ab_s3_s6_feasibility_v2=false)"
+                    )
+                return None
 
         # Hard Cost Gate B0
         b0 = evaluate_b0_cost_gate(pair, c_t, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)

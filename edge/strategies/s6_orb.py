@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import math
 import time
+import logging
 from collections import deque
 from datetime import UTC, datetime
 
 from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.bus.schemas import Bar, Candidate, SubScores
 from edge.execution.cost_model import (
-    check_tp2_feasibility,
     evaluate_b0_cost_gate,
+    evaluate_breakout_feasibility,
     get_tier_sl_floor_dist,
 )
 from edge.features.indicators import compute_ker
@@ -23,6 +24,8 @@ from edge.features.sniper_edges import (
 from edge.strategies.confluence import CoreAnchoredConfluence, clip_z
 
 # Session schedule in UTC: name -> (open_minutes_utc, k_min, s_cap)
+logger = logging.getLogger("edge.strategies.s6")
+
 _SESSION_SPECS: dict[str, tuple[int, float, float]] = {
     "ASIA": (0, 0.90, 1.20),
     "LONDON": (7 * 60, 1.10, 1.35),
@@ -323,8 +326,25 @@ class S6ORBScanner:
                 sl_dist = max(tier_floor_dist, 1.15 * atr_15, min(s_cap * atr_15, or_30m + (0.20 * atr_15)))
             sl = entry_px - (d * sl_dist)
 
-            if atr_1h is not None and not check_tp2_feasibility(sl_dist, atr_1h):
-                continue
+            if atr_1h is not None:
+                _tp1_r = float(getattr(sniper_cfg, "brk_tp1_r", 1.5) or 1.5) if sniper_on else 1.5
+                _tp2_r = float(getattr(sniper_cfg, "brk_tp2_r", 2.5) or 2.5) if sniper_on else 3.0
+                feas = evaluate_breakout_feasibility(
+                    sl_dist,
+                    atr_1h,
+                    _tp1_r,
+                    _tp2_r,
+                    v2_enabled=bool(getattr(sniper_cfg, "ab_s3_s6_feasibility_v2", False)),
+                    max_atr_1h_mult=float(getattr(sniper_cfg, "s3s6_tp2_atr1h_mult", 3.5) or 3.5),
+                )
+                if not feas.passed:
+                    if feas.v2_ok and not feas.legacy_ok:
+                        logger.info(
+                            f"[S3-S6-SHADOW] S6 {pair}: legacy feasibility rejected a triggered setup that v2 would pass "
+                            f"(atr1h/sl={feas.atr_to_sl:.2f}, need>={_tp2_r / 3.5:.2f} v2 vs {3.0 / 3.5:.2f} legacy; "
+                            f"p_touch tp1={feas.p_touch_tp1:.2f} tp2={feas.p_touch_tp2:.2f}; ab_s3_s6_feasibility_v2=false)"
+                        )
+                    continue
 
             b0 = evaluate_b0_cost_gate(pair, entry_px, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
             if not b0.passed:
