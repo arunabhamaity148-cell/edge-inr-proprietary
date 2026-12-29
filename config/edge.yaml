@@ -200,7 +200,7 @@ sniper_v13:
   s3s6_tp2_atr1h_mult: 3.5           # TP2 distance must be <= this x ATR_1h (unchanged from legacy)
   ab_funding_z_unify: false          # one canonical funding z (robust MAD, 1440 samples) for veto G01 + strategist I1
   ab_macro_calendar_enforce: false   # macro phase vetoes/size; off = shadow-log [MACRO-SHADOW] only
-  ab_s4_enabled: false               # S4 emit path was broken (NameError) until Phase 2; keep shadow-only
+  ab_s4_enabled: true               # S4 emit path was broken (NameError) until Phase 2; keep shadow-only
   ab_s4_symmetric_funding_z: false   # Phase 2: enable after shadow logs show negative-funding S4 setups
   max_daily_signals: 3
   symbol_cooldown_minutes: 90
