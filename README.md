@@ -25,7 +25,10 @@ systemctl show -p User <unit>
 |---|---|---|---|
 | `amd-micro-1` | `edge-nats` | `edge` | `/var/lib/edge/jetstream` |
 | `amd-micro-1` | `edge-ingest`, `edge-features`, `edge-strategist` | `trader` | `/opt/edge/data`, `/var/lib/edge/parquet` |
+| `amd-micro-1` | `edge-strategist` | `trader` | `/var/lib/edge/edge.db` আর WAL `-wal`/`-shm` |
 | `amd-micro-2` | `edge-news`, `edge-veto`, `edge-tracker`, `edge-tg`, `edge-watchdog` | `ubuntu` | `/var/lib/edge` |
+
+amd-micro-1-এ `edge-strategist` (`User=trader`) `/var/lib/edge/edge.db`-এ লেখে। WAL mode-এ directory-তেও লেখার অধিকার লাগে, না হলে `-wal` আর `-shm` বানানো যায় না। যে fix কাজ করেছে: `/var/lib/edge` থাকবে `ubuntu:trader`, mode `775`; `edge.db` থাকবে `trader`-এর; `jetstream` থাকবে `edge:edge`; parquet থাকবে `trader:trader`। amd-micro-1-এ `chown -R` দিয়ে পুরো `/var/lib/edge` বদলাস না। JetStream-কে `edge` থাকতেই হবে।
 
 `/var/lib/edge/jetstream` যদি `edge` না হয়, NATS consumer store বানাতে পারে না। তখন `err_code=10012` বা `10104` আর `error creating store for consumer` দেখা যায়। JetStream subscribe ফেললে কোড core subscribe-এ নামে। Core subscribe restart-এর পর পুরনো killswitch message ফিরিয়ে আনে না। তাই JetStream store ঠিক রাখা জরুরি।
 

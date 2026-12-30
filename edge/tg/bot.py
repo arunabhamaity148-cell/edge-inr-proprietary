@@ -301,6 +301,7 @@ class TelegramBridge:
         self._agent_heartbeats: dict[str, float] = {}
         self._latest_mid: dict[str, float] = {}
         self._latest_mid_venue: dict[tuple[str, str], float] = {}
+        self._latest_mid_ts: dict[str, float] = {}
         self._force_delay_in_test: bool = False
 
         if config.telegram.enabled and config.telegram.bot_token:
@@ -370,9 +371,51 @@ class TelegramBridge:
         if not math.isfinite(price) or price <= 0.0:
             return
         canon = InstrumentRegistry.to_canonical(symbol, venue=venue).lower()
+        now = time.time()
         self._latest_mid[canon] = float(price)
         self._latest_mid[symbol.strip().lower()] = float(price)
         self._latest_mid_venue[(venue.strip().lower(), canon)] = float(price)
+        self._latest_mid_ts[canon] = now
+        self._latest_mid_ts[symbol.strip().lower()] = now
+        self._latest_mid_ts[f"{venue.strip().lower()}:{canon}"] = now
+        # Last price only. Cap keys so a noisy symbol stream cannot grow without bound.
+        if len(self._latest_mid) > 64:
+            for old_key in list(self._latest_mid)[:16]:
+                self._latest_mid.pop(old_key, None)
+                self._latest_mid_ts.pop(old_key, None)
+
+    def _live_tick(self, pair: str, venue: str = "binance") -> tuple[float | None, float | None]:
+        """Return the latest tick price and its age in seconds."""
+        px = self._get_live_mid(pair, venue=venue)
+        if px is None:
+            px = self._get_live_mid(pair, venue="coindcx")
+        if px is None:
+            return None, None
+        canon = InstrumentRegistry.to_canonical(pair, venue=venue).lower()
+        ts = (
+            self._latest_mid_ts.get(f"{venue.strip().lower()}:{canon}")
+            or self._latest_mid_ts.get(canon)
+            or self._latest_mid_ts.get(pair.strip().lower())
+        )
+        if ts is None:
+            return px, None
+        return px, max(0.0, time.time() - ts)
+
+    def _format_position_size(self, pos: dict[str, Any]) -> str:
+        """Show suggested risk. size_pct is stored as a fraction such as 0.005."""
+        raw = pos.get("approved_risk_pct")
+        if raw is None or float(raw or 0.0) <= 0.0:
+            raw = pos.get("size_pct")
+        try:
+            value = float(raw or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value <= 0.0:
+            value = float(getattr(self.config.risk, "default_risk_pct", 0.005) or 0.005)
+            pct = value * 100.0 if value <= 0.05 else value
+            return f"Suggested risk: <code>{pct:.2f}%</code>"
+        pct = value * 100.0 if value <= 0.05 else value
+        return f"Suggested risk: <code>{pct:.2f}%</code>"
 
     def _get_live_mid(self, pair: str, venue: str = "binance") -> float | None:
         canon = InstrumentRegistry.to_canonical(pair, venue=venue).lower()
@@ -715,13 +758,33 @@ class TelegramBridge:
                 sl = float(pos.get("current_sl", pos.get("sl", 0.0)))
                 tp1 = float(pos.get("tp1", 0.0))
                 tp2 = float(pos.get("tp2", 0.0))
-                size_pct = float(pos.get("size_pct", 1.0))
-                r_mult = float(pos.get("r_multiple", 0.0))
+                size_txt = self._format_position_size(pos)
+                entry_px = float(pos.get("entry_price") or 0.0)
+                if entry_px <= 0.0 and entry_lo > 0.0 and entry_hi > 0.0:
+                    entry_px = (entry_lo + entry_hi) / 2.0
+                initial_sl = float(pos.get("initial_sl") or pos.get("sl") or 0.0)
+                live_px, tick_age = self._live_tick(str(pos.get("pair") or pos.get("symbol") or ""), str(pos.get("venue") or "binance"))
+                stale = tick_age is None or tick_age > 60.0
+                if live_px is not None and entry_px > 0.0 and initial_sl > 0.0:
+                    from edge.tracker.state_machine import TradeStateMachine
+
+                    r_mult = TradeStateMachine.calculate_r_multiple(direction, entry_px, initial_sl, live_px)
+                    if "SHORT" in direction:
+                        move_pct = ((entry_px - live_px) / entry_px) * 100.0
+                    else:
+                        move_pct = ((live_px - entry_px) / entry_px) * 100.0
+                    px_txt = format_price(live_px)
+                else:
+                    r_mult = float(pos.get("r_multiple", 0.0) or 0.0)
+                    move_pct = 0.0
+                    px_txt = "n/a"
+                    stale = True
+                stale_txt = " · STALE" if stale else ""
 
                 lines.append(
                     f"• {dir_emoji} <b>#{sig_id}</b> | <b>{pair}</b> {direction} (<code>{strat}</code>)\n"
-                    f"  State: <code>{state}</code> | Size: <code>{size_pct:.1f}%</code> | R: <code>{r_mult:+.2f}R</code>\n"
-                    f"  Entry: <code>{entry_str}</code> | SL: <code>{format_price(sl)}</code> | TP1: <code>{format_price(tp1)}</code> | TP2: <code>{format_price(tp2)}</code>"
+                    f"  State: <code>{state}</code> | {size_txt} | R: <code>{r_mult:+.2f}R</code> | <code>{move_pct:+.2f}%</code>{stale_txt}\n"
+                    f"  Px: <code>{px_txt}</code> | Entry: <code>{entry_str}</code> | SL: <code>{format_price(sl)}</code> | TP1: <code>{format_price(tp1)}</code> | TP2: <code>{format_price(tp2)}</code>"
                 )
 
             await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
