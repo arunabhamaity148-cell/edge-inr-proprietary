@@ -1650,30 +1650,6 @@ class TelegramBridge:
                 lines.append(f"• <b>{html.escape(strat_k)}</b>: {stage_str}")
             await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
 
-        @self.dp.message(Command("shadow"))
-        async def cmd_shadow(message: Message, command: CommandObject | None = None):
-            if not self._is_authorized(message):
-                await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
-                return
-            days = 7.0
-            if command and command.args:
-                try:
-                    days = max(0.5, min(60.0, float(command.args.strip().split()[0])))
-                except ValueError:
-                    logger.warning("[TG_BRIDGE] /shadow days argument invalid; using default 7d")
-            try:
-                import os as _os
-
-                from edge.veto.shadow_outcomes import ShadowOutcomeTracker, format_summary
-
-                path = _os.path.join(_os.path.dirname(self.config.db.path) or ".", "shadow_outcomes.db")
-                rows = await asyncio.to_thread(ShadowOutcomeTracker.summary, path, days)
-                text = format_summary(rows, days)
-            except Exception as exc:
-                logger.warning(f"[TG_BRIDGE] /shadow error: {exc}")
-                text = "Shadow outcomes unavailable."
-            await message.reply(f"<pre>{html.escape(text)}</pre>", parse_mode=ParseMode.HTML)
-
         @self.dp.callback_query()
         async def handle_callback_query(call: CallbackQuery):
             sender_id = call.from_user.id if call.from_user else None
@@ -1936,7 +1912,7 @@ class TelegramBridge:
         cand_guard = decision.candidate
         if cand_guard is not None and str(getattr(cand_guard, "strat", "")).upper().startswith("S4"):
             logger.info(
-                f"[TG_BRIDGE] S4 signal #{decision.sig_id} suppressed: S4 is shadow-only and must not reach Telegram."
+                f"[TG_BRIDGE] S4 signal #{decision.sig_id} suppressed: S4 is disabled and must not reach Telegram."
             )
             return False
 

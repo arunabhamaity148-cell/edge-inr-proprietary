@@ -383,13 +383,13 @@ def test_resolve_memory_max_mb_precedence_and_env_overrides(
     assert cfg.resources.memory_high_mb == 360
     assert cfg.resources.memory_kill_ratio == pytest.approx(0.90)
 
-    # A8:tracker 320MB alignment across service unit, main.py, and config default
+    # A8:tracker 220MB alignment across service unit, main.py, and config default
     svc_text = Path("deploy/edge-tracker.service").read_text(encoding="utf-8")
-    assert "MemoryMax=320M" in svc_text
-    assert "MemoryHigh=240M" in svc_text
+    assert "MemoryMax=220M" in svc_text
+    assert "MemoryHigh=180M" in svc_text
     tracker_main_text = Path("edge/tracker/main.py").read_text(encoding="utf-8")
-    assert "default_max_mb=320" in tracker_main_text
-    assert EdgeConfig().resources.memory_max_mb == 320
+    assert "default_max_mb=220" in tracker_main_text
+    assert EdgeConfig().resources.memory_max_mb == 220
 
     # MemoryBreaker threshold enforcement
     monkeypatch.setattr("edge.common.logger.get_rss_kb", lambda: int(320 * 1024 * 0.85) + 1)

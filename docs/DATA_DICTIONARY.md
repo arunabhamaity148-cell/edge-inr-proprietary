@@ -27,7 +27,7 @@ Applied by `get_db_connection()`:
 | `trade_transitions` | State changes. |
 | `pnl_ledger` | Realized PnL. |
 | `veto_log` | Veto reasons for `/vetolog` and `/why`. |
-| `kill_funnel` | Per-day strategy/gate counters, including `S4_SHADOW_ONLY`. |
+| `kill_funnel` | Per-day strategy/gate counters. |
 | `signal_execution_audit` | T+15s send, fill, `is_bps`, `INVALIDATED_DELAY`. |
 | `tg_broadcasts` | Telegram send dedupe. |
 | `news_events` | News / macro log. |

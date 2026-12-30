@@ -10,7 +10,7 @@ Manual execution only. Read the card, check CoinDCX, then journal the fill.
 4. Record the fill with the ACK/FILL button or `/fill <sig_id> <price>`.
 5. Manage exits with `/tp`, `/sl`, and `/close`. Tracker also alerts TP/SL from live ticks.
 
-S4 never produces a live card. `FIRE_T2` is journaled and not sent while `send_t2_to_telegram` is false.
+S4 is disabled and never produces a card. `FIRE_T2` is journaled and not sent while `send_t2_to_telegram` is false. Exit journaling uses `/close`, `/sl`, and `/tp`.
 
 ## Telegram commands
 
@@ -25,7 +25,6 @@ Admin ids come from `TELEGRAM_ADMIN_CHAT_IDS`. Empty admin list fails closed.
 | `/vetolog` or `/veto` | Recent vetoes |
 | `/calib` | Calibration buckets |
 | `/funnel` | Kill-funnel counters |
-| `/shadow` | Shadow outcomes |
 | `/fill` | Record manual fill |
 | `/tp` `/sl` `/close` | Record exits |
 | `/confirm` `/skip` `/cancel` | Journal acknowledgements |

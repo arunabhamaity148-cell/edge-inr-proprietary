@@ -2,7 +2,7 @@
 
 Blueprint §1.2, §2, §4.3 & Institutional Upgrade:
 - Subscribes to closed bar streams (v2.bar.>), features (v2.feature.>), funding (v2.funding.>), and mark (v2.mark.>).
-- Evaluates S1 (Basis-Snap), S2 (Sweep-Fail), S3 (Coil-Release), and S4 (Positioning-Fade).
+- Evaluates S1 (Basis-Snap), S2 (Sweep-Fail), S3 (Coil-Release), S5, and S6. S4 is disabled.
 - Orthogonalizes Crowding Edges (I1, I2, I4) through a single non-stacking cluster.
 - Connects RiskManager for dynamic sizing (enforcing 2% max equity risk, zero hardcoded notionals).
 - Evaluates net Expected Value (EV_net) via CostModeler against institutional hurdle floor.
@@ -93,13 +93,11 @@ from edge.store.ring import Ring
 from edge.strategies import (
     BasisSnapScanner,
     CoilReleaseScanner,
-    PositioningFadeScanner,
     S5VWAPScanner,
     S6ORBScanner,
     SweepFailScanner,
 )
 from edge.strategies.confluence import EWMAStandardizer, compute_adx_pure
-from edge.strategies.s4_positioning import SchmittEpisodeState
 
 logger = setup_logger("edge.strategist")
 _S1_COOLDOWN_TS: dict[tuple[int, str], float] = {}
@@ -182,7 +180,6 @@ class StrategistService:
         self.s5_scanner = S5VWAPScanner()
         self.s6_scanner = S6ORBScanner()
         self.micro_tracker = MicrostructureTracker()
-        self._s4_schmitt: dict[tuple[str, str], SchmittEpisodeState] = {}
         self.kill_funnel = KillFunnelTracker()
 
         self._last_event_ts = time.time()
@@ -586,7 +583,7 @@ class StrategistService:
         self._latest_features[key] = (now, feat)
 
     async def _process_bar(self, bar: Bar, silent_mode: bool = False) -> None:
-        """Push closed bar into ring and evaluate S1-S4 scanners if not in silent mode."""
+        """Push closed bar into ring and evaluate live scanners if not in silent mode."""
         norm = _norm_sym(bar.symbol, venue=bar.venue)
         key = f"{bar.venue}:{norm}:{bar.timeframe}"
         ring = self._get_bar_ring(key)
@@ -777,33 +774,6 @@ class StrategistService:
         else:
             funding_z = 0.0
 
-        # Audit fix 1.5: legacy funding_z is clipped to [-1, +3], so negative funding extremes
-        # (crowded shorts -> S4 LONG fade) can never reach |z| >= 1.85. The symmetric z keeps the
-        # negative tail. Gated by sniper_v13.ab_s4_symmetric_funding_z (default off = shadow log only).
-        funding_z_sym = funding_z
-        if len(funding_hist_list) >= 5:
-            funding_z_sym = EWMAStandardizer.zscore_latest(
-                funding_hist_list[-1440:],
-                funding_rate,
-                window=1440,
-                sigma_min=1e-5,
-                lo=-3.0,
-                hi=3.0,
-            )
-        _s13_cfg = getattr(self.config, "sniper_v13", None)
-        _s4_sym_on = bool(getattr(_s13_cfg, "ab_s4_symmetric_funding_z", False))
-        if not _s4_sym_on and funding_z_sym <= -1.85 and abs(funding_z) < 1.85:
-            logger.info(
-                f"[S4-SHADOW] {norm_sym}: symmetric funding z={funding_z_sym:.2f} would arm S4 LONG "
-                f"(legacy clipped z={funding_z:.2f}); flag ab_s4_symmetric_funding_z is off"
-            )
-
-        # Persistent extreme funding trigger (>= 0.025%/8h) so 24h EWMA doesn't wash out sustained crowding
-        s4_funding_z = funding_z_sym if _s4_sym_on else funding_z
-        if math.isfinite(funding_rate) and abs(funding_rate) >= 0.00025 and abs(s4_funding_z) < 1.85:
-            sign_f = 1.0 if funding_rate > 0.0 else -1.0
-            s4_funding_z = sign_f * min(3.5, 2.0 + (abs(funding_rate) - 0.00025) / 0.0002)
-
         tail_15m = ring_15m.tail(ring_15m.n)
         tail_1h = ring_1h.tail(ring_1h.n)
         conf_cfg = getattr(self.config, "confluence", None)
@@ -888,7 +858,7 @@ class StrategistService:
                     _S1_COOLDOWN_TS[_cd_key] = time.time()
                     candidates.append(c1)
 
-        # ---------------- S2, S3, S4, S5, S6 (15m primary triggers on canonical Binance stream + 1H/4H MTF context) ----------------
+        # ---------------- S2, S3, S5, S6 (15m primary triggers on canonical Binance stream + 1H/4H MTF context) ----------------
         if bar.timeframe == "15m" and is_binance_bar:
             adx_1h = (
                 compute_adx_pure(tail_1h[:, 2].tolist(), tail_1h[:, 3].tolist(), tail_1h[:, 4].tolist(), 14)
@@ -931,45 +901,7 @@ class StrategistService:
                 if c2:
                     candidates.append(c2)
 
-                # S4: Positioning Fade on 15m close with Schmitt trigger, squeeze guard & settlement suppression
-                delta_oi_4h = 0.0
-                oi_hist = self._oi_history.get(norm_sym)
-                if oi_hist and len(oi_hist) >= 2:
-                    now_oi_ms = float(oi_hist[-1][0])
-                    cutoff_4h = now_oi_ms - (4 * 3600 * 1000)
-                    past_oi = [oi for ts, oi in oi_hist if ts <= cutoff_4h]
-                    ref_oi = past_oi[-1] if past_oi else oi_hist[0][1]
-                    cur_oi = float(oi_hist[-1][1])
-                    if ref_oi > 0.0 and math.isfinite(cur_oi):
-                        delta_oi_4h = (cur_oi - float(ref_oi)) / float(ref_oi)
-                c4 = PositioningFadeScanner.evaluate(
-                    pair=bar.symbol,
-                    current_px=bar.close,
-                    funding_z=s4_funding_z,
-                    delta_oi_4h_pct=delta_oi_4h,
-                    highs_15m=tail_15m[:, 2],
-                    lows_15m=tail_15m[:, 3],
-                    closes_15m=tail_15m[:, 4],
-                    opens_15m=tail_15m[:, 1],
-                    regime=regime,
-                    regime_1h=regime_1h,
-                    confluence_cfg=conf_cfg,
-                    micro_snapshot=micro_snap,
-                    ts_ms=bar.close_ts if bar.close_ts > 0 else None,
-                    schmitt_registry=self._s4_schmitt,
-                    risk_cfg=self.config.risk,
-                    sniper_cfg=getattr(self.config, 'sniper_v13', None),
-                )
-                if c4:
-                    # Owner constraint: S4 stays shadow-only. ab_s4_enabled is left unchanged in YAML,
-                    # but a true flag must not publish a live candidate, veto FIRE, or Telegram card.
-                    logger.info(
-                        f"[S4-SHADOW-CANDIDATE] {c4.sig_id} {c4.dir} conf_raw={c4.conf_raw:.2f} "
-                        f"entry~{c4.entry_lo:.4f} sl={c4.sl:.4f} reason={c4.reason} "
-                        f"(not published; shadow-only enforced in code; "
-                        f"ab_s4_enabled={bool(getattr(getattr(self.config, 'sniper_v13', None), 'ab_s4_enabled', False))})"
-                    )
-                    self.kill_funnel.record(c4.strat, "S4_SHADOW_ONLY")
+                # S4 is disabled in code. YAML ab_s4_enabled is ignored and cannot emit a candidate.
 
             # S3: Coil Release on 15m close aligned with 1H/4H context
             if has_valid_4h_regime and len(tail_15m) >= 30:
@@ -1399,8 +1331,6 @@ class StrategistService:
                 )
                 if not feas.passed:
                     self.kill_funnel.record(raw_cand.strat, "STRAT_TP2_FEASIBILITY")
-                    if feas.v2_ok and not feas.legacy_ok:
-                        self.kill_funnel.record(raw_cand.strat, "S3S6_V2_SHADOW_WOULD_PASS")
                     logger.info(
                         f"[STRATEGIST] Candidate {raw_cand.sig_id} rejected by TP2 Feasibility Gate "
                         f"(atr1h/sl={feas.atr_to_sl:.2f}, legacy_ok={feas.legacy_ok}, v2_ok={feas.v2_ok})"
@@ -1640,7 +1570,7 @@ class StrategistService:
 
 
 async def main() -> None:
-    logger.info("[STRATEGIST] Starting S1-S4 Strategy Scanner Engine...")
+    logger.info("[STRATEGIST] Starting S1-S3/S5-S6 Strategy Scanner Engine...")
     gc.set_threshold(1000, 12, 12)
 
     cfg = load_config()

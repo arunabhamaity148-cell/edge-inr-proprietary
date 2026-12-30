@@ -18,7 +18,7 @@ Live code runs from `/opt/edge` as user `trader`. The git checkout is separate (
 ## Current live behaviour
 
 - Universe: 15 Binance USDT-M pairs listed in `config/edge.yaml`, with matching CoinDCX `B-*_USDT` ingest pairs.
-- Strategies: S1, S2, S3, S5, S6 can produce live candidates. S4 is shadow-only in code even though `ab_s4_enabled` is `true`.
+- Strategies: S1, S2, S3, S5, S6 can produce live candidates. S4 is disabled in code. `ab_s4_enabled` stays `true` in YAML and is ignored.
 - `send_t2_to_telegram: false`: `FIRE_T2` is journaled and not sent to Telegram.
 - Other `ab_*` flags are `false`. See [docs/CONFIG.md](docs/CONFIG.md).
 - Cards wait `post_close_delay_sec: 15` for intraday signals, then check that SL is still intact.

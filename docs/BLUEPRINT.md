@@ -22,8 +22,8 @@ Paper equity is `500000` INR. T1 uses `1.00x` of base risk when sniper T1 fires.
 ## Pipeline
 
 ```
-ingest -> features -> strategist S1-S6
-  -> S4 shadow log only
+ingest -> features -> strategist S1-S3, S5, S6
+  -> S4 disabled in code
   -> veto G01-G20
   -> tracker PENDING
   -> Telegram T+15s card, T2 suppressed

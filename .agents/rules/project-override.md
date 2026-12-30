@@ -1,13 +1,14 @@
 ---
 trigger: glob
 globs: "*.py, Dockerfile, docker-compose.yml"
-description: "Overrides global database and messaging rules specifically for the distributed NATS project."
+description: "Overrides global database and messaging rules for the EDGE dual-VPS NATS project."
 ---
 
 # Project Specific Overrides and Constraints
 
 ## Architectural Constraints
 
-- **Database:** গ্লোবাল ইনস্ট্রাকশনে SQLite উল্লেখ থাকলেও, এই প্রোজেক্টের জন্য সেটি সম্পূর্ণভাবে বাতিল। আপনাকে প্রোডাকশন-গ্রেড PostgreSQL ব্যবহার করতে হবে। `dbhub` টুলের মাধ্যমে কোয়েরি করার সময় সর্বদা PostgreSQL ডায়ালেক্ট এবং কানেকশন স্ট্রিং ব্যবহার করুন।
-- **Messaging System:** ডিস্ট্রিবিউটেড ইভেন্ট হ্যান্ডলিং এবং পাব-সাব (Pub/Sub) আর্কিটেকচারের জন্য শুধুমাত্র `nats` (NATS.io) টুল এবং লাইব্রেরি ব্যবহার করুন। কোনো প্রকার RabbitMQ, Kafka, বা Redis Pub/Sub ব্যবহার করা কঠোরভাবে নিষিদ্ধ।
-- **Docker & Connectivity:** যখনই ডকারফাইল বা পাইথন কোড আপডেট করা হবে, `analyzer` টুলের মাধ্যমে নিশ্চিত করুন যে NATS এবং PostgreSQL-এর জন্য সঠিক পোর্ট এক্সপোজ করা আছে এবং নেটওয়ার্কিং সঠিকভাবে কনফিগার করা আছে। কোনো হার্ডকোডেড ক্রেডেনশিয়াল ব্যবহার করবেন না।
+- **Database:** This project uses SQLite in WAL mode at `/var/lib/edge/edge.db`. Do not replace it with PostgreSQL. Query with the SQLite dialect. Connections apply `journal_mode=WAL`, `mmap_size=0`, and `cache_size` from `config/edge.yaml` `db.cache_size`.
+- **Messaging System:** Distributed event handling uses NATS only. Do not introduce RabbitMQ, Kafka, or Redis Pub/Sub.
+- **Execution:** Signal-only. Do not add exchange order placement.
+- **Docker & Connectivity:** This deployment is dual-VPS systemd, not Docker. NATS listens on `127.0.0.1:4222` only. Do not hardcode credentials.

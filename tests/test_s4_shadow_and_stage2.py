@@ -1,4 +1,4 @@
-"""S4 shadow-only enforcement and Stage-2 reliability regressions."""
+"""S4 disabled-in-code enforcement and Stage-2 reliability regressions."""
 
 from __future__ import annotations
 
@@ -108,7 +108,7 @@ def _s4_decision() -> VetoDecision:
         sub_scores=SubScores(0.92, 0.88, 0.86, 0.90, 0.95),
         ttl_s=600,
         max_hold_h=24,
-        reason="shadow",
+        reason="disabled",
         is_futures=True,
     )
     return VetoDecision(
@@ -185,11 +185,6 @@ async def test_strategist_does_not_publish_s4_when_flag_true(monkeypatch) -> Non
     )
     svc._latest_features[("binance", "doge_usdt", "4h")] = (1e12, doge_4h)
 
-    s4_cand = _s4_decision().candidate
-    monkeypatch.setattr(
-        "edge.strategist.main.PositioningFadeScanner.evaluate",
-        classmethod(lambda cls, **_kw: s4_cand),
-    )
     monkeypatch.setattr("edge.strategist.main.SweepFailScanner.evaluate", staticmethod(lambda **_kw: None))
     monkeypatch.setattr("edge.strategist.main.CoilReleaseScanner.evaluate", staticmethod(lambda **_kw: None))
 
@@ -226,12 +221,7 @@ async def test_strategist_does_not_publish_s4_when_flag_true(monkeypatch) -> Non
     await svc._evaluate_scanners(last, "doge_usdt")
     published = [call.args[0].strat for call in svc._process_and_publish_candidate.await_args_list]
     assert "S4-POSN" not in published
-    shadow_hits = [
-        count
-        for (_day, strat, stage), count in svc.kill_funnel.snapshot().items()
-        if strat == "S4-POSN" and stage == "S4_SHADOW_ONLY"
-    ]
-    assert shadow_hits and shadow_hits[0] >= 1
+    assert not any(strat == "S4-POSN" for (_day, strat, _stage) in svc.kill_funnel.snapshot())
 
 
 def test_binance_feed_reports_stale_after_timeout() -> None:

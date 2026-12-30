@@ -95,7 +95,7 @@ class TrackerService:
                 return
             cand_guard = decision.candidate
             if cand_guard is not None and str(getattr(cand_guard, "strat", "")).upper().startswith("S4"):
-                logger.info(f"[TRACKER] S4 decision #{decision.sig_id} ignored: S4 is shadow-only.")
+                logger.info(f"[TRACKER] S4 decision #{decision.sig_id} ignored: S4 is disabled.")
                 return
 
             if decision.sig_id in self._processed_sig_set:
@@ -411,7 +411,7 @@ async def main() -> None:
 
     tracker_max_mb = resolve_memory_max_mb(
         getattr(getattr(cfg, "resources", None), "memory_max_mb", None),
-        default_max_mb=320,
+        default_max_mb=220,
         env_var="EDGE_TRACKER_MEMORY_MAX_MB",
     )
     tracker_kill_ratio = 0.74

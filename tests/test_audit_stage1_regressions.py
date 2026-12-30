@@ -17,7 +17,6 @@ from edge.store.mfe_mae import MfeMaeTracker
 from edge.store.sqlite_util import sqlite_connection
 from edge.tracker.tracker import TradeTracker
 from edge.veto.gates import GateContext, VetoEngine
-from edge.veto.shadow_outcomes import ShadowOutcomeTracker
 
 
 def _cand(**kwargs) -> Candidate:
@@ -71,12 +70,10 @@ def test_sqlite_connection_closes_file_descriptor(tmp_path: Path) -> None:
     assert after <= before + 2
 
 
-def test_mfe_and_shadow_connections_close(tmp_path: Path) -> None:
+def test_mfe_connections_close(tmp_path: Path) -> None:
     mfe = MfeMaeTracker(str(tmp_path / "mfe.db"))
     mfe.record_signal("S1", "S1-BASIS", "BTC_USDT", "LONG", 100.0, 99.0)
     assert mfe.update_price("BTC_USDT", 101.0) == 1
-    shadow = ShadowOutcomeTracker(str(tmp_path / "shadow.db"))
-    assert shadow._ok is True
     before = len(os.listdir("/proc/self/fd"))
     for i in range(20):
         mfe.update_price("BTC_USDT", 100.0 + i * 0.01)

@@ -377,7 +377,10 @@ async def test_sqlite_pragmas_and_kv_config_regression(tmp_path):
         r_jmode = await (await conn.execute("PRAGMA journal_mode;")).fetchone()
         assert r_cache is not None and r_jlim is not None and r_mmap is not None and r_jmode is not None
         cache_sz, j_lim, mmap_sz, j_mode = r_cache[0], r_jlim[0], r_mmap[0], r_jmode[0]
-        assert int(cache_sz) == -8000
+        from edge.config import load_config
+        from edge.store.sqlite_util import sqlite_cache_size
+
+        assert int(cache_sz) == int(load_config().db.cache_size) == sqlite_cache_size() == -8000
         assert int(j_lim) == 33554432
         assert int(mmap_sz) == 0
         assert str(j_mode).lower() == "wal"
