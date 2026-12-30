@@ -76,15 +76,17 @@ journalctl -u edge-veto -n 80 --no-pager | grep -E "10012|10104|creating store|c
 
 `error creating store for consumer` আর না থাকলে, আর `Falling back to core subscribe` না উঠলে, store ঠিক আছে।
 
-## PR #11 মার্জের পর
+## PR #12 মার্জের পর
 
-এই PR cleanup আর docs। Runtime file বদলায়নি। Service restart শুধু তখনই কর, যদি সেই service যে file চালায় সেটা বদলে থাকে। এই PR-এ সেটা হওয়ার কথা না।
+এই PR-এ S7–S10 যোগ হয়েছে, কিন্তু চারটে flag default `false`। Flag বন্ধ থাকলে live candidate, gate, আর card বদলায় না।
 
 দুই নোডেই:
 
 ```bash
-cd /opt/edge && sudo git tag -f pre-pr11 && sudo git pull --ff-only origin main
+cd /opt/edge && sudo git tag -f pre-pr12 && sudo git pull --ff-only origin main
 ```
+
+amd-micro-1-এ `edge-ingest`, `edge-features`, `edge-strategist` restart শুধু তখনই কর, যদি সেই service যে file চালায় সেটা বদলে থাকে। Flag বন্ধ রাখলে নতুন poller চালু হয় না।
 
 ### amd-micro-1
 
@@ -100,7 +102,7 @@ Pull-ই যথেষ্ট। কোনো service file বদলায়নি�
 
 ```bash
 cd /opt/edge
-sudo git checkout pre-pr11
+sudo git checkout pre-pr12
 ```
 
 এই PR runtime বদলায়নি। Rollback-এর পরও service restart শুধু তখনই কর, যদি কোনো চালু file আগের commit-এ ফিরে যায়।
@@ -132,4 +134,4 @@ VPS-B SQLite লিখতে না পারলে আগে `systemctl show -p
 3. `git pull` কর।
 4. Runtime file না বদলালে restart করিস না।
 5. Telegram-এ `/status` দেখ।
-6. কিছু ভাঙলে `pre-pr11` tag-এ ফিরে যা।
+6. কিছু ভাঙলে `pre-pr12` tag-এ ফিরে যা।

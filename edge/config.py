@@ -282,6 +282,16 @@ class SniperV13Config:
 
 
 @dataclass(frozen=True)
+class Edges2027Config:
+    """Optional 2027 research edges. Every flag defaults false. Thresholds are UNCALIBRATED."""
+
+    s7_cascade_enabled: bool = False
+    s8_funding_oi_enabled: bool = False
+    s9_inr_flow_enabled: bool = False
+    s10_macro_session_enabled: bool = False
+
+
+@dataclass(frozen=True)
 class EdgeConfig:
     env: str = "paper"  # "production" | "paper" | "test" | "backtest"
     execution_mode: str = "paper"  # "paper" | "live"
@@ -296,6 +306,7 @@ class EdgeConfig:
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     resources: SystemResourceConfig = field(default_factory=SystemResourceConfig)
     sniper_v13: SniperV13Config = field(default_factory=SniperV13Config)
+    edges_2027: Edges2027Config = field(default_factory=Edges2027Config)
     default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
 
 

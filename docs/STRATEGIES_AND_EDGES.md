@@ -1,6 +1,6 @@
 # Strategies and edges
 
-Live scanner পাঁচটা: S1, S2, S3, S5, S6। S4 আর নেই। `edge/strategies/s4_positioning.py` মুছে দেওয়া হয়েছে। YAML থেকে `ab_s4_enabled` আর `ab_s4_symmetric_funding_z`ও সরানো হয়েছে। পুরনো JetStream payload এলে Telegram আর tracker এখনও S4 ফেলে দেয়, যাতে পুরনো message card না বানায়।
+Live scanner পাঁচটা: S1, S2, S3, S5, S6। S7, S8, S9, S10 কোডে আছে, কিন্তু চারটে flag-ই default `false`। Flag বন্ধ থাকলে পুরনো candidate, gate, আর card একই থাকে। S4 আর নেই। `edge/strategies/s4_positioning.py` মুছে দেওয়া হয়েছে। YAML থেকে `ab_s4_enabled` আর `ab_s4_symmetric_funding_z`ও সরানো হয়েছে। পুরনো JetStream payload এলে Telegram আর tracker এখনও S4 ফেলে দেয়, যাতে পুরনো message card না বানায়।
 
 S4 সরানোর কারণ: positioning scanner live path-এ আর চালানো হয় না, আর পুরনো unused parameter রেখে লাভ ছিল না। Soft degrader নাম `S4` এখনও `gates.py`-তে আছে। সেটা calibration drift, scanner S4 না।
 
@@ -198,6 +198,87 @@ TTL শেষ:
 • <b>Action:</b> Signal expired / cancelled. No capital deployed.
 Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
 ```
+
+## S7–S10, সব বন্ধ
+
+চারটে নতুন edge `config/edge.yaml`-এর `edges_2027` সেকশনে। সব flag default `false`:
+
+```yaml
+edges_2027:
+  s7_cascade_enabled: false
+  s8_funding_oi_enabled: false
+  s9_inr_flow_enabled: false
+  s10_macro_session_enabled: false
+```
+
+চালু করতে একটা flag `true` কর, তারপর শুধু যে service সেই file পড়ে সেটা restart কর। Unit file copy করিস না। Flag চালু হলেও candidate পুরনো G01–G20, budget, B0, confluence, calibration দিয়েই যায়। কোনো gate ঢিলে হয় না। নিচের সব threshold `UNCALIBRATED`।
+
+Data না থাকলে, পুরনো হলে, বা error হলে scanner কিছু পাঠায় না, rate-limited WARNING লেখে, আর `kill_funnel`-এ skip গোনে। নকল data বানায় না।
+
+### S7-CASCADE
+
+Flag: `s7_cascade_enabled`।
+
+- 5m bar drop `<= -2.5 * ATR_5m`, অথবা 5m return `>= 3.0 sigma`
+- ওই burst-এর liquidation notional গত ১০ ঘণ্টার সর্বোচ্চ
+- ১৫–৩০ মিনিটে OI drop `<= -2.5%`
+- পরের ১–২টা 5m বারে নতুন low ভাঙেনি, liquidation পিকের ২০%-এর নিচে, taker sell ratio `0.45–0.55`
+- SL ফ্লাশ wick-এর বাইরে `0.5 * ATR_15m`
+- TP1 `+1.5R`, TP2 `+2.5R`, TTL ২৫ মিনিট, time-stop ৪ ঘণ্টা
+
+Skip উদাহরণ: `S7_SKIP_LIQ_HISTORY`, `S7_SKIP_MISSING_OI`, `S7_SKIP_NOT_TOP_BURST`, `S7_SKIP_NO_EXHAUSTION`।
+
+ঐতিহাসিক `forceOrder` data.binance.vision-এ নেই। তাই S7-এর পুরো নিয়ম ফ্রি archive দিয়ে backtest করা যায় না। দাম পড়া দিয়ে liquidation বানানো হয়নি।
+
+### S8-FUNDING-OI
+
+Flag: `s8_funding_oi_enabled`। চালু হলে ingest Delta India আর CoinDCX funding পড়ে।
+
+- Binance funding `>= +0.05%` মানে crowded long, উল্টো দিকে short
+- CoinDCX `efr` বা Delta `funding_rate` একই দিকে `>= 0.04%`
+- ৪–৮ ঘণ্টায় OI `>= +4%`, অথচ 1h বার নতুন high বানায়নি
+- IST `05:30 / 13:30 / 21:30` settlement-এর T-90m থেকে T+60m
+- SL swing-এর বাইরে `0.8 * ATR_1h`
+- TP1 `+1.5R`, TP2 `+3.0R`, time-stop ১৬ ঘণ্টা
+
+India funding না থাকলে `S8_SKIP_MISSING_INDIA_FUNDING`।
+
+### S9-INR-FLOW
+
+Flag: `s9_inr_flow_enabled`। এটা signal বানায় না। Directional ব্যবহার UNPROVEN।
+
+প্রতি মিনিটে নয়, poller ৫ মিনিটের কাছাকাছি এই তিনটে ফ্রি সোর্স পড়ে:
+- CoinDCX `USDTINR`
+- Frankfurter `USD/INR`
+- CoinDCX conversion price
+
+`prem_roc_24h >= +1.5%` আর BTC 4h RSI `> 70` হলে long hurdle `+20%`। Conversion বদলালে বা `conv_gap_pct > 8%` হলে strategist WARNING দেয়। Source না থাকলে কিছু publish হয় না।
+
+### S10-MACRO-SESSION
+
+Flag: `s10_macro_session_enabled`।
+
+Mode A শুধু calendar-এর CPI, FOMC, NFP:
+- T-15m থেকে T+30m কোনো S10 trade নেই
+- T+30m থেকে T+90m: প্রথম ৩০ মিনিটের impulse `>= 1.5 * ATR_1h`, impulse close উপরের বা নিচের ৩৫%-এ, তারপর VWAP বা ৩৮–৫০% retest
+- SL release-এর উল্টো প্রান্ত বা `1.0 * ATR_1h`
+- TP1 `+1.5R`, TP2 `+3.0R`, time-stop ৬ ঘণ্টা
+
+Mode B: flag চালু থাকলে weekend আর IST `13:30–17:30` চপে S3/S6 candidate আটকায়। Flag বন্ধ থাকলে এই বাধা নেই।
+
+### Backtest
+
+Offline, কোনো service চালায় না:
+
+```bash
+python -m edge.research.edges_backtest --symbol BTCUSDT --month 2024-01
+```
+
+প্রতি trade-এ `0.22%` round-trip খরচ। CI-তে লম্বা download চলে না।
+
+Go / No-Go, রিপোর্ট থেকে:
+- GO: প্রতি strategy-তে `N >= 30–50`, net expectancy `> +0.15R`, bootstrap 95% CI-এর নিচের দিক `> 0`, max drawdown `< 10R`, আর 1 GB VPS-এ কোনো service MemoryHigh-এর ৮০% পেরোয়নি
+- NO-GO: এর যেকোনো একটা ফেল করলে strategy বন্ধ রাখ
 
 হাতে `/close EX-BTC-001` দিলে bot এই উত্তর দেয়:
 

@@ -11,7 +11,7 @@
 | File | কখন পড়বি |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | দুই VPS কীভাবে কথা বলে, সেটা বুঝতে |
-| [STRATEGIES_AND_EDGES.md](STRATEGIES_AND_EDGES.md) | কোন scanner কখন candidate বানায় |
+| [STRATEGIES_AND_EDGES.md](STRATEGIES_AND_EDGES.md) | কোন scanner কখন candidate বানায়। S7–S10 flag বন্ধ থাকে |
 | [VETOS_AND_NEWS.md](VETOS_AND_NEWS.md) | কেন card আটকে গেল, news কী করছে |
 | [RUNBOOK_DEPLOY.md](RUNBOOK_DEPLOY.md) | pull, restart, permission, rollback |
 | [INDIA_TAX_AND_MATH.md](INDIA_TAX_AND_MATH.md) | paper R, fee, GST, FX, tax |

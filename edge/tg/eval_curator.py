@@ -194,6 +194,12 @@ class EvalCurator:
             strat_badge = "🎯 S5-VWAP"
         elif "S6" in strat_upper:
             strat_badge = "🎯 S6-ORB"
+        elif "S7" in strat_upper:
+            strat_badge = "🎯 S7-CASCADE"
+        elif "S8" in strat_upper:
+            strat_badge = "🎯 S8-FUNDING-OI"
+        elif "S10" in strat_upper:
+            strat_badge = "🎯 S10-MACRO-SESSION"
         else:
             strat_badge = f"🎯 {html.escape(c.strat)}"
 

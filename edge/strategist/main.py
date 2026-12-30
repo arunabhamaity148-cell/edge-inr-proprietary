@@ -92,11 +92,16 @@ from edge.store.mfe_mae import MfeMaeTracker
 from edge.store.ring import Ring
 from edge.strategies import (
     BasisSnapScanner,
+    CascadeScanner,
     CoilReleaseScanner,
+    FundingOiScanner,
+    MacroSessionScanner,
     S5VWAPScanner,
     S6ORBScanner,
     SweepFailScanner,
 )
+from edge.strategies.s9_inr_flow import InrFlowSnapshot, capitulation_tag, long_hurdle_multiplier, shield_alert
+from edge.strategies.s10_macro_session import session_blocks_breakout
 from edge.strategies.confluence import EWMAStandardizer, compute_adx_pure
 
 logger = setup_logger("edge.strategist")
@@ -179,6 +184,14 @@ class StrategistService:
         self.s1_scanner = BasisSnapScanner()
         self.s5_scanner = S5VWAPScanner()
         self.s6_scanner = S6ORBScanner()
+        self.s7_scanner = CascadeScanner()
+        self.s8_scanner = FundingOiScanner()
+        self.s10_scanner = MacroSessionScanner()
+        self._venue_funding: dict[tuple[str, str], tuple[float, float]] = {}
+        self._inr_flow: InrFlowSnapshot | None = None
+        self._prev_conv_price: float | None = None
+        self._taker_5m: dict[str, deque[tuple[float, float]]] = {}
+        self._last_s9_warn_ts: float = 0.0
         self.micro_tracker = MicrostructureTracker()
         self.kill_funnel = KillFunnelTracker()
 
@@ -384,9 +397,59 @@ class StrategistService:
         except Exception as e:
             log_decode_error(logger, f"[STRATEGIST] Tick decode error: {e}")
 
+    def _fresh_funding(self, venue: str, norm_sym: str) -> float | None:
+        row = self._venue_funding.get((venue, norm_sym))
+        if row is None:
+            return None
+        rate, ts = row
+        if time.time() - ts > 180.0:
+            return None
+        return rate
+
+    async def on_liq_msg(self, raw_bytes: bytes) -> None:
+        try:
+            from edge.bus.schemas import LiquidationEvent, decode
+
+            liq = decode(raw_bytes, LiquidationEvent)
+            self.s7_scanner.record_liquidation(liq.symbol, liq.side, liq.price, liq.qty)
+            self._last_event_ts = time.time()
+        except Exception as e:
+            log_decode_error(logger, f"[STRATEGIST] Liquidation decode error: {e}")
+
+    async def on_inr_flow_msg(self, raw_bytes: bytes) -> None:
+        try:
+            from edge.bus.schemas import InrFlowEvent, decode
+
+            evt = decode(raw_bytes, InrFlowEvent)
+            snap = InrFlowSnapshot(
+                usdt_inr_mid=evt.usdt_inr_mid,
+                usd_inr_fx=evt.usd_inr_fx,
+                conv_price=evt.conv_price,
+                usdt_prem_pct=evt.usdt_prem_pct,
+                prem_roc_24h=evt.prem_roc_24h,
+                conv_gap_pct=evt.conv_gap_pct,
+                ts_ms=evt.ts,
+                stale=evt.stale,
+            )
+            if shield_alert(self._prev_conv_price, snap.conv_price, snap.conv_gap_pct):
+                now = time.time()
+                if now - self._last_s9_warn_ts >= 300.0:
+                    self._last_s9_warn_ts = now
+                    logger.warning(
+                        "[STRATEGIST] S9 margin shield: conv=%.2f gap=%.2f%%. Compare INR-margin with USDT-margin/Delta India.",
+                        snap.conv_price,
+                        snap.conv_gap_pct,
+                    )
+            self._prev_conv_price = snap.conv_price
+            self._inr_flow = snap
+        except Exception as e:
+            log_decode_error(logger, f"[STRATEGIST] INR flow decode error: {e}")
+
     async def on_oi_msg(self, raw_bytes: bytes) -> None:
         try:
             oi = decode(raw_bytes, OpenInterestEvent)
+            if (oi.venue or "binance").lower() != "binance":
+                return
             norm = _norm_sym(oi.symbol)
             self._latest_oi[norm] = oi.open_interest
             if norm not in self._oi_history:
@@ -415,6 +478,12 @@ class StrategistService:
         try:
             fund = decode(raw_bytes, FundingEvent)
             norm = _norm_sym(fund.symbol)
+            venue = (fund.venue or "binance").lower()
+            now_fund = time.time()
+            self._venue_funding[(venue, norm)] = (float(fund.funding_rate), now_fund)
+            if venue != "binance":
+                self._last_event_ts = now_fund
+                return
             self._latest_funding[norm] = fund.funding_rate
             now = time.time()
             if norm not in self._funding_history:
@@ -618,6 +687,15 @@ class StrategistService:
                 logger.warning(f"[MFE_MAE] update_price failed for {_pair}: {_exc}")
         if not ring.push_bar(bar):
             return
+        edges = getattr(self.config, "edges_2027", None)
+        if (
+            edges is not None
+            and bool(getattr(edges, "s7_cascade_enabled", False))
+            and bar.timeframe == "5m"
+            and (bar.venue or "").lower() == "binance"
+        ):
+            buf = self._taker_5m.setdefault(norm, deque(maxlen=500))
+            buf.append((float(getattr(bar, "taker_buy_vol", 0.0) or 0.0), float(bar.volume)))
 
         # Strict silent warm-up mode: update stateful S5/S6 accumulators without candidate emissions
         if silent_mode:
@@ -997,7 +1075,86 @@ class StrategistService:
                 if c6:
                     candidates.append(c6)
 
+        edges = getattr(self.config, "edges_2027", None)
+        if edges is not None and bool(getattr(edges, "s7_cascade_enabled", False)) and is_binance_bar and bar.timeframe == "5m":
+            ring_5m = self._get_bar_ring(f"{bar.venue}:{norm_sym}:5m")
+            tail_5m = ring_5m.tail(ring_5m.n)
+            feat_15 = self.get_features(norm_sym, timeframe="15m", venue=bar.venue)
+            atr_15_s7 = feat_15.atr_14 if (feat_15 and feat_15.atr_14 > 0) else 0.0
+            taker = self._taker_5m.get(norm_sym)
+            if tail_5m is not None and len(tail_5m) >= 30 and taker is not None and len(taker) >= 30:
+                c7 = self.s7_scanner.on_bar_5m(
+                    pair=bar.symbol,
+                    opens=tail_5m[:, 1],
+                    highs=tail_5m[:, 2],
+                    lows=tail_5m[:, 3],
+                    closes=tail_5m[:, 4],
+                    volumes=tail_5m[:, 5],
+                    taker_buy=np.array([v for v, _vol in list(taker)[-len(tail_5m) :]], dtype=np.float64),
+                    oi_hist=list(self._oi_history.get(norm_sym, [])),
+                    atr_15=atr_15_s7,
+                    now_ms=bar.close_ts or int(time.time() * 1000),
+                    risk_cfg=self.config.risk,
+                    skip_cb=lambda reason: self.kill_funnel.record("S7-CASCADE", reason),
+                )
+                if c7:
+                    candidates.append(c7)
+            else:
+                self.kill_funnel.record("S7-CASCADE", "S7_SKIP_MISSING_BARS")
+
+        if edges is not None and bool(getattr(edges, "s8_funding_oi_enabled", False)) and is_binance_bar and bar.timeframe in ("15m", "1h"):
+            tail_1h_s8 = ring_1h.tail(ring_1h.n)
+            feat_1h_s8 = feat_1h
+            atr_1h_s8 = feat_1h_s8.atr_14 if (feat_1h_s8 and feat_1h_s8.atr_14 > 0) else 0.0
+            c8 = self.s8_scanner.evaluate(
+                pair=bar.symbol,
+                highs_1h=tail_1h_s8[:, 2] if len(tail_1h_s8) else np.array([]),
+                lows_1h=tail_1h_s8[:, 3] if len(tail_1h_s8) else np.array([]),
+                closes_1h=tail_1h_s8[:, 4] if len(tail_1h_s8) else np.array([]),
+                binance_funding=self._fresh_funding("binance", norm_sym),
+                coindcx_funding=self._fresh_funding("coindcx", norm_sym),
+                delta_funding=self._fresh_funding("delta", norm_sym),
+                oi_hist=list(self._oi_history.get(norm_sym, [])),
+                atr_1h=atr_1h_s8,
+                atr_15=feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0,
+                now_ms=bar.close_ts or int(time.time() * 1000),
+                risk_cfg=self.config.risk,
+                skip_cb=lambda reason: self.kill_funnel.record("S8-FUNDING-OI", reason),
+            )
+            if c8:
+                candidates.append(c8)
+
+        if edges is not None and bool(getattr(edges, "s10_macro_session_enabled", False)) and is_binance_bar and bar.timeframe == "5m":
+            ring_5m = self._get_bar_ring(f"{bar.venue}:{norm_sym}:5m")
+            tail_5m = ring_5m.tail(ring_5m.n)
+            atr_1h_s10 = feat_1h.atr_14 if (feat_1h and feat_1h.atr_14 > 0) else 0.0
+            if len(tail_5m) >= 12:
+                c10 = self.s10_scanner.evaluate(
+                    pair=bar.symbol,
+                    highs_5m=tail_5m[:, 2],
+                    lows_5m=tail_5m[:, 3],
+                    closes_5m=tail_5m[:, 4],
+                    volumes_5m=tail_5m[:, 5],
+                    atr_1h=atr_1h_s10,
+                    atr_15=0.0,
+                    now_ms=bar.close_ts or int(time.time() * 1000),
+                    risk_cfg=self.config.risk,
+                    skip_cb=lambda reason: self.kill_funnel.record("S10-MACRO-SESSION", reason),
+                )
+                if c10:
+                    candidates.append(c10)
+            else:
+                self.kill_funnel.record("S10-MACRO-SESSION", "S10_SKIP_MISSING_BARS")
+
         for raw_cand in candidates:
+            if (
+                edges is not None
+                and bool(getattr(edges, "s10_macro_session_enabled", False))
+                and raw_cand.strat in ("S3-COIL", "S6-ORB")
+                and session_blocks_breakout(bar.close_ts or int(time.time() * 1000))
+            ):
+                self.kill_funnel.record(raw_cand.strat, "S10_SKIP_SESSION_BREAKOUT")
+                continue
             _is_test_xau = self.config.env == "test" or "pytest" in sys.modules
             if (not _is_test_xau) and ("XAU" in str(raw_cand.pair).upper() or "XAU" in norm_sym.upper()):
                 cdx_mid = float(self._latest_price.get(f"coindcx:{norm_sym}", 0.0) or 0.0)
@@ -1476,6 +1633,17 @@ class StrategistService:
             else target_px
         )
         expected_move_pct = (abs(final_target_px - entry_mid) / entry_mid) if entry_mid > 0 else 0.0
+        edges = getattr(self.config, "edges_2027", None)
+        if (
+            edges is not None
+            and bool(getattr(edges, "s9_inr_flow_enabled", False))
+            and raw_cand.dir == "LONG"
+        ):
+            feat_4h = self.get_features("btcusdt", timeframe="4h", venue="binance")
+            rsi_4h = feat_4h.rsi_14 if feat_4h is not None else None
+            hurdle_pct *= long_hurdle_multiplier(self._inr_flow, rsi_4h)
+            if capitulation_tag(self._inr_flow, btc_flush=False):
+                logger.info("[STRATEGIST] S9 local capitulation tag noted; no directional signal emitted")
         if expected_move_pct < hurdle_pct:
             self.kill_funnel.record(raw_cand.strat, "STRAT_HYBRID_HURDLE")
             logger.info(
@@ -1696,6 +1864,11 @@ async def main() -> None:
     await bus.subscribe("v2.mark.>", svc.on_mark_msg)
     await bus.subscribe("v2.oi.>", svc.on_oi_msg)
     await bus.subscribe("v2.tick.>", svc.on_tick_msg)
+    edges = getattr(cfg, "edges_2027", None)
+    if edges is not None and bool(getattr(edges, "s7_cascade_enabled", False)):
+        await bus.subscribe("v2.liq.>", svc.on_liq_msg)
+    if edges is not None and bool(getattr(edges, "s9_inr_flow_enabled", False)):
+        await bus.subscribe("v2.inrflow", svc.on_inr_flow_msg)
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg, deliver_policy="last")
     await bus.subscribe(SUBJECT_CMD_RISK_OVERRIDE, svc.on_risk_override_msg, deliver_policy="last")
 
