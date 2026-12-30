@@ -1,37 +1,51 @@
-# EDGE | INR Quant
+# EDGE | INR Quant — শুরুর মানচিত্র
 
-এটা signal-only প্ল্যাটফর্ম। Binance USDT-M থেকে data আসে, Telegram-এ card আসে, তুই CoinDCX Futures-এ হাতে order দিস। Exchange-এ auto order যায় না। Delta Exchange India-তেও এই কোড কোনো trading API call করে না।
+এই ফোল্ডারটা নতুন মানুষের জন্য। Trading আর Linux দুটোই নতুন হলে এখান থেকে শুরু কর।
 
-## দুইটা VPS
+এই সিস্টেম নিজে trade করে না। Binance থেকে দাম আসে, scanner setup খোঁজে, veto খারাপ setup কাটে, Telegram-এ card আসে। তুই CoinDCX Futures বা Delta Exchange India-তে হাতে order দিস। Auto-order নেই।
 
-| Host | কাজ | Services |
-|---|---|---|
-| `amd-micro-1` (VPS-A) | data আর scanner | `edge-nats`, `edge-ingest`, `edge-features`, `edge-strategist` |
-| `amd-micro-2` (VPS-B) | risk, journal, alert | `nats-tunnel`, `edge-news`, `edge-veto`, `edge-tracker`, `edge-tg`, `edge-watchdog` |
+বাংলা লেখা ঠিকমতো দেখাবে কিনা, সেটা তোর ফোন বা ব্রাউজারের font-এর ওপর নির্ভর করে।
 
-NATS শুধু `127.0.0.1:4222`-এ শোনে। VPS-B AutoSSH tunnel দিয়ে সেখানে পৌঁছায়।
+## কোন ফাইল কখন খুলবি
 
-Live code চলে `/opt/edge`-এ, venv `/opt/edge/.venv`। Unit file copy করিস না। Service কোন user-এ চলে, সেটা আন্দাজ করিস না। `systemctl show -p User edge-ingest` আর অন্য unit-এর একই command চালা। Owner বলেছে amd-micro-1-এ এখন `trader:trader`। amd-micro-2-তে news `ubuntu` দিয়ে চলতে দেখা গেছে। File-এর owner সেই service user-এর সাথে মিলতে হবে।
-
-## আজকের আসল নিয়ম
-
-- ১৫টা pair, `config/edge.yaml`-এ।
-- Live scanner: S1, S2, S3, S5, S6। S4 পুরোপুরি উঠে গেছে।
-- `send_t2_to_telegram: false`। `FIRE_T2` journal হয়, Telegram-এ যায় না।
-- অন্য `ab_*` flag `false` আছে। এই PR সেগুলোর value বদলায়নি।
-- Card আসার পর `post_close_delay_sec: 15` অপেক্ষা, তারপর SL intact কিনা দেখে।
-- CoinDCX price না পেলে card-এ `SKIP THIS TRADE`।
-- Signal card এলে tracker নিজে paper-track করে। ACK বা `/fill` লাগে না। Price card-এর entry zone ছুঁলে তবেই entered ধরা হয়, আর সেটা card price-এ। TTL শেষ হলে fill হয়নি।
-- `/pnl` আর `/positions` paper performance দেখায়, তোর real fill না।
-
-## Docs
-
-| File | কী আছে |
+| File | কখন পড়বি |
 |---|---|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | NATS, SQLite WAL, `veto_budget.db`, `news_events`, heartbeat |
-| [STRATEGIES_AND_EDGES.md](STRATEGIES_AND_EDGES.md) | S1/S2/S3/S5/S6, warmup, skip counter |
-| [VETOS_AND_NEWS.md](VETOS_AND_NEWS.md) | G01–G20, budget, RSS, `/why` |
-| [RUNBOOK_DEPLOY.md](RUNBOOK_DEPLOY.md) | deploy, rollback, permission |
-| [INDIA_TAX_AND_MATH.md](INDIA_TAX_AND_MATH.md) | EV, B0, Kelly, tax, CA note |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | দুই VPS কীভাবে কথা বলে, সেটা বুঝতে |
+| [STRATEGIES_AND_EDGES.md](STRATEGIES_AND_EDGES.md) | কোন scanner কখন candidate বানায় |
+| [VETOS_AND_NEWS.md](VETOS_AND_NEWS.md) | কেন card আটকে গেল, news কী করছে |
+| [RUNBOOK_DEPLOY.md](RUNBOOK_DEPLOY.md) | pull, restart, permission, rollback |
+| [INDIA_TAX_AND_MATH.md](INDIA_TAX_AND_MATH.md) | paper R, fee, GST, FX, tax |
 
-যা live exchange থেকে এই মুহূর্তে মিলিয়ে দেখা হয়নি, সেটা `UNVERIFIED_LIVE`। নতুন কোনো threshold এই PR-এ যোগ হয়নি।
+## প্রথম দিনের checklist
+
+1. Telegram-এ `/status` পাঠা। `17 Hard Gates Armed` আর heartbeat দেখ।
+2. `/why` পাঠা। কোন pair কেন চুপ, সেটা পড়।
+3. Card এলে entry zone, SL, TP, TTL দেখ। `SKIP THIS TRADE` থাকলে সেই card ধরিস না।
+4. `/positions` আর `/pnl` paper হিসাব। তোর exchange fill আলাদা।
+5. Service user আন্দাজ করিস না। `systemctl show -p User <unit>` চালা।
+
+## Glossary
+
+| শব্দ | মানে |
+|---|---|
+| Signal-only | কোড order পাঠায় না। তুই হাতে trade করিস। |
+| Candidate | Scanner-এর প্রস্তাব। Veto পাস না করলে card হয় না। |
+| Veto | Risk filter। খারাপ বা অসম্পূর্ণ data হলে কাটে। |
+| Paper track | Card price-এ কাল্পনিক হিসাব। Real fill না। |
+| Entry zone | Card-এর `entry_lo` থেকে `entry_hi`। |
+| TTL | Card কতক্ষণ বাঁচে। শেষ হলে paper fill হয় না। |
+| SL / TP | Stop-loss / take-profit। একই bar-এ দুটো ছুঁলে SL আগে। |
+| R | Risk unit। SL পর্যন্ত দূরত্বকে 1R ধরা হয়। |
+| Fail-closed | Data না থাকলে trade বন্ধ। চুপচাপ চালিয়ে যায় না। |
+| JetStream | NATS-এর disk store। Restart-এর পর killswitch ফিরিয়ে আনতে লাগে। |
+| Heartbeat | প্রতিটা process বেঁচে আছে কিনা, তার খবর। |
+| `UNVERIFIED_LIVE` | Repo-র assumption। Live statement থেকে মেলানো হয়নি। |
+
+## যা এই repo-তে নেই
+
+- Exchange trading API
+- Auto order
+- `shadow_outcomes.db`। Shadow path PR #4-এ উঠে গেছে। Code-এ আর নেই।
+- S4 scanner। `edge/strategies/s4_positioning.py` নেই।
+
+কমান্ড, path, আর identifier ইংরেজিতেই রাখা আছে। সেগুলো বদলাস না।
