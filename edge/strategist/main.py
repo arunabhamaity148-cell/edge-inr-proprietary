@@ -50,6 +50,7 @@ from edge.bus.subjects import (
     SUBJECT_V2_SIGNAL,
 )
 from edge.common.instruments import InstrumentRegistry
+from edge.common.health_status import status_from_lag
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.common.logger import log_decode_error
 from edge.config import load_config
@@ -931,11 +932,21 @@ class StrategistService:
                     candidates.append(c2)
 
                 # S4: Positioning Fade on 15m close with Schmitt trigger, squeeze guard & settlement suppression
+                delta_oi_4h = 0.0
+                oi_hist = self._oi_history.get(norm_sym)
+                if oi_hist and len(oi_hist) >= 2:
+                    now_oi_ms = float(oi_hist[-1][0])
+                    cutoff_4h = now_oi_ms - (4 * 3600 * 1000)
+                    past_oi = [oi for ts, oi in oi_hist if ts <= cutoff_4h]
+                    ref_oi = past_oi[-1] if past_oi else oi_hist[0][1]
+                    cur_oi = float(oi_hist[-1][1])
+                    if ref_oi > 0.0 and math.isfinite(cur_oi):
+                        delta_oi_4h = (cur_oi - float(ref_oi)) / float(ref_oi)
                 c4 = PositioningFadeScanner.evaluate(
                     pair=bar.symbol,
                     current_px=bar.close,
                     funding_z=s4_funding_z,
-                    delta_oi_4h_pct=0.0,
+                    delta_oi_4h_pct=delta_oi_4h,
                     highs_15m=tail_15m[:, 2],
                     lows_15m=tail_15m[:, 3],
                     closes_15m=tail_15m[:, 4],
@@ -950,15 +961,15 @@ class StrategistService:
                     sniper_cfg=getattr(self.config, 'sniper_v13', None),
                 )
                 if c4:
-                    # S4's candidate-emit path crashed (NameError) on every fire until this fix, so it has
-                    # never produced a live signal. Keep it shadow-only until validated.
-                    if bool(getattr(getattr(self.config, "sniper_v13", None), "ab_s4_enabled", False)):
-                        candidates.append(c4)
-                    else:
-                        logger.info(
-                            f"[S4-SHADOW-CANDIDATE] {c4.sig_id} {c4.dir} conf_raw={c4.conf_raw:.2f} "
-                            f"entry~{c4.entry_lo:.4f} sl={c4.sl:.4f} (not published; ab_s4_enabled=false)"
-                        )
+                    # Owner constraint: S4 stays shadow-only. ab_s4_enabled is left unchanged in YAML,
+                    # but a true flag must not publish a live candidate, veto FIRE, or Telegram card.
+                    logger.info(
+                        f"[S4-SHADOW-CANDIDATE] {c4.sig_id} {c4.dir} conf_raw={c4.conf_raw:.2f} "
+                        f"entry~{c4.entry_lo:.4f} sl={c4.sl:.4f} reason={c4.reason} "
+                        f"(not published; shadow-only enforced in code; "
+                        f"ab_s4_enabled={bool(getattr(getattr(self.config, 'sniper_v13', None), 'ab_s4_enabled', False))})"
+                    )
+                    self.kill_funnel.record(c4.strat, "S4_SHADOW_ONLY")
 
             # S3: Coil Release on 15m close aligned with 1H/4H context
             if has_valid_4h_regime and len(tail_15m) >= 30:
@@ -1655,13 +1666,14 @@ async def main() -> None:
                 lag = max(0, int((time.time() - cur_event_ts) * 1000))
                 last_bar = int(cur_event_ts * 1000)
 
+                hb_status = status_from_lag(lag, 120_000)
                 hb_p4 = Heartbeat(
                     proc="P4:strategist",
                     ts=now_ms,
                     rss_kb=rss,
                     lag_ms=lag,
                     last_bar_ts=last_bar,
-                    status="OK",
+                    status=hb_status,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_p4), timeout=3.0)
 
@@ -1671,7 +1683,7 @@ async def main() -> None:
                     rss_kb=rss,
                     lag_ms=lag,
                     last_bar_ts=last_bar,
-                    status="OK",
+                    status=hb_status,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy), timeout=3.0)
 

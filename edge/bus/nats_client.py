@@ -383,6 +383,10 @@ class AsyncNatsBus:
                                         logger.debug(f"[NATS] Msg already acked or non-JS: {ack_err}")
                                     except Exception as err:
                                         logger.debug(f"[NATS] JetStream ack failed on {getattr(msg, 'subject', subject)}: {err}")
+                                logger.warning(
+                                    "[NATS] Dropped duplicate JetStream/core payload on %s within 0.5s",
+                                    getattr(msg, "subject", subject),
+                                )
                                 return
                         recent_payloads.append((data_bytes, now_m))
                         await _msg_handler(msg)
@@ -395,8 +399,10 @@ class AsyncNatsBus:
                     self._extra_subs.append(core_sub)
                     return js_sub
                 except Exception as e:
-                    logger.warning(
-                        f"[NATS] JetStream subscribe with deliver_policy failed on {subject}: {e}. Falling back to core subscribe."
+                    logger.critical(
+                        "[NATS] JetStream subscribe failed on %s: %s. Falling back to core subscribe; durability is degraded.",
+                        subject,
+                        e,
                     )
 
             if queue:

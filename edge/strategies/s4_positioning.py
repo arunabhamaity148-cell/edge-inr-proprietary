@@ -292,6 +292,11 @@ class PositioningFadeScanner:
         if not passed:
             return None
 
+        # 4h OI is recorded for shadow review. No documented numeric 4h threshold exists,
+        # so this value does not gate emission. Live 15m/45m OI checks above remain the gate.
+        if not math.isfinite(float(delta_oi_4h_pct)):
+            delta_oi_4h_pct = 0.0
+
         # Consume Schmitt trigger episode only when trade fires
         _z_oi_real = float(micro_snapshot.doi_z) if (micro_snapshot is not None and micro_snapshot.oi_valid) else 0.0
         _cts_l, _cts_s = compute_cts(z_oi_1h=_z_oi_real, z_fund=float(funding_z), z_basis=0.0, ret_1h_atr=0.0)
@@ -326,10 +331,11 @@ class PositioningFadeScanner:
             max_hold_h=cls.MAX_HOLD_H,
             reason=(
                 f"S4 Schmitt fade {direction}: fz={funding_z:+.2f}, A_t={eff_at:.2f}, "
-                f"dr={eff_dr:+.2f}, ER_16={eff_er16:.2f}"
+                f"dr={eff_dr:+.2f}, ER_16={eff_er16:.2f}, doi_4h={float(delta_oi_4h_pct):+.4f}, "
+                f"sweep_failure={bool(sweep_failure)}"
             ),
             inval=[f"15m close beyond {sl:.4f}"],
-            feature_vector=[funding_z, eff_at, eff_dr, eff_z_div, eff_doi_15m, eff_er16, atr15],
+            feature_vector=[funding_z, eff_at, eff_dr, eff_z_div, eff_doi_15m, eff_er16, atr15, float(delta_oi_4h_pct)],
             tier=tier,
             is_futures=True,
             atr_15=float(atr15),

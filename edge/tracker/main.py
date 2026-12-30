@@ -93,6 +93,10 @@ class TrackerService:
             decision = decode(raw_bytes, VetoDecision)
             if not decision.passed or decision.action not in PASSING_VETO_ACTIONS:
                 return
+            cand_guard = decision.candidate
+            if cand_guard is not None and str(getattr(cand_guard, "strat", "")).upper().startswith("S4"):
+                logger.info(f"[TRACKER] S4 decision #{decision.sig_id} ignored: S4 is shadow-only.")
+                return
 
             if decision.sig_id in self._processed_sig_set:
                 logger.debug(f"[TRACKER] Duplicate veto decision #{decision.sig_id} skipped.")

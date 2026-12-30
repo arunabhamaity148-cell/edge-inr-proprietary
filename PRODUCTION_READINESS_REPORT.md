@@ -4,6 +4,8 @@
 
 **NOT READY for live-capital reliance.**
 
+Owner-reported post-deploy `/status`: VPS-A 194/1000 MB, VPS-B 479/1000 MB, 9/9 heartbeats, NATS 1.0 ms. That is a health snapshot, not proof of strategy edge.
+
 SIGNAL_ONLY paper observation may continue only if the operator independently checks CoinDCX price, quantity step, and skip conditions on every card.
 
 ## Gates

@@ -30,9 +30,27 @@ Edge: **NOT VERIFIED**.
 
 ## S4 — Positioning Fade
 
-Uses funding z, Schmitt re-arm, sweep/stall confirmation, and 15m OI deltas. Parameters `delta_oi_4h_pct` and `sweep_failure` are unused. Strategist passes `delta_oi_4h_pct=0.0`. Docs say 4h OI delta. Implementation does not.
+Documented intent: crowded funding plus soaring 4h open interest, then a failed breakout fade.
 
-Edge: **NOT VERIFIED**. Keep shadow accounting on. Do not treat the 29 Dec enable commit as proof.
+What the code actually uses:
+- `funding_z`, Schmitt re-arm, internal `detect_sweep_reclaim` or extreme-funding stall
+- 15m/45m OI deltas and absorption from the microstructure snapshot
+- `delta_oi_4h_pct` was accepted and ignored. Strategist hardcoded `0.0` even though it already stores OI history and computes a 4h delta later in candidate scoring.
+- `sweep_failure` was accepted and ignored. Sweep confirmation is computed from the bars, not from this flag.
+- `regime` and `regime_1h` are also unused by `evaluate`.
+
+Signal-quality effect: changing `delta_oi_4h_pct` or `sweep_failure` did not change whether S4 emitted. A setup could pass without the documented 4h OI input. No numeric 4h threshold is documented, so this pass records the real 4h delta on the shadow candidate and does not invent a new hard gate.
+
+Live emit path before this change, with `ab_s4_enabled: true`:
+1. Strategist appended the S4 candidate.
+2. `_process_and_publish_candidate` published `edge.signal.candidate` and `v2.signal`.
+3. Veto could return `FIRE_T1`.
+4. Tracker registered PENDING.
+5. Telegram broadcast `FIRE_T1`. `FIRE_T2` would still be suppressed by `send_t2_to_telegram: false`.
+
+The YAML comment says keep shadow-only, but the flag being true enabled live publication. Shadow-only is now enforced in strategist, Telegram, and tracker without changing the flag.
+
+Edge: **NOT VERIFIED**.
 
 ## S5 — VWAP Fade
 

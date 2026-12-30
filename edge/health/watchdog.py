@@ -232,6 +232,13 @@ class Watchdog:
             self._bg_tasks.add(t_feed)
             t_feed.add_done_callback(self._on_bg_task_done)
 
+        if str(getattr(beat, "status", "OK") or "OK").upper() == "DEGRADED":
+            logger.warning(
+                "[WATCHDOG_DEGRADED] %s status=DEGRADED lag_ms=%s",
+                beat.proc,
+                getattr(beat, "lag_ms", 0),
+            )
+
         if beat.rss_kb > self.MEMORY_CRITICAL_KB and not self._kill_active:
             logger.critical(
                 f"[WATCHDOG_OOM] Process {beat.proc} RSS ({beat.rss_kb} KB) "

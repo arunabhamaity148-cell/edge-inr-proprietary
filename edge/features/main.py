@@ -27,6 +27,7 @@ from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Bar, FeatureEvent, Heartbeat, decode
 from edge.bus.subjects import SUBJECT_HEALTH_BEAT, SUBJECT_V2_FEATURE_PREFIX
 from edge.common.instruments import InstrumentRegistry
+from edge.common.health_status import status_from_lag
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.config import load_config
 from edge.features.indicators import atr, ema, rsi, rvol
@@ -315,13 +316,14 @@ async def main() -> None:
                 lag = max(0, int((time.time() - svc._last_event_ts) * 1000))
                 last_bar = int(svc._last_event_ts * 1000)
 
+                hb_status = status_from_lag(lag, 120_000)
                 hb_p3 = Heartbeat(
                     proc="P3:features",
                     ts=now_ms,
                     rss_kb=rss,
                     lag_ms=lag,
                     last_bar_ts=last_bar,
-                    status="OK",
+                    status=hb_status,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_p3), timeout=3.0)
 
@@ -331,7 +333,7 @@ async def main() -> None:
                     rss_kb=rss,
                     lag_ms=lag,
                     last_bar_ts=last_bar,
-                    status="OK",
+                    status=hb_status,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_legacy), timeout=3.0)
 

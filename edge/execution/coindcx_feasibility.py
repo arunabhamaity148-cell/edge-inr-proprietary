@@ -232,4 +232,9 @@ def format_feasibility_block(feas: CoinDCXFeasibility) -> str:
         f"• Slippage: <code>{slip}</code>\n"
         f"• Net TP1 R:R: <code>{rr}</code>\n"
         f"• Skip if: <code>{skip}</code>\n"
+        + (
+            "• <b>SKIP THIS TRADE:</b> CoinDCX execution is not verified.\n"
+            if feas.skip_reasons
+            else "• CoinDCX checks passed on the data available to this card.\n"
+        )
     )

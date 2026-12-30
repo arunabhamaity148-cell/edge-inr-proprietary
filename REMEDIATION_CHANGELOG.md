@@ -22,6 +22,16 @@
 - Added `tests/test_audit_stage1_regressions.py`.
 - Result: 390 passed under warnings-as-errors.
 
+## Follow-up after live deploy
+
+- S4 remains shadow-only in code even though `ab_s4_enabled` stays true.
+- Strategist now passes the computed 4h OI delta into S4 and records it on the shadow candidate.
+- Telegram and tracker refuse S4 live handling.
+- Features/strategist heartbeats can report DEGRADED.
+- Binance feed staleness is measurable.
+- CoinDCX cards print SKIP THIS TRADE when feasibility checks fail or price is unverified.
+- Tests after this follow-up: 398 passed.
+
 ## Not done
 
 - No strategy was disabled or re-optimized.

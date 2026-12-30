@@ -50,7 +50,7 @@ Registry mismatches before the fix: ADA step 0.1 vs 1.0, UNI 0.1 vs 1.0, AAVE 0.
 - snapshot fees and quantity constraints
 - skip reasons, including `COINDCX_PRICE_UNVERIFIED`
 
-If CoinDCX price is missing, the card says so. It does not substitute a fabricated CoinDCX quote.
+If CoinDCX price is missing, the card says so and prints `SKIP THIS TRADE`. It does not substitute a fabricated CoinDCX quote.
 
 ## Operator rule
 

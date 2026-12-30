@@ -12,9 +12,9 @@
 
 ## Confirmed and still open
 
-- Service mains still emit heartbeats while their internal loops can be partially degraded. Features/strategist/veto/tg/tracker heartbeats still default to `OK`.
-- `BinanceFeed.is_stale` always returns `False`. Depth staleness is tracked separately; global kline staleness is not.
-- JetStream subscribe can fall back to core NATS after a warning.
+- Features and strategist heartbeats now report `DEGRADED` when event lag exceeds 120s. Veto, Telegram, tracker, and news still report `OK` because quiet periods are normal for those services.
+- `BinanceFeed.is_stale` now uses the last processed market-event time.
+- JetStream subscribe failure still falls back to core, because an existing regression requires that dual bind, but the failure is now logged at CRITICAL.
 - Telegram send retries exist, but a final delivery failure path must still be checked against production logs. Live Telegram delivery: **NOT VERIFIED**.
 - Tracker restore depends on SQLite. Restart recovery was unit-tested in existing tests, not on the live DB.
 - CoinDCX price missing from a card is now labeled unverified. Before this change, cards did not make that limitation explicit.
