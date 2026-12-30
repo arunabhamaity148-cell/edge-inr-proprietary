@@ -11,7 +11,7 @@ The README claim that `LiveExecutionEngine.execute_order` raises `NotImplemented
 
 ### Secrets handling
 - `.env` and `*.env` are gitignored.
-- `.env.example` contains placeholders only.
+- `deploy/.env.example` contains placeholders only. The unused root duplicate `.env.example` was removed in the documentation cleanup.
 - Telegram token is loaded from environment in `edge/config.py`.
 - Production `.env` and databases were not present in this workspace and were not modified.
 

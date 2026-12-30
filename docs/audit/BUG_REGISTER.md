@@ -34,7 +34,7 @@ Severity: P0 data/signal/security/risk; P1 loss/wrong calc/broken state; P2 reli
 | B-022 | P1 | `MCPCCXTClient` hardcoded cache prices | `ccxt_client.py` | Mock fallback is off by default and returns stale zeros; tracker skips non-positive prices. Residual risk if mock flag is enabled. |
 | B-023 | P2 | NATS unauthenticated | `deploy/nats.conf` | Loopback + SSH tunnel reduces exposure; auth still recommended. |
 | B-024 | P2 | Remaining bare excepts | grep of `edge/` | Not all are silent; several log. Left unless a wrong signal path was proven. |
-| B-025 | P3 | Docs claim `LiveExecutionEngine` | README/BLUEPRINT | Doc fix deferred to avoid mixing operational docs rewrite with code fixes. |
+| B-025 | P3 | Docs claim `LiveExecutionEngine` | README/BLUEPRINT | Fixed in the documentation cleanup: README and BLUEPRINT now state that the class is absent and that no order-placement call exists. |
 | B-026 | P1 | S4 unused `delta_oi_4h_pct` / `sweep_failure`; live publish when flag true | `s4_positioning.py`, `strategist/main.py` | Fixed in follow-up: real 4h delta is passed and logged; S4 publication, Telegram, and tracker registration are blocked in code. Flag left true. |
 | B-027 | P1 | Strategy edge unproven | no trade sample, no candle archive | Cannot disable solely from code reading; see quant report. |
 

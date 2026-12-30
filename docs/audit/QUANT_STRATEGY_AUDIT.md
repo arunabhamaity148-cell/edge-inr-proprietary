@@ -12,7 +12,7 @@ No historical trade blotter and no candle archive are in this repository. Win ra
 
 ## S1 — 1H Basis
 
-Code fits a recursive OU model on Binance basis, requires `|z|>=2.40`, half-life bounds, and capture vs 1.6× round-trip cost. Docs describe CoinDCX-versus-Binance dislocation. Those are different hypotheses. CoinDCX basis is not the live S1 input in the inspected emit path.
+Code fits a recursive OU model on log-basis, requires `|z|>=2.40`, half-life bounds, and capture vs 1.6× round-trip cost. Recheck of `edge/strategist/main.py` shows the live emit path passes CoinDCX mid and Binance mid into `BasisSnapScanner`. S1 is skipped when the CoinDCX price is missing or older than 30 seconds. The earlier sentence that CoinDCX basis was not the live S1 input was wrong.
 
 Edge: **NOT VERIFIED**. Do not increase S1 size.
 

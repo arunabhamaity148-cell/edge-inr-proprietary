@@ -7,6 +7,8 @@ Production VPS access: **NOT VERIFIED** (no SSH to the live Oracle nodes)
 
 This audit inspected the repository as it exists on `main` at `ad0b89a`, then applied Stage-1 fixes on the branch above. Documentation was treated as a claim, not as evidence.
 
+This report now lives in `docs/audit/`. Operational docs in `README.md` and `docs/` were later rewritten to match the code. Historical findings below describe the docs as they stood during the audit.
+
 ## Follow-up S4 finding
 
 With `ab_s4_enabled: true`, S4 candidates could reach Telegram as `FIRE_T1` signals. The YAML comment said shadow-only, but the strategist published whenever the flag was true. Shadow-only is now enforced in code. The flag was not changed.
@@ -50,7 +52,7 @@ Confirmed mismatches:
 - Docs say tracker `MemoryMax` 160M. `deploy/edge-tracker.service` sets 320M.
 - Docs say hurdle floors BTC/XAU 65 bps. `config/edge.yaml` has BTC 60 and XAU 25.
 - Docs say `min_combined_multiplier` 0.25. Config and code use 0.35.
-- Docs describe S1 as CoinDCX vs Binance basis. S1 code fits Binance 1m log-basis via an OU model.
+- Docs describe S1 as CoinDCX vs Binance basis. Recheck: strategist passes both CoinDCX mid and Binance mid into the OU log-basis scanner.
 - Docs describe S6 as London/NY DST opening range. Code uses fixed UTC sessions ASIA 00:00, LONDON 07:00, NY 13:30.
 - `config.py` CoinDCX default pairs are INR spot symbols; YAML now lists 15 USDT futures pairs.
 - `pyproject.toml` previously pinned numpy `<2`; `requirements.txt` pins numpy `>=2`. Aligned to `>=2,<3`.
