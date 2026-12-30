@@ -205,6 +205,32 @@ CREATE TABLE IF NOT EXISTS signal_execution_audit (
 """
 
 
+_KILLSWITCH_OFF = {"0", "false", "False", "OFF", "off", "normal", "NORMAL"}
+
+
+async def stale_halt_superseded(db_path: str | Path, kill_ts_ms: int) -> bool:
+    """True when SQLite already cleared killswitch at or after this halt timestamp.
+
+    Fail closed: unreadable DB, missing row, or a newer halt returns False so the halt still applies.
+    """
+    if kill_ts_ms <= 0:
+        return False
+    path = Path(db_path)
+    if not path.exists():
+        return False
+    try:
+        async with get_db_connection(path) as conn:
+            async with conn.execute("SELECT v, updated_at FROM config WHERE k = 'killswitch';") as cur:
+                row = await cur.fetchone()
+    except Exception:
+        return False
+    if row is None:
+        return False
+    value = str(row[0]).strip()
+    updated_at = int(row[1] or 0)
+    return value in _KILLSWITCH_OFF and updated_at >= int(kill_ts_ms)
+
+
 @asynccontextmanager
 async def get_db_connection(db_path: str | Path) -> AsyncIterator[aiosqlite.Connection]:
     """Centralized async SQLite connection factory (R20, P1-40).
@@ -438,6 +464,16 @@ class Database:
             async with db.execute(sql, (key,)) as cursor:
                 row = await cursor.fetchone()
                 return str(row[0]) if row else default
+
+    async def get_config_row(self, key: str) -> tuple[str, int] | None:
+        """Return (value, updated_at) for a config key, or None if absent."""
+        sql = "SELECT v, updated_at FROM config WHERE k = ?;"
+        async with self.connect() as db:
+            async with db.execute(sql, (key,)) as cursor:
+                row = await cursor.fetchone()
+                if row is None:
+                    return None
+                return str(row[0]), int(row[1] or 0)
 
     async def set_config(self, key: str, value: str) -> None:
         """Set key-value in config table."""

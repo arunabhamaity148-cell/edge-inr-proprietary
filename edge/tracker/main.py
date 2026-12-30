@@ -369,6 +369,12 @@ class TrackerService:
             action = str(getattr(kill, "action", "") or "").strip().upper()
             is_halt = bool(kill.state) or action in ("HALT", "KILL", "PAUSE")
             if is_halt:
+                from edge.store.db import stale_halt_superseded
+
+                db_path = getattr(self.db, "db_path", "/var/lib/edge/edge.db")
+                if await stale_halt_superseded(db_path, int(getattr(kill, "ts", 0) or 0)):
+                    logger.warning("[TRACKER] Ignoring stale killswitch halt ts=%s; SQLite killswitch is already clear.", getattr(kill, "ts", 0))
+                    return
                 self.paused = True
                 logger.warning(f"[TRACKER] 🛑 Killswitch triggered ({kill.reason}). Halting active trade additions.")
             else:

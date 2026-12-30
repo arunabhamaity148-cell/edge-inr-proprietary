@@ -660,6 +660,12 @@ class VetoService:
             action = getattr(kill, "action", "").upper()
             is_halt = kill.state or (action in ("HALT", "KILL", "PAUSE"))
             if is_halt:
+                from edge.store.db import stale_halt_superseded
+
+                _dbp = getattr(self.ledger, "db_path", "/var/lib/edge/edge.db")
+                if await stale_halt_superseded(_dbp, int(getattr(kill, "ts", 0) or 0)):
+                    logger.warning("[VETO] Ignoring stale killswitch halt ts=%s; SQLite killswitch is already clear.", getattr(kill, "ts", 0))
+                    return
                 self._kill_switch_active = True
                 self.paused = True
                 logger.critical(f"[VETO] 🛑 Emergency killswitch activated: {kill.reason}")
