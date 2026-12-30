@@ -87,6 +87,6 @@ def test_new_docs_exist_and_old_docs_are_gone() -> None:
     assert "UNVERIFIED_LIVE" in tax
     assert "CA" in tax
     deploy = (ROOT / "docs/RUNBOOK_DEPLOY.md").read_text(encoding="utf-8")
-    assert "sudo git tag -f pre-pr10" in deploy
+    assert "sudo git tag -f pre-pr11" in deploy
     assert "systemctl show -p User" in deploy
     assert "cp " not in deploy
