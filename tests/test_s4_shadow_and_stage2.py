@@ -1,114 +1,46 @@
-"""S4 disabled-in-code enforcement and Stage-2 reliability regressions."""
+"""S4 purge plus Stage-2 reliability regressions."""
 
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock
 
-import numpy as np
 import pytest
 
 from edge.bus.schemas import Candidate, SubScores, VetoDecision
 from edge.common.health_status import status_from_lag
-from edge.config import EdgeConfig, SniperV13Config, TelegramConfig
+from edge.config import EdgeConfig, TelegramConfig
 from edge.execution.coindcx_feasibility import evaluate_coindcx_feasibility, format_feasibility_block
 from edge.ingest.binance import BinanceFeed
-from edge.strategies.s4_positioning import PositioningFadeScanner
 from edge.tg.bot import TelegramBridge
 from edge.tracker.main import TrackerService
 from edge.tracker.tracker import TradeTracker
 
-
-def _s4_fixture() -> dict:
-    highs = np.full(30, 93800.0)
-    lows = np.full(30, 93000.0)
-    opens = np.full(30, 93350.0)
-    closes = np.full(30, 93400.0)
-    vols = np.full(30, 100.0)
-    lows[12] = 92400.0
-    opens[-1] = 92500.0
-    closes[-1] = 92600.0
-    highs[-1] = 92700.0
-    lows[-1] = 91700.0
-    return dict(
-        pair="B-BTC_USDT",
-        current_px=92600.0,
-        funding_z=-2.5,
-        highs_15m=highs,
-        lows_15m=lows,
-        opens_15m=opens,
-        closes_15m=closes,
-        volumes_15m=vols,
-        absorption_ratio=2.40,
-        dr=-0.02,
-        z_cvd_div=-1.80,
-        doi_15m=-0.0030,
-        doi_45m=-0.0040,
-        oi_valid=True,
-        er_16=0.20,
-        ts_ms=1_752_552_000_000,
-    )
-
-
-def test_s4_unused_4h_oi_is_recorded_but_does_not_gate() -> None:
-    base = _s4_fixture()
-    a = PositioningFadeScanner.evaluate(**base, delta_oi_4h_pct=-0.03, sweep_failure=True, schmitt_registry={})
-    b = PositioningFadeScanner.evaluate(**base, delta_oi_4h_pct=0.25, sweep_failure=False, schmitt_registry={})
-    assert a is not None and b is not None
-    assert a.dir == b.dir == "LONG"
-    assert "doi_4h=-0.0300" in a.reason
-    assert "doi_4h=+0.2500" in b.reason
-    assert a.feature_vector[-1] == pytest.approx(-0.03)
-    assert b.feature_vector[-1] == pytest.approx(0.25)
-
-
-def test_s4_still_requires_internal_sweep_or_stall() -> None:
-    highs = np.full(30, 93800.0)
-    lows = np.full(30, 93000.0)
-    opens = np.full(30, 93350.0)
-    closes = np.full(30, 93400.0)
-    cand = PositioningFadeScanner.evaluate(
-        pair="B-BTC_USDT",
-        current_px=93400.0,
-        funding_z=-2.0,
-        delta_oi_4h_pct=0.20,
-        sweep_failure=True,
-        highs_15m=highs,
-        lows_15m=lows,
-        opens_15m=opens,
-        closes_15m=closes,
-        absorption_ratio=2.40,
-        dr=-0.02,
-        doi_15m=-0.0030,
-        oi_valid=True,
-        er_16=0.20,
-        ts_ms=1_752_552_000_000,
-        schmitt_registry={},
-    )
-    assert cand is None
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _s4_decision() -> VetoDecision:
     cand = Candidate(
         sig_id="S4-LONG-BTC-1",
         ts=int(time.time() * 1000),
-        venue="binance",
-        pair="BTC_USDT",
+        venue="coindcx",
+        pair="BTC/USDT:USDT",
         dir="LONG",
         strat="S4-POSN",
-        ver="2.0",
+        ver="1.0",
         entry_lo=100.0,
-        entry_hi=100.1,
-        sl=98.0,
-        tp=[103.0, 105.0],
-        tp_pct=[0.5, 0.5],
+        entry_hi=100.2,
+        sl=98.5,
+        tp=[102.0, 104.0, 0.0],
+        tp_pct=[0.5, 0.5, 0.0],
         risk_pct=0.005,
-        notional_inr=1000.0,
-        conf_raw=0.9,
-        sub_scores=SubScores(0.92, 0.88, 0.86, 0.90, 0.95),
-        ttl_s=600,
-        max_hold_h=24,
-        reason="disabled",
+        notional_inr=5000.0,
+        conf_raw=0.90,
+        sub_scores=SubScores(setup=0.90, align=0.88, regime=0.86, rail=0.88, news=0.95),
+        ttl_s=900,
+        max_hold_h=4.0,
+        reason="legacy s4 payload",
         is_futures=True,
     )
     return VetoDecision(
@@ -127,12 +59,16 @@ def _s4_decision() -> VetoDecision:
     )
 
 
+def test_s4_scanner_module_is_removed() -> None:
+    assert not (ROOT / "edge/strategies/s4_positioning.py").exists()
+    text = (ROOT / "edge/strategist/main.py").read_text(encoding="utf-8")
+    assert "PositioningFadeScanner" not in text
+    assert "s4_positioning" not in text
+
+
 @pytest.mark.asyncio
-async def test_telegram_refuses_s4_even_when_flag_enabled() -> None:
-    cfg = EdgeConfig(
-        telegram=TelegramConfig(enabled=False),
-        sniper_v13=SniperV13Config(ab_s4_enabled=True),
-    )
+async def test_telegram_refuses_s4_payload() -> None:
+    cfg = EdgeConfig(telegram=TelegramConfig(enabled=False))
     bridge = TelegramBridge(cfg)
     bridge._send_with_retry = AsyncMock(return_value=True)
     sent = await bridge.broadcast_signal(_s4_decision())
@@ -155,7 +91,7 @@ async def test_tracker_does_not_register_s4(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_strategist_does_not_publish_s4_when_flag_true(monkeypatch) -> None:
+async def test_strategist_does_not_publish_s4(monkeypatch) -> None:
     from types import SimpleNamespace
 
     from edge.bus.schemas import Bar, FeatureEvent
@@ -163,7 +99,6 @@ async def test_strategist_does_not_publish_s4_when_flag_true(monkeypatch) -> Non
     from edge.strategist.main import StrategistService
 
     cfg = load_config("config/edge.yaml")
-    assert cfg.sniper_v13.ab_s4_enabled is True
     bus = SimpleNamespace(publish=AsyncMock())
     svc = StrategistService(config=cfg, bus=bus)
     svc.paused = False
@@ -221,7 +156,6 @@ async def test_strategist_does_not_publish_s4_when_flag_true(monkeypatch) -> Non
     await svc._evaluate_scanners(last, "doge_usdt")
     published = [call.args[0].strat for call in svc._process_and_publish_candidate.await_args_list]
     assert "S4-POSN" not in published
-    assert not any(strat == "S4-POSN" for (_day, strat, _stage) in svc.kill_funnel.snapshot())
 
 
 def test_binance_feed_reports_stale_after_timeout() -> None:

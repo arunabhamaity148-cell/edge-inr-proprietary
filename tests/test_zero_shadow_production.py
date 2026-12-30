@@ -44,7 +44,7 @@ def test_strategist_does_not_import_s4_scanner() -> None:
             imported.update(alias.name for alias in node.names)
     assert "edge.strategies.s4_positioning" not in imported
     assert "PositioningFadeScanner" not in imported
-    assert "S4 is disabled in code" in (ROOT / "edge/strategist/main.py").read_text(encoding="utf-8")
+    assert not (ROOT / "edge/strategies/s4_positioning.py").exists()
 
 
 def test_cache_size_matches_yaml_and_pragma(tmp_path) -> None:

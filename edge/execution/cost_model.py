@@ -4,6 +4,10 @@ Calculates Futures fees, funding carry drag, square-root market impact,
 and enforces the strict institutional EV_net hurdle from Section 2.6 of
 RESEARCH_AND_OPTIMIZATION_REPORT.md:
   EV_net = p * E[win_bps] - (1-p) * E[loss_bps] - [2*fee + slippage + carry] >= h_min
+
+Futures EV does not subtract spot TDS or VDA tax. Those stay in Kelly sizing and are
+tagged UNVERIFIED_LIVE until a CA confirms CoinDCX / Delta India treatment.
+GST 18% on fees is also UNVERIFIED_LIVE and is not added as a live quote.
 """
 
 from __future__ import annotations
@@ -385,10 +389,10 @@ class CostModeler:
     def __init__(
         self,
         default_taker_fee_pct: float = 0.0020,  # Spot 0.20% per leg
-        futures_taker_fee_bps: float = 5.0,  # Futures 0.05% = 5 bps per leg
-        futures_maker_fee_bps: float = 2.0,  # Futures 0.02% = 2 bps per leg
-        tds_rate_pct: float = 0.010,  # 1.0% TDS (spot)
-        vda_tax_rate_pct: float = 0.312,  # 30% flat tax + 4% cess
+        futures_taker_fee_bps: float = 5.0,  # UNVERIFIED_LIVE repo assumption; CoinDCX live taker observed ~5.9 bps
+        futures_maker_fee_bps: float = 2.0,  # UNVERIFIED_LIVE repo assumption; do not treat as a live quote
+        tds_rate_pct: float = 0.010,  # UNVERIFIED_LIVE: 1% TDS applicability to CoinDCX/Delta futures is disputed
+        vda_tax_rate_pct: float = 0.312,  # UNVERIFIED_LIVE: 30% VDA + cess; kept out of futures EV, used in Kelly only
         min_expected_move_pct: float = 0.015,  # 1.5% minimum expected move (150 bps spot hurdle)
         impact_coefficient: float = 0.01,  # gamma for sqrt market impact
         min_ev_hurdle_bps: float = 15.0,  # Institutional Futures hurdle: h_min >= 15.0 bps

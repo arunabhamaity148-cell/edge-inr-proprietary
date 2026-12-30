@@ -737,15 +737,37 @@ class Database:
         ttl_s: int,
         asset: str = "GLOBAL",
         summary: str = "",
+        ttl_min: int | None = None,
+        vel_10m: int = 0,
+        raw: str = "",
     ) -> None:
         """Persist a news headline event for sentiment audit and retrospective calibration."""
+        resolved_ttl_min = int(ttl_min) if ttl_min is not None else max(0, int(ttl_s) // 60)
         sql = """
         INSERT OR REPLACE INTO news_events
-        (id, ts, src, domain, tier, pol, impact, action, ttl_s, asset, summary)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        (id, ts, src, domain, tier, pol, impact, action, ttl_min, ttl_s, asset, summary, vel_10m, raw)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         async with self.connect() as db:
-            await db.execute(sql, (event_id, ts, src, domain, tier, pol, impact, action, ttl_s, asset, summary))
+            await db.execute(
+                sql,
+                (
+                    event_id,
+                    ts,
+                    src,
+                    domain,
+                    tier,
+                    pol,
+                    impact,
+                    action,
+                    resolved_ttl_min,
+                    ttl_s,
+                    asset,
+                    summary,
+                    int(vel_10m),
+                    raw or summary,
+                ),
+            )
             await db.commit()
 
     async def is_signal_broadcast_sent(self, sig_id: str) -> bool:

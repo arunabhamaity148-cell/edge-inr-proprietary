@@ -21,7 +21,6 @@ from edge.features.sniper_edges import MicrostructureSnapshot
 from edge.health.watchdog import Watchdog
 from edge.store.db import Database
 from edge.strategies.s2_sweep import SweepFailScanner
-from edge.strategies.s4_positioning import PositioningFadeScanner
 from edge.strategies.s5_vwap import S5VWAPScanner
 from edge.strategies.s6_orb import S6ORBScanner
 from edge.strategist.main import StrategistService
@@ -112,27 +111,6 @@ def test_s5_vwap_directional_reclaim_and_rr_relaxation():
         pair="BTCUSDT",
         bar=_make_bar(day_ms + 19 * 900_000, 102.7, 102.95, 102.3, 102.5, volume=80.0),
         atr_15=1.0, absorption_ratio=0.50, dr=-0.25, er_16=0.20,
-    )
-    assert cand is not None and cand.dir == "SHORT"
-
-
-# 3. S4-POSN relaxed funding_z >= 1.85, bar t-1 sweep, and extreme-funding price stall
-def test_s4_posn_extreme_funding_stall_confirmation():
-    h = np.full(30, 95300.0)
-    l = np.full(30, 94700.0)
-    o = np.full(30, 95000.0)
-    c = np.full(30, 95050.0)
-    v = np.full(30, 100.0)
-    # No 20-bar sweep, just tight stall candle with extreme positive funding_z=2.6 and bearish flow dr=-0.10
-    o[-1], c[-1], h[-1], l[-1] = 95050.0, 95020.0, 95150.0, 94950.0
-    reg = RegimeState("CHOP", "VOL_MED", 95000.0, 95000.0, 0.0, 0.5)
-    mid_utc = int(datetime(2026, 7, 15, 5, 0, tzinfo=UTC).timestamp() * 1000)
-
-    cand = PositioningFadeScanner.evaluate(
-        "BTCUSDT", 95020.0, 2.6,
-        highs_15m=h, lows_15m=l, opens_15m=o, closes_15m=c, volumes_15m=v,
-        regime=reg, absorption_ratio=1.50, dr=-0.10, oi_valid=False, er_16=0.10,
-        ts_ms=mid_utc, schmitt_registry={},
     )
     assert cand is not None and cand.dir == "SHORT"
 

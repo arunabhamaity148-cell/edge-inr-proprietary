@@ -64,8 +64,8 @@ risk:
   equity_inr: 500000.0 # Paper starting capital
   default_risk_pct: 0.005 # 0.50% base risk per trade (Phase 1 frequency scaling)
   max_risk_pct: 0.02 # 2% hard cap
-  tax_drag_rate: 0.312 # 30% VDA + 4% cess
-  tds_rate: 0.01 # 1% TDS
+  tax_drag_rate: 0.312 # UNVERIFIED_LIVE: 30% VDA + 4% cess; Kelly only, not futures EV
+  tds_rate: 0.01 # UNVERIFIED_LIVE: 1% TDS; applicability to futures is disputed
   daily_loss_limit_pct: 0.03 # -3% daily halt
   weekly_loss_limit_pct: 0.06 # -6% weekly halt
   monthly_loss_limit_pct: 0.10 # -10% monthly halt
@@ -113,7 +113,7 @@ risk:
   max_cost_ratio: 0.20 # B0 gate: reject if RT_cost_bps / SL_bps > 0.20
   max_adv_fraction: 0.05
   adv_20d_inr: 500000000.0 # 50 Cr INR (~$5.5M USD) 20d median institutional volume
-  default_usdt_inr: 90.0 # Live fallback USDT/INR FX rate (P1-13)
+  default_usdt_inr: 90.0 # UNVERIFIED_LIVE fallback; live USDTINR has printed near 97, do not treat 90 as current FX
   max_depth_fraction: 0.10
 
 veto:
@@ -211,8 +211,6 @@ sniper_v13:
   s3s6_tp2_atr1h_mult: 3.5           # TP2 distance must be <= this x ATR_1h (unchanged from legacy)
   ab_funding_z_unify: false          # false keeps the legacy funding z path
   ab_macro_calendar_enforce: false   # false leaves macro phase unenforced
-  ab_s4_enabled: true               # ignored: S4 is disabled in code and cannot emit
-  ab_s4_symmetric_funding_z: false   # unused while S4 is disabled in code
   max_daily_signals: 3
   symbol_cooldown_minutes: 90
   global_cooldown_minutes: 30

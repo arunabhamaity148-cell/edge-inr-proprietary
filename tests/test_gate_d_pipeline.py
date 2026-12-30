@@ -39,7 +39,6 @@ from edge.scoring.calibration import (
 from edge.strategies.s1_basis import BasisSnapScanner
 from edge.strategies.s2_sweep import SweepFailScanner
 from edge.strategies.s3_coil import CoilReleaseScanner
-from edge.strategies.s4_positioning import PositioningFadeScanner
 from edge.veto.gates import GateContext, VetoEngine
 
 # =====================================================================
@@ -276,55 +275,6 @@ def test_s3_coil_breakdown_and_compression_filter():
     assert cand_short.dir == "SHORT"
     assert cand_short.sl > cand_short.entry_hi
     assert cand_short.tp[0] < cand_short.entry_lo
-
-
-def test_s4_positioning_fade_long_sweep_reclaim():
-    """Verify S4 long-fade tests v1.1 Schmitt trigger + Sweep_d(+1) reclaim + squeeze guard."""
-    highs = np.full(30, 93800.0)
-    lows = np.full(30, 93000.0)
-    opens = np.full(30, 93350.0)
-    closes = np.full(30, 93400.0)
-    vols = np.full(30, 100.0)
-
-    # Prior 20-bar low L20 = 92400
-    lows[12] = 92400.0
-
-    # Candle [-1]: Sweep_d(+1) on bar t: low 91700 (undershoot 700 = 0.88*ATR15), close 92600 (> 92400 + 0.05*ATR15),
-    # lower_wick / range = (92500 - 91700)/1000 = 0.80 >= 0.45
-    opens[-1] = 92500.0
-    closes[-1] = 92600.0
-    highs[-1] = 92700.0
-    lows[-1] = 91700.0
-
-    regime = RegimeState("CHOP", "VOL_LOW", 93000.0, 93000.0, 0.0, 0.4)
-    mid_cycle_ms = 1_752_552_000_000  # 2025-07-15 04:00:00 UTC (outside 8h +/-30m settlement)
-
-    cand_long = PositioningFadeScanner.evaluate(
-        pair="B-BTC_USDT",
-        current_px=92600.0,
-        funding_z=-2.5,
-        delta_oi_4h_pct=-0.03,
-        highs_15m=highs,
-        lows_15m=lows,
-        opens_15m=opens,
-        closes_15m=closes,
-        volumes_15m=vols,
-        regime=regime,
-        absorption_ratio=2.40,
-        dr=-0.02,
-        z_cvd_div=-1.80,
-        doi_15m=-0.0030,
-        doi_45m=-0.0040,
-        oi_valid=True,
-        er_16=0.20,
-        ts_ms=mid_cycle_ms,
-        schmitt_registry={},
-    )
-
-    assert cand_long is not None
-    assert cand_long.strat == "S4-POSN"
-    assert cand_long.dir == "LONG"
-    assert "LONG" in cand_long.reason
 
 
 # =====================================================================

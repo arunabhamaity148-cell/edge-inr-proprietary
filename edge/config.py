@@ -253,8 +253,6 @@ class SniperV13Config:
     confluence_bonus_3plus: float = 7.0
     confluence_window_s: int = 900
     send_t2_to_telegram: bool = False
-    ab_s4_symmetric_funding_z: bool = False
-    ab_s4_enabled: bool = False
     ab_basis_eps_v2: bool = False
     ab_macro_calendar_enforce: bool = False
     ab_s3_s6_feasibility_v2: bool = False

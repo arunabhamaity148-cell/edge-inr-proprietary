@@ -169,6 +169,7 @@ class FeatureEvent(msgspec.Struct, frozen=True):
     ema_200: float
     trend_state: str  # "TREND_UP" | "TREND_DOWN" | "CHOP"
     vol_state: str  # "VOL_LOW" | "VOL_MED" | "VOL_HIGH"
+    is_ready: bool = True  # False while ATR/RSI/RVOL warmup masks are still active
     version: str = SCHEMA_VERSION
 
 

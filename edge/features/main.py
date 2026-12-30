@@ -87,9 +87,11 @@ class FeaturesService:
         closes = tail[:, 4]
         volumes = tail[:, 5]
 
+        warmup_ready = len(tail) >= 21
+
         # 1. ATR (14)
         atr_series = atr(highs, lows, closes, 14)
-        atr_val = float(atr_series[-1]) if len(atr_series) > 0 else (bar.close * 0.015)
+        atr_val = float(atr_series[-1]) if len(atr_series) > 0 else 0.0
 
         # 2. RVOL (20)
         rvol_val = float(rvol(volumes, 20))
@@ -167,6 +169,7 @@ class FeaturesService:
             ema_200=_format_indicator_precision(ema200_val, px_ref),
             trend_state=regime.trend,
             vol_state=regime.vol,
+            is_ready=warmup_ready and atr_val > 0.0,
         )
 
     async def _publish_feature_event(self, feat: FeatureEvent, norm_sym: str) -> None:
