@@ -154,9 +154,8 @@ def format_tracker_alert(event: TrackerEvent) -> str:
     dir_emoji = "🟢 LONG" if direction == "LONG" else "🔴 SHORT"
 
     header = (
-        f"💎 <b>TRADE UPDATE | Arun — The Crypto Researcher</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"<b>#{safe_sig}</b> · <code>{safe_sym}</code> ({dir_emoji})"
+        f"📌 <b>PAPER UPDATE</b> · #{safe_sig}\n"
+        f"<code>{safe_sym}</code> · {dir_emoji}"
     )
 
     curr_px_str = format_price(event.current_price)
@@ -177,10 +176,7 @@ def format_tracker_alert(event: TrackerEvent) -> str:
     if st == "TP1_HIT":
         body = (
             f"🎯 <b>TP1 HIT (+{event.r_multiple:.1f}R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
-            f"• <b>Execution:</b> Book <b>50%</b> (Order-1 / tranche 1) of position.\n"
-            f"• <b>Action:</b> Move SL of Order-2 (or full position) to Breakeven <code>{entry_px_str}</code>.\n"
-            f"• <b>Current Price:</b> <code>{curr_px_str}</code>\n"
-            f"• <b>Risk Status:</b> <code>0.00%</code> (Trade is now completely risk-free!)"
+            f"Px <code>{curr_px_str}</code> · entry <code>{entry_px_str}</code> · SL <code>{sl_str}</code>"
         )
     elif st == "TIME_STOP_ADVISORY":
         body = (
@@ -252,8 +248,8 @@ def format_tracker_alert(event: TrackerEvent) -> str:
             f"• <b>Note:</b> {html.escape(event.message)}"
         )
 
-    footer = "\n━━━━━━━━━━━━━━━━━━━━━\n✍️ <i>Arun — The Crypto Researcher</i>"
-    return f"{header}\n━━━━━━━━━━━━━━━━━━━━━\n{body}{footer}"
+    footer = "\nPaper PnL at card prices. Approx fee/slippage haircut. Not a live fill."
+    return f"{header}\n{body}{footer}"
 
 
 def format_relative_age(ts_ms: int | float, now_ms: int | float | None = None) -> str:
@@ -476,31 +472,16 @@ class TelegramBridge:
                 await message.reply("⛔ Unauthorized: Your ID is not registered in admin_chat_ids.", parse_mode=ParseMode.HTML)
                 return
             help_text = (
-                "📖 <b>EDGE/INR BOT COMMAND REFERENCE</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                "📊 <b>Read-Only & Diagnostics:</b>\n"
-                "• <code>/status</code> — View bot health, feeds, positions, and limits\n"
-                "• <code>/why</code> or <code>/diagnose</code> — Diagnose why pairs are blocked or not generating signals\n"
-                "• <code>/funnel [YYYY-MM-DD]</code> — View strategy kill-funnel rejection counts by gate\n"
-                "• <code>/positions</code> — View currently open active positions and live R-multiples\n"
-                "• <code>/pnl</code> — View realized PnL, win rate, and trade performance\n"
-                "• <code>/vetolog</code> or <code>/veto log</code> — View last 10 gate veto & soft reject audit records\n"
-                "• <code>/calib</code> — View probability calibration (ECE) bucket statistics\n"
-                "• <code>/help</code> — Show this reference guide\n\n"
-                "⚙️ <b>Trade & Risk Controls (State-Changing):</b>\n"
-                "• <code>/fill &lt;px&gt;</code> or <code>/fill &lt;id&gt; &lt;px&gt;</code> — Report trade entry fill price\n"
-                "• <code>/sl &lt;px&gt;</code> or <code>/sl &lt;id&gt; &lt;px&gt;</code> — Report stop-loss hit (closes position)\n"
-                "• <code>/tp &lt;target&gt; &lt;px&gt;</code> — Report take-profit hit (e.g. <code>/tp 1 66500</code>)\n"
-                "• <code>/close [id]</code> — Emergency close position flat at market\n"
-                "• <code>/cancel [id]</code> — Cancel pending limit signal order\n"
-                "• <code>/skip [id]</code> — Skip/cancel candidate signal\n"
-                "• <code>/confirm &lt;id&gt;</code> — Confirm manual trade execution within TTL\n"
-                "• <code>/size &lt;pct&gt;</code> — Override trade risk % of equity (e.g. <code>/size 0.5</code>)\n"
-                "• <code>/pause</code> — Freeze new signal emissions (SL/TP tracking continues)\n"
-                "• <code>/resume</code> — Re-enable signal scanner emissions and reset loss counters\n"
-                "• <code>/liquidate</code> or <code>/kill</code> — Emergency halt system-wide and prompt manual liquidation\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n"
-                "✍️ <i>Arun — The Crypto Researcher</i>"
+                "📖 <b>COMMANDS</b>\n"
+                "• <code>/status</code> — health, RAM, ticks, heartbeats\n"
+                "• <code>/positions</code> — paper-tracked signals and live R\n"
+                "• <code>/pnl</code> — paper PnL, win rate, R at card prices\n"
+                "• <code>/why</code> — latest signal/veto diagnosis\n"
+                "• <code>/pause</code> — soft halt new signals\n"
+                "• <code>/resume</code> — resume signals\n"
+                "• <code>/kill</code> — emergency halt\n"
+                "• <code>/close</code> — optional manual close override\n"
+                "Old /fill /confirm /tp /sl stay as hidden aliases. Auto-track needs no ACK."
             )
             await message.reply(help_text, parse_mode=ParseMode.HTML)
 
@@ -622,7 +603,14 @@ class TelegramBridge:
             vps_b_ram_str = f"{vps_b_ram}MB / 1000MB" if vps_b_ram > 0 else "UNKNOWN"
 
             effective_paused = self.paused or db_killswitch_on
-            veto_status = "PAUSED (Emissions Frozen)" if effective_paused else "ACTIVE (20 Hard Gates Armed)"
+            from edge.veto.gates import active_hard_gate_count
+
+            gate_n = active_hard_gate_count()
+            veto_status = (
+                "PAUSED (Emissions Frozen)"
+                if effective_paused
+                else f"ACTIVE ({gate_n} Hard Gates Armed)"
+            )
             pause_source = []
             if db_killswitch_on:
                 pause_source.append("db")
@@ -637,7 +625,7 @@ class TelegramBridge:
             )
 
             status_msg = (
-                "🖥️ <b>SYSTEM HEALTH REPORT</b>\n"
+                "🖥️ <b>STATUS</b>\n"
                 f"• VPS A (Core): RAM {html.escape(vps_a_ram_str)} | Ticks: {ticks_rate}/s\n"
                 f"• VPS B (Gate): RAM {html.escape(vps_b_ram_str)} | Heartbeats: {html.escape(hb_report)}\n"
                 f"• NATS Tunnel: {bus_state} (Latency: {nats_latency:.1f}ms)\n"
@@ -705,9 +693,15 @@ class TelegramBridge:
                     merged_positions.append(p)
 
             if not merged_positions:
-                await message.reply("No active positions found.", parse_mode=ParseMode.HTML)
+                await message.reply(
+                    "No active paper-tracked signals.\nPaper performance at card prices, not live fills.",
+                    parse_mode=ParseMode.HTML,
+                )
                 return
-            lines = [f"📊 <b>ACTIVE POSITIONS</b> ({len(merged_positions)} Open)\n"]
+            lines = [
+                f"📊 <b>PAPER POSITIONS</b> ({len(merged_positions)})\n"
+                "Signal/paper performance at card prices, not live fills.\n"
+            ]
             for pos in merged_positions:
                 sig_id = html.escape(str(pos.get("sig_id", "N/A")))
                 pair = html.escape(str(pos.get("pair") or pos.get("symbol") or "BTCINR"))
@@ -798,16 +792,14 @@ class TelegramBridge:
             total_net_pnl_inr = total_net_pnl_usd * usdt_rate
             today_pnl_inr = today_pnl_usd * usdt_rate
 
+            haircut_note = "Approx fee/slippage haircut is not a live fill cost."
             pnl_text = (
-                "📈 <b>PORTFOLIO & PnL PERFORMANCE</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n"
-                f"• <b>Total Closed Trades:</b> <code>{total_trades}</code> (Wins: <code>{wins}</code> | Losses: <code>{losses}</code>)\n"
-                f"• <b>Win Rate:</b> <code>{win_rate:.1f}%</code>\n"
-                f"• <b>Accumulated Return:</b> <code>{total_r:+.2f}R</code>\n"
-                f"• <b>Net Realized PnL:</b> <code>${total_net_pnl_usd:+,.2f} USDT</code> (approx. <code>₹{total_net_pnl_inr:+,.0f}</code>)\n"
-                f"• <b>Today's PnL:</b> <code>${today_pnl_usd:+,.2f} USDT</code> (approx. <code>₹{today_pnl_inr:+,.0f}</code>)\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n"
-                "✍️ <i>Arun — The Crypto Researcher</i>"
+                "📈 <b>PAPER PnL</b>\n"
+                "Signal/paper performance at card prices, not your real fills.\n"
+                f"Closed <code>{total_trades}</code> · W <code>{wins}</code> · L <code>{losses}</code>\n"
+                f"Win rate <code>{win_rate:.1f}%</code> · R <code>{total_r:+.2f}</code>\n"
+                f"Paper PnL <code>${total_net_pnl_usd:+,.2f}</code> · today <code>${today_pnl_usd:+,.2f}</code>\n"
+                f"{haircut_note}"
             )
             await message.reply(pnl_text, parse_mode=ParseMode.HTML)
 
@@ -2054,18 +2046,27 @@ class TelegramBridge:
 
     async def broadcast_tracker_event(self, event: TrackerEvent) -> bool:
         """Broadcast real-time trade updates (TP1, TP2, SL, Breakeven) to Telegram with retry."""
+        if hasattr(self.db, "is_tracker_alert_sent") and await self.db.is_tracker_alert_sent(event.sig_id, event.state):
+            logger.info("[TG_BRIDGE] Duplicate tracker alert suppressed #%s %s", event.sig_id, event.state)
+            return True
+
         alert_msg = format_tracker_alert(event)
 
         if not self.bot or not self.config.telegram.chat_id:
             logger.warning("[TG_BRIDGE] Bot not configured. Tracker alert logged to stdout.")
             print(alert_msg)
+            if hasattr(self.db, "mark_tracker_alert_sent"):
+                await self.db.mark_tracker_alert_sent(event.sig_id, event.state)
             return False
 
-        return await self._send_with_retry(
+        sent = await self._send_with_retry(
             chat_id=self.config.telegram.chat_id,
             text=alert_msg,
             parse_mode=ParseMode.HTML,
         )
+        if sent and hasattr(self.db, "mark_tracker_alert_sent"):
+            await self.db.mark_tracker_alert_sent(event.sig_id, event.state)
+        return sent
 
     async def stop(self) -> None:
         """Gracefully stop polling and close bot session within 3 seconds."""
@@ -2086,5 +2087,16 @@ class TelegramBridge:
     async def start_polling(self) -> None:
         """Start long-polling for human operator commands with handle_signals=False."""
         if self.bot and self.dp:
+            try:
+                from aiogram.types import BotCommand
+
+                from edge.tg.menu import SLIM_BOT_COMMANDS
+
+                await self.bot.set_my_commands(
+                    [BotCommand(command=name, description=desc) for name, desc in SLIM_BOT_COMMANDS]
+                )
+                logger.info("[TG_BRIDGE] Telegram command menu refreshed to slim set.")
+            except Exception as menu_err:
+                logger.warning("[TG_BRIDGE] setMyCommands failed: %s", menu_err)
             logger.info("[TG_BRIDGE] Starting Aiogram bot polling...")
             await self.dp.start_polling(self.bot, handle_signals=False)

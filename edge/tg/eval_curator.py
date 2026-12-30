@@ -360,41 +360,45 @@ class EvalCurator:
             )
         )
 
-        card = (
-            f"💎 <b>EDGE QUANT | Arun — The Crypto Researcher</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"{dir_emoji} · {tier_badge} | <b>{safe_pair}</b> | <code>{strat_badge}</code> | <b>{venue_str}</b> | <code>#{safe_sig_id}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📍 <b>Entry:</b> <code>${entry_lo_str}</code> – <code>${entry_hi_str}</code> (Post-Only Limit Zone · Mid: <code>${entry_mid_str}</code>)\n"
-            f"🚫 <b>Max Chase Ceiling:</b> <code>${max_chase_str}</code> (&lt;= 0.25 ATR15 · Card TTL: <code>{c.ttl_s}s</code>)\n"
-            f"🛑 <b>SL:</b> <code>${sl_str}</code> (<code>{sl_pct:+.2f}% / -1.0R</code>)\n"
-            f"{tp_block}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Position Size:</b> ${notional_usd:,.2f} USDT notional ({pos_inr_str})\n"
-            f"• <b>Risk:</b> <code>{app_risk_pct*100:.2f}%</code> equity (${risk_usd:,.2f} USDT | {risk_inr_str})\n"
-            f"• <b>Capital at Risk (max loss to SL):</b> ${risk_usd:,.2f} USDT | 📐 <b>Qty:</b> <code>{qty_str}</code> | ⚡ <b>Eff. Lev:</b> <code>{eff_lev:.1f}x</code>\n"
-            f"{coindcx_line}"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⚡ <b>Quality Score:</b> <code>{score_val}/100 (Uncalibrated EV)</code>\n"
-            f"📊 <b>Sub-scores:</b> <code>Setup: {int(subs.setup*100)}% | Align: {int(subs.align*100)}% | Regime: {int(subs.regime*100)}% | Rail: {int(subs.rail*100)}%</code>\n"
-            f"⚠️ <b>Invalidation:</b> <i>{safe_inval}</i>\n"
-            f"⏳ <b>Signal Expiry:</b> <code>{ttl_min}m (Auto-stale)</code> | 🧠 <b>Edge:</b> <i>{safe_reason}</i> | {regime_badge}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💡 <b>Action:</b> Tap [ACK / FILL] or type <code>/fill {safe_sig_id} {entry_mid_plain}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"{format_feasibility_block(evaluate_coindcx_feasibility(pair=c.pair, direction=c.dir, entry_lo=c.entry_lo, entry_hi=c.entry_hi, sl=c.sl, tp1=tp1, tp2=tp2, max_chase_px=max_chase_val, binance_ref_px=float(binance_ref_px or entry_mid), coindcx_px=coindcx_px, ttl_s=int(c.ttl_s or 0), model_slippage_bps=None))}"
-            f"✍️ <i>Arun — The Crypto Researcher</i>"
+        tp3_str = format_price(tp3) if tp3 > 0.0 else "—"
+        rr_txt = f"{tp1_r:.1f}"
+        feas = evaluate_coindcx_feasibility(
+            pair=c.pair,
+            direction=c.dir,
+            entry_lo=c.entry_lo,
+            entry_hi=c.entry_hi,
+            sl=c.sl,
+            tp1=tp1,
+            tp2=tp2,
+            max_chase_px=max_chase_val,
+            binance_ref_px=float(binance_ref_px or entry_mid),
+            coindcx_px=coindcx_px,
+            ttl_s=int(c.ttl_s or 0),
+            model_slippage_bps=None,
         )
-
-        keyboard = self.build_inline_keyboard(
-            c.sig_id,
-            entry_mid,
-            limit_zone_mode=(float(getattr(c, "max_chase_px", 0.0) or 0.0) > 0.0),
+        skip_line = (
+            "⚠️ <b>SKIP THIS TRADE</b> · CoinDCX price missing or unverified\n"
+            if feas.skip_reasons
+            else ""
+        )
+        card = (
+            f"📡 <b>SIGNAL · AUTO-TRACK</b>\n"
+            f"{dir_emoji} · <b>{safe_pair}</b> · <code>{strat_badge}</code>\n"
+            f"#{safe_sig_id}\n"
+            f"Entry <code>{html.escape(entry_lo_str)}</code>–<code>{html.escape(entry_hi_str)}</code>"
+            f" · mid <code>{html.escape(entry_mid_str)}</code>\n"
+            f"SL <code>{html.escape(sl_str)}</code> · TP1 <code>{html.escape(tp1_str)}</code>"
+            f" · TP2 <code>{html.escape(tp2_str)}</code> · TP3 <code>{html.escape(tp3_str)}</code>\n"
+            f"RR <code>{rr_txt}</code> · Conf <code>{decision.conf_final:.2f}</code>"
+            f" · {regime_badge} · TTL <code>{c.ttl_s}s</code>\n"
+            f"{skip_line}"
+            f"Paper track at card prices. Not your live fill.\n"
+            f"Manual CoinDCX / Delta India only. No auto-order."
         )
         return CuratedSignal(
             is_valid=True,
             validation_error="",
             decision=decision,
             formatted_text=card,
-            inline_keyboard=keyboard,
+            inline_keyboard=None,
         )

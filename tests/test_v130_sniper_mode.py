@@ -584,7 +584,6 @@ def test_v13_be_offset_r_time_stop_4h_and_single_tp_card() -> None:
     )
     curated = curator.curate(dec)
     assert curated.is_valid is True
-    assert "TP1 (100%)" in curated.formatted_text
-    assert "+1.2R" in curated.formatted_text
-    assert "TP2 (" not in curated.formatted_text
-    assert "Single TP1 100%" in curated.formatted_text
+    assert "TP1" in curated.formatted_text
+    assert "AUTO-TRACK" in curated.formatted_text
+    assert "Paper track at card prices" in curated.formatted_text

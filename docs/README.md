@@ -21,6 +21,8 @@ Live code চলে `/opt/edge`-এ, venv `/opt/edge/.venv`। Unit file copy �
 - অন্য `ab_*` flag `false` আছে। এই PR সেগুলোর value বদলায়নি।
 - Card আসার পর `post_close_delay_sec: 15` অপেক্ষা, তারপর SL intact কিনা দেখে।
 - CoinDCX price না পেলে card-এ `SKIP THIS TRADE`।
+- Signal card এলে tracker নিজে paper-track করে। ACK বা `/fill` লাগে না। Price card-এর entry zone ছুঁলে তবেই entered ধরা হয়, আর সেটা card price-এ। TTL শেষ হলে fill হয়নি।
+- `/pnl` আর `/positions` paper performance দেখায়, তোর real fill না।
 
 ## Docs
 

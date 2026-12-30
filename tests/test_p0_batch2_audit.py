@@ -266,12 +266,9 @@ async def test_p0_6_async_db_queries_callback_len_equity_usd_and_delay_pause(tmp
         approved_risk_pct=0.01,
     )
     curated = curator.curate(dec)
-    assert curated.inline_keyboard is not None
-    for row in curated.inline_keyboard.inline_keyboard:
-        for btn in row:
-            assert btn.callback_data is not None
-            assert len(btn.callback_data.encode("utf-8")) <= 64
-    assert "0.1x" in curated.formatted_text  # 1000 / 10000 == 0.1x (not 5555.56)
+    assert curated.inline_keyboard is None
+    assert "AUTO-TRACK" in curated.formatted_text
+    assert "ACK / FILL" not in curated.formatted_text
 
     # 2. Veto async DB risk metrics works cleanly on event loop
     ledger = VetoLedger(db_path=cfg.db.path)

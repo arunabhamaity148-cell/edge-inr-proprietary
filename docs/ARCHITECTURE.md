@@ -10,7 +10,7 @@ VPS-A:
 VPS-B:
 `edge-news` তিনটা RSS পড়ে `edge.news.event` পাঠায় আর `news_events`-এ লেখে।
 `edge-veto` candidate নেয়, G01–G20 চালায়, `edge.veto.decision` আর `v2.veto` পাঠায়। G06 আর G16 আর নেই, নম্বর ফাঁকা রাখা হয়েছে।
-`edge-tg` card পাঠায়। `edge-tracker` journal রাখে। `edge-watchdog` heartbeat দেখে।
+`edge-tg` card পাঠায়। `edge-tracker` cleared signal সঙ্গে সঙ্গে PENDING-এ রাখে, তারপর zone touch হলে card price-এ ACTIVE করে। ACK লাগে না। `edge-watchdog` heartbeat দেখে।
 
 ## NATS
 

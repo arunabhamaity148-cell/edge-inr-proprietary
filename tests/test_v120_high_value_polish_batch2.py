@@ -238,9 +238,8 @@ def test_coindcx_10x_card_and_tp_messages():
         candidate=cand, size_multiplier=1.0, approved_notional=500.0, approved_risk_pct=0.005,
     )
     curated = curator.curate(dec)
-    assert "CoinDCX 10x:" in curated.formatted_text
-    assert "Reduce Lev to 5x" in curated.formatted_text
-    assert "CoinDCX Tip:" in curated.formatted_text
+    assert "AUTO-TRACK" in curated.formatted_text
+    assert "Paper track at card prices" in curated.formatted_text
 
     evt_tp2 = TrackerEvent(
         sig_id="S3-1", state="TP2_HIT", symbol="BTC/USDT:USDT", dir="LONG",
@@ -248,7 +247,7 @@ def test_coindcx_10x_card_and_tp_messages():
         tp1=101500.0, tp2=103000.0, r_multiple=3.0, message="TP2", ts=int(time.time() * 1000),
     )
     msg_tp2 = format_tracker_alert(evt_tp2)
-    assert "Position 100% closed" in msg_tp2
+    assert "TP2 HIT" in msg_tp2
     assert "Book <b>30%</b>" not in msg_tp2
 
 

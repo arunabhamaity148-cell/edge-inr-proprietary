@@ -138,12 +138,16 @@ class TradeTracker:
         self._pending_trades: dict[str, dict[str, Any]] = {}
         self._active_trades: dict[str, dict[str, Any]] = ActiveTradesDict(self)
         self._tick_cache: dict[str, dict[str, float]] = {}
+        self._max_tracked = 16  # bounded: daily budget is 3 plus TTL overlap
 
     async def register_signal(self, sig: dict[str, Any]) -> None:
         """Register a new cleared signal in PENDING state awaiting human/bot fill acknowledgment (P0-08)."""
         sig_id = sig["sig_id"]
         if sig_id in self._pending_trades or sig_id in self._active_trades:
             logger.warning("duplicate_signal_registration_ignored", sig_id=sig_id)
+            return
+        if (len(self._pending_trades) + len(self._active_trades)) >= self._max_tracked:
+            logger.warning("tracked_set_full_signal_ignored", sig_id=sig_id, cap=self._max_tracked)
             return
 
         if hasattr(self.db, "get_signal"):
@@ -267,19 +271,86 @@ class TradeTracker:
         except Exception as exc:
             logger.error("failed_to_sync_trades_from_db", error=str(exc))
 
+    def _card_entry_price(self, trade: dict[str, Any]) -> float:
+        lo = float(trade.get("entry_lo") or 0.0)
+        hi = float(trade.get("entry_hi") or 0.0)
+        if lo > 0.0 and hi > 0.0:
+            return (lo + hi) / 2.0
+        return float(trade.get("entry_price") or 0.0)
+
+    def _zone_bounds(self, trade: dict[str, Any]) -> tuple[float, float]:
+        lo = float(trade.get("entry_lo") or 0.0)
+        hi = float(trade.get("entry_hi") or 0.0)
+        if lo <= 0.0 and hi <= 0.0:
+            mid = self._card_entry_price(trade)
+            return mid, mid
+        if lo <= 0.0:
+            lo = hi
+        if hi <= 0.0:
+            hi = lo
+        return (min(lo, hi), max(lo, hi))
+
+    async def _try_paper_enter(self, sig_id: str, pending: dict[str, Any], now_ms: int) -> bool:
+        """Enter a paper trade at the card price only after live price trades through the zone."""
+        symbol = str(pending.get("pair") or pending.get("symbol") or "")
+        venue = str(pending.get("venue") or "coindcx")
+        clean_sym = _normalize_key(symbol, venue=venue)
+        raw_sym = symbol.upper().replace("/", "").replace(":", "").replace("-", "")
+        cached = self._tick_cache.get(clean_sym) or self._tick_cache.get(raw_sym)
+        if not cached:
+            return False
+        recv_ts = cached.get("local_recv_ts", cached.get("ts", 0))
+        if (now_ms - recv_ts) >= 15000:
+            return False
+        low = float(cached.get("low_wick", cached.get("price", 0.0)) or 0.0)
+        high = float(cached.get("high_wick", cached.get("price", 0.0)) or 0.0)
+        zone_lo, zone_hi = self._zone_bounds(pending)
+        if zone_lo <= 0.0 or high < zone_lo or low > zone_hi:
+            return False
+        card_px = self._card_entry_price(pending)
+        if card_px <= 0.0:
+            return False
+        ok = await self.confirm_fill(sig_id, fill_price=card_px, fill_qty=0.0)
+        if ok:
+            logger.info("paper_trade_entered_at_card_price", sig_id=sig_id, entry_price=card_px)
+        return ok
+
     async def evaluate_active_trades(self) -> list[TrackerEvent]:
         """Poll market prices and evaluate state machine transitions for pending and active trades."""
         events: list[TrackerEvent] = []
         now_ms = int(time.time() * 1000)
 
-        # 1. Evaluate PENDING trades for TTL expiry -> STALE (P0-08)
+        # 1. Paper-track PENDING signals: enter only if price trades through the card zone within TTL.
         for sig_id, pending in list(self._pending_trades.items()):
             expiry_ts = pending.get("expiry_ts", 0)
+            entered = await self._try_paper_enter(sig_id, pending, now_ms)
+            if entered:
+                continue
             if now_ms >= expiry_ts:
                 self._pending_trades.pop(sig_id, None)
                 pending["state"] = TradeState.STALE.value
                 await self.db.update_signal_state(sig_id, state=TradeState.STALE.value)
                 logger.info("pending_trade_expired_to_stale", sig_id=sig_id, age_ms=now_ms - pending.get("ts_utc", now_ms))
+                stale_evt = TrackerEvent(
+                    sig_id=sig_id,
+                    state=TradeState.STALE.value,
+                    symbol=str(pending.get("pair") or pending.get("symbol") or ""),
+                    dir=str(pending.get("dir") or "LONG"),
+                    current_price=float(pending.get("entry_price") or 0.0),
+                    entry_price=float(pending.get("entry_price") or 0.0),
+                    current_sl=float(pending.get("sl") or 0.0),
+                    tp1=float(pending.get("tp1") or 0.0),
+                    tp2=float(pending.get("tp2") or 0.0),
+                    r_multiple=0.0,
+                    message="TTL expired before price traded through the card entry zone. Paper signal not filled.",
+                    ts=now_ms,
+                )
+                events.append(stale_evt)
+                if self.nats is not None:
+                    try:
+                        await self.nats.publish(SUBJECT_TRACKER_EVENT, stale_evt)
+                    except Exception as nats_err:
+                        logger.warning("failed_to_publish_stale_event", error=str(nats_err))
 
         # 2. Evaluate ACTIVE trades against price extrema
         for sig_id, trade in list(self._active_trades.items()):
@@ -291,6 +362,7 @@ class TradeTracker:
             current_sl = float(trade.get("current_sl", trade.get("sl", 0.0)))
             tp1 = float(trade.get("tp1", 0.0))
             tp2 = float(trade.get("tp2", 0.0))
+            tp3 = float(trade.get("tp3", 0.0) or 0.0)
             cur_state = trade.get("state", TradeState.ACTIVE.value)
 
             try:
@@ -343,6 +415,8 @@ class TradeTracker:
                         eval_px = worst_low
                     elif cur_state == TradeState.TP1_HIT.value and tp2 > 0.0 and best_high >= tp2:
                         eval_px = best_high
+                    elif cur_state == TradeState.TP2_HIT.value and tp3 > 0.0 and best_high >= tp3:
+                        eval_px = best_high
                     elif tp1 > 0.0 and best_high >= tp1:
                         eval_px = best_high
                 else:
@@ -352,6 +426,8 @@ class TradeTracker:
                     if worst_high >= current_sl:
                         eval_px = worst_high
                     elif cur_state == TradeState.TP1_HIT.value and tp2 > 0.0 and best_low <= tp2:
+                        eval_px = best_low
+                    elif cur_state == TradeState.TP2_HIT.value and tp3 > 0.0 and best_low <= tp3:
                         eval_px = best_low
                     elif tp1 > 0.0 and best_low <= tp1:
                         eval_px = best_low
@@ -380,6 +456,27 @@ class TradeTracker:
                     epsilon=epsilon,
                     be_offset_r=eff_be_offset_r,
                 )
+
+                if (
+                    not res.transitioned
+                    and cur_state == TradeState.TP2_HIT.value
+                    and tp3 > 0.0
+                    and (
+                        (direction.upper() == "LONG" and eval_px >= tp3)
+                        or (direction.upper() == "SHORT" and eval_px <= tp3)
+                    )
+                ):
+                    r_tp3 = TradeStateMachine.calculate_r_multiple(direction, entry_px, initial_sl, eval_px)
+                    res = type(res)(
+                        transitioned=True,
+                        prev_state=cur_state,
+                        new_state=TradeState.CLOSED.value,
+                        current_price=eval_px,
+                        new_sl=current_sl,
+                        r_multiple=r_tp3,
+                        alert_message=f"TP3 HIT ({r_tp3:+.2f}R). Paper trade closed at card prices.",
+                        is_terminal=True,
+                    )
 
                 if res.transitioned:
                     tp1_frac, tp2_frac, _tp3_frac, is_two_tranche = resolve_trade_tranches(trade)
@@ -592,10 +689,11 @@ class TradeTracker:
                     sym_norm = _normalize_key(tick.symbol, venue=tick.venue)
                     raw_sym = tick.symbol.upper().replace("/", "").replace(":", "").replace("-", "")
                     now_ms = int(time.time() * 1000)
+                    watched = list(self._active_trades.values()) + list(self._pending_trades.values())
                     has_active = any(
                         _normalize_key(str(t.get("pair") or t.get("symbol") or ""), venue=str(t.get("venue", "coindcx"))) == sym_norm
                         or str(t.get("pair") or t.get("symbol") or "").upper().replace("/", "").replace(":", "").replace("-", "") == raw_sym
-                        for t in self._active_trades.values()
+                        for t in watched
                     )
                     prev = self._tick_cache.get(sym_norm) or self._tick_cache.get(raw_sym)
                     if has_active and prev and "high_wick" in prev:
