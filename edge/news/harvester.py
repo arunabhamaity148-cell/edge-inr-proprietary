@@ -14,6 +14,8 @@ import math
 import re
 import time
 import xml.etree.ElementTree as ET
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from collections import defaultdict, deque
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -32,6 +34,7 @@ class NewsHarvester:
     """Polls external feeds, runs lexer, computes velocity, and emits NewsEvents."""
 
     MAX_STALENESS_TIMEOUT_S: float = 300.0  # 5 minutes without fresh headlines triggers fail-closed VETO
+    MAX_HEADLINE_AGE_S: float = 2.0 * 3600.0  # Ignore RSS items older than 2h so restarts cannot re-arm G15
 
     def __init__(
         self,
@@ -73,9 +76,20 @@ class NewsHarvester:
         domain: str,
         tier: str = "T2",
         ttl_min: int = 15,
+        published_ts_s: float | None = None,
     ) -> NewsEvent | None:
         """Process headline through lexer and velocity tracker; emit NewsEvent."""
         now = time.time()
+        event_ts_s = now
+        if published_ts_s is not None and math.isfinite(published_ts_s) and published_ts_s > 0.0:
+            age_s = now - published_ts_s
+            if age_s > self.MAX_HEADLINE_AGE_S:
+                title_hash = self._compute_hash(title)
+                if title_hash not in self._seen_hashes:
+                    self._seen_hashes.add(title_hash)
+                    self._seen_hashes_order.append(title_hash)
+                return None
+            event_ts_s = published_ts_s
         title_hash = self._compute_hash(title)
 
         if title_hash in self._seen_hashes:
@@ -95,7 +109,7 @@ class NewsHarvester:
 
         event = NewsEvent(
             id=f"NE-{title_hash}",
-            ts=int(now * 1000),
+            ts=int(event_ts_s * 1000),
             src=src,
             domain=domain,
             tier=tier,
@@ -176,33 +190,55 @@ class NewsHarvester:
             await self.close()
 
     @staticmethod
-    def _parse_feed_titles(feed_text: str) -> list[str]:
-        """Extract item/entry titles from RSS/Atom XML text using xml.etree.ElementTree with safe fallback."""
-        titles: list[str] = []
-        if not feed_text or not feed_text.strip():
-            return titles
+    def _parse_feed_timestamp(raw: str | None) -> float | None:
+        """Parse RSS pubDate / Atom updated into UTC epoch seconds."""
+        if not raw or not str(raw).strip():
+            return None
+        text = str(raw).strip()
+        try:
+            parsed = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            parsed = None
+        if parsed is None:
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
 
-        # 1. ElementTree XML parsing (handles CDATA and namespaces safely)
+    @classmethod
+    def _parse_feed_items(cls, feed_text: str) -> list[tuple[str, float | None]]:
+        """Extract (title, published_ts_s) from RSS/Atom XML with a regex fallback."""
+        items: list[tuple[str, float | None]] = []
+        if not feed_text or not feed_text.strip():
+            return items
+
         try:
             xml_bytes = feed_text.strip().encode("utf-8")
             root = ET.fromstring(xml_bytes)
-
             for elem in root.iter():
                 local_tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-                if local_tag in ("item", "entry"):
-                    for child in elem:
-                        child_local = child.tag.split("}")[-1] if "}" in child.tag else child.tag
-                        if child_local == "title" and child.text:
-                            cleaned = child.text.strip()
-                            if cleaned:
-                                titles.append(cleaned)
-                                break
-            if titles:
-                return titles
+                if local_tag not in ("item", "entry"):
+                    continue
+                title = None
+                published = None
+                for child in elem:
+                    child_local = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+                    if child_local == "title" and child.text and title is None:
+                        cleaned = child.text.strip()
+                        if cleaned:
+                            title = cleaned
+                    elif child_local in ("pubDate", "updated", "published", "date") and child.text and published is None:
+                        published = cls._parse_feed_timestamp(child.text)
+                if title:
+                    items.append((title, published))
+            if items:
+                return items
         except Exception as xml_err:
             logger.warning(f"[NEWS_HARVESTER] XML parsing failed, attempting fallback: {xml_err}")
 
-        # 2. Resilient regex fallback for malformed feeds
         item_blocks = re.findall(
             r"<(?:item|entry)[\s>](.*?)(?:</(?:item|entry)>|(?=<(?:item|entry)[\s>]|$))",
             feed_text,
@@ -210,12 +246,24 @@ class NewsHarvester:
         )
         for block in item_blocks:
             m = re.search(r"<title[\s>](?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", block, re.DOTALL | re.IGNORECASE)
-            if m:
-                t = re.sub(r"<!\[CDATA\[|\]\]>", "", m.group(1)).strip()
-                if t:
-                    titles.append(t)
+            if not m:
+                continue
+            t = re.sub(r"<!\[CDATA\[|\]\]>", "", m.group(1)).strip()
+            if not t:
+                continue
+            dm = re.search(
+                r"<(?:pubDate|updated|published)[\s>](?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</(?:pubDate|updated|published)>",
+                block,
+                re.DOTALL | re.IGNORECASE,
+            )
+            published = cls._parse_feed_timestamp(dm.group(1).strip() if dm else None)
+            items.append((t, published))
+        return items
 
-        return titles
+    @classmethod
+    def _parse_feed_titles(cls, feed_text: str) -> list[str]:
+        """Extract item/entry titles from RSS/Atom XML text using xml.etree.ElementTree with safe fallback."""
+        return [title for title, _ in cls._parse_feed_items(feed_text)]
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -238,14 +286,15 @@ class NewsHarvester:
                 async with session.get(url) as resp:
                     if resp.status == 200:
                         text = await resp.text()
-                        titles = self._parse_feed_titles(text)
-                        if titles:
-                            for title in titles[:5]:
+                        items = self._parse_feed_items(text)
+                        if items:
+                            for title, published_ts_s in items[:5]:
                                 await self.process_headline(
                                     title=title,
                                     src=src,
                                     domain=domain,
                                     tier="T2",
+                                    published_ts_s=published_ts_s,
                                 )
                             self._last_successful_poll_ts = time.time()
             except Exception as e:

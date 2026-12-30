@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -98,7 +99,7 @@ async def test_p0_4_news_lexer_harvester_and_veto_usdt_adverse(tmp_path):
 
     usdt_news = NewsEvent(
         id="NE-USDT-DEPEG",
-        ts=1_763_600_000_000,
+        ts=int(time.time() * 1000),
         src="coindesk",
         domain="coindesk.com",
         tier="T1",
