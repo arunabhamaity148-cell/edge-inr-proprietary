@@ -46,6 +46,17 @@ coindcx:
     - "B-ETH_USDT"
     - "B-SOL_USDT"
     - "B-XRP_USDT"
+    - "B-DOGE_USDT"
+    - "B-LINK_USDT"
+    - "B-ADA_USDT"
+    - "B-XAU_USDT"
+    - "B-BNB_USDT"
+    - "B-UNI_USDT"
+    - "B-AAVE_USDT"
+    - "B-LTC_USDT"
+    - "B-BCH_USDT"
+    - "B-AVAX_USDT"
+    - "B-NEAR_USDT"
   rate_limit_hz: 1.0
   stale_timeout_s: 60.0
 

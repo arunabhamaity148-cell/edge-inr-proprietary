@@ -37,7 +37,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-import sqlite3
+from edge.store.sqlite_util import sqlite_connection
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -250,7 +250,7 @@ class BudgetController:
     def enable_persistence(self, path: str) -> None:
         """Load budget history from `path` and write-through on every change. Never raises."""
         try:
-            with sqlite3.connect(path, timeout=5.0) as c:
+            with sqlite_connection(path, timeout=5.0) as c:
                 c.execute("PRAGMA journal_mode=WAL")
                 c.execute("CREATE TABLE IF NOT EXISTS budget_signals(ts REAL, base TEXT, strat TEXT, dir TEXT)")
                 c.execute("CREATE TABLE IF NOT EXISTS budget_sl(base TEXT, dir TEXT, consec INTEGER, lock_until REAL, last_sl_ts REAL, PRIMARY KEY(base, dir))")
@@ -275,7 +275,7 @@ class BudgetController:
         if not self._persist_path:
             return
         try:
-            with sqlite3.connect(self._persist_path, timeout=2.0) as c:
+            with sqlite_connection(self._persist_path, timeout=2.0) as c:
                 c.execute(sql, args)
         except Exception as exc:
             logger.warning(f"[BUDGET] persist failed: {exc}")
@@ -1008,7 +1008,12 @@ class VetoEngine:
         # G_CLOCK_BURST disabled (Batch 1): 15m close bars arrive at :00/:15/:30/:45 + 0.5-3s
 
         # 3. Asset-Wise Minimum Structural SL / Cost Gate
-        _entry = float(getattr(candidate, "entry", 0.0) or getattr(candidate, "entry_price", 0.0) or 0.0)
+        _entry_lo = float(getattr(candidate, "entry_lo", 0.0) or 0.0)
+        _entry_hi = float(getattr(candidate, "entry_hi", 0.0) or 0.0)
+        if _entry_lo > 0.0 and _entry_hi > 0.0:
+            _entry = 0.5 * (_entry_lo + _entry_hi)
+        else:
+            _entry = float(getattr(candidate, "entry", 0.0) or getattr(candidate, "entry_price", 0.0) or 0.0)
         _sl = float(getattr(candidate, "sl", 0.0) or getattr(candidate, "stop_loss", 0.0) or 0.0)
         if _entry > 0.0 and _sl > 0.0:
             _sl_bps = abs(_entry - _sl) / _entry * 10000.0

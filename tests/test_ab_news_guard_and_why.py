@@ -270,7 +270,7 @@ async def test_telegram_why_command_formatting_and_diagnosis(tmp_path):
     # ETH/USDT checks
     assert "• ETH/USDT: NO SIGNAL. Reason: [HARD_VETO] Fail-Closed: Missing spread/depth." in reply_text
     # SOL/USDT checks (explicit fallback)
-    assert "• SOL/USDT: NO SIGNAL. Reason: Waiting for enough data to evaluate." in reply_text
+    assert "• SOL/USDT: NO SIGNAL. Reason: Scanning — no qualifying setup triggered recently." in reply_text
     # XRP/USDT checks
     assert "• XRP/USDT: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
 

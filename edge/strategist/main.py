@@ -24,11 +24,9 @@ from typing import Any
 import msgspec
 import numpy as np
 
-try:
-    import uvloop
-    uvloop.install()
-except (ImportError, RuntimeError, AttributeError) as exc:
-    _ = exc  # Fallback to standard asyncio on Windows
+from edge.common.loop import setup_event_loop
+
+setup_event_loop()
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
@@ -1110,8 +1108,8 @@ class StrategistService:
             if _trk is not None and _c is not None:
                 _epx = 0.5 * (float(getattr(_c, 'entry_lo', 0.0) or 0.0) + float(getattr(_c, 'entry_hi', 0.0) or 0.0))
                 _trk.record_signal(str(getattr(_c, 'sig_id', '')), str(getattr(_c, 'strat', '')), str(getattr(_c, 'pair', '')), str(getattr(_c, 'dir', '')), _epx, float(getattr(_c, 'sl', 0.0) or 0.0))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"[STRATEGIST] MFE/MAE record_signal failed for {raw_cand.sig_id}: {exc}")
         entry_mid = (raw_cand.entry_lo + raw_cand.entry_hi) / 2.0
         # P1-24: Retrieve real ATR for declared timeframe; refuse to score if unavailable
         feat = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)

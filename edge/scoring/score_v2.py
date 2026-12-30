@@ -124,7 +124,8 @@ def append_jsonl(path: str, rec: dict[str, Any], max_bytes: int = 5_000_000) -> 
     try:
         if os.path.exists(path) and os.path.getsize(path) > max_bytes:
             os.replace(path, path + ".1")
-    except OSError:
-        pass
+    except OSError as exc:
+        import logging
+        logging.getLogger("edge.scoring.score_v2").warning("score_v2 rotate failed for %s: %s", path, exc)
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, separators=(",", ":")) + "\n")

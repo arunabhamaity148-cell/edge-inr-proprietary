@@ -67,7 +67,7 @@ async def test_p1_1_funding_and_basis_sampling_deque_and_rate_limit():
 
     # Deque should only have 1 sample because < 60s elapsed
     assert isinstance(svc._funding_history[norm], deque)
-    assert svc._funding_history[norm].maxlen == 500
+    assert svc._funding_history[norm].maxlen == 1440
     assert len(svc._funding_history[norm]) == 1
 
     # Ingest multiple mark messages in rapid succession

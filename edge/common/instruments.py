@@ -225,7 +225,7 @@ _INSTRUMENTS: Final[list[Instrument]] = [
         settle="USDT",
         contract_type="perpetual",
         tick_size=0.0001,
-        step_size=0.1,
+        step_size=1.0,
         funding_interval_h=8,
         is_futures=True,
     ),
@@ -240,11 +240,11 @@ _INSTRUMENTS: Final[list[Instrument]] = [
     Instrument("NEAR_USDT", "binance", "NEARUSDT", "NEAR/USDT:USDT", "NEAR", "USDT", "USDT", "perpetual", 0.001, 1.0, 8, True),
     Instrument("XAU_USDT", "coindcx", "B-XAU_USDT", "XAU/USDT:USDT", "XAU", "USDT", "USDT", "perpetual", 0.01, 0.001, 4, True),
     Instrument("BNB_USDT", "coindcx", "B-BNB_USDT", "BNB/USDT:USDT", "BNB", "USDT", "USDT", "perpetual", 0.01, 0.01, 8, True),
-    Instrument("UNI_USDT", "coindcx", "B-UNI_USDT", "UNI/USDT:USDT", "UNI", "USDT", "USDT", "perpetual", 0.001, 0.1, 8, True),
-    Instrument("AAVE_USDT", "coindcx", "B-AAVE_USDT", "AAVE/USDT:USDT", "AAVE", "USDT", "USDT", "perpetual", 0.01, 0.01, 8, True),
+    Instrument("UNI_USDT", "coindcx", "B-UNI_USDT", "UNI/USDT:USDT", "UNI", "USDT", "USDT", "perpetual", 0.001, 1.0, 8, True),
+    Instrument("AAVE_USDT", "coindcx", "B-AAVE_USDT", "AAVE/USDT:USDT", "AAVE", "USDT", "USDT", "perpetual", 0.01, 0.1, 8, True),
     Instrument("LTC_USDT", "coindcx", "B-LTC_USDT", "LTC/USDT:USDT", "LTC", "USDT", "USDT", "perpetual", 0.01, 0.001, 8, True),
     Instrument("BCH_USDT", "coindcx", "B-BCH_USDT", "BCH/USDT:USDT", "BCH", "USDT", "USDT", "perpetual", 0.01, 0.001, 8, True),
-    Instrument("AVAX_USDT", "coindcx", "B-AVAX_USDT", "AVAX/USDT:USDT", "AVAX", "USDT", "USDT", "perpetual", 0.001, 0.1, 8, True),
+    Instrument("AVAX_USDT", "coindcx", "B-AVAX_USDT", "AVAX/USDT:USDT", "AVAX", "USDT", "USDT", "perpetual", 0.001, 1.0, 8, True),
     Instrument("NEAR_USDT", "coindcx", "B-NEAR_USDT", "NEAR/USDT:USDT", "NEAR", "USDT", "USDT", "perpetual", 0.001, 1.0, 8, True),
     # CoinDCX INR Spot & FX Reference
     Instrument(

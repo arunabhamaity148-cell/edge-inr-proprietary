@@ -7,7 +7,8 @@ import json
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from dataclasses import replace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -204,8 +205,7 @@ async def test_watchdog_ram_sum_and_oom_threshold():
 @pytest.mark.asyncio
 async def test_tg_sends_alert_on_watchdog_killswitch(tmp_path: Path):
     cfg = load_config()
-    cfg.telegram.enabled = False
-    cfg.telegram.chat_id = "123456"
+    cfg = replace(cfg, telegram=replace(cfg.telegram, enabled=False, chat_id="123456"))
     bridge = TelegramBridge(cfg, db=Database(tmp_path / "tg_kill.db"))
     bridge.bot = MagicMock()
     bridge._send_with_retry = AsyncMock(return_value=True)
@@ -267,10 +267,11 @@ async def test_veto_beta_not_updated_on_tick_and_cascade_expires(tmp_path: Path)
     bus = AsyncNatsBus(env="test")
     svc = VetoService(engine, ledger, bus)
 
-    svc._beta_tracker.update = MagicMock()
-    tick = Tick(venue="binance", symbol="ETHUSDT", ts=int(time.time() * 1000), price=3000.0, size=1.0, side="buy")
-    await svc.on_tick_msg(encode(tick))
-    svc._beta_tracker.update.assert_not_called()
+    beta_update = MagicMock(side_effect=svc._beta_tracker.update)
+    with patch.object(type(svc._beta_tracker), "update", beta_update):
+        tick = Tick(venue="binance", symbol="ETHUSDT", ts=int(time.time() * 1000), price=3000.0, size=1.0, side="buy")
+        await svc.on_tick_msg(encode(tick))
+    beta_update.assert_not_called()
 
     # Store stale cascade intensity (> 45m old) and verify it expires to 0.0
     svc._latest_cascade_intensity["eth_usdt"] = (time.time() - 3000.0, 4.5)

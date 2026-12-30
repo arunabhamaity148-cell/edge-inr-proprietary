@@ -18,12 +18,9 @@ from typing import Any
 
 import msgspec
 
-# Windows/Linux cross-platform event loop policy
-try:
-    import uvloop
-    uvloop.install()
-except (ImportError, RuntimeError, AttributeError) as exc:
-    _ = exc  # Fallback to standard asyncio on Windows
+from edge.common.loop import setup_event_loop
+
+setup_event_loop()
 
 from edge.bus.schemas import encode
 from edge.bus.subjects import (
@@ -433,9 +430,10 @@ class AsyncNatsBus:
                     await self.nc.flush(timeout=2.0)
                     return round((asyncio.get_running_loop().time() - t0) * 1000.0, 2)
                 except Exception as flush_err:
-                    logger.debug(f"[NATS] flush() ping failed: {flush_err}")
-                    return 0.0
-        return 0.0
+                    logger.warning(f"[NATS] flush() ping failed: {flush_err}")
+                    return -1.0
+        logger.warning("[NATS] ping requested while disconnected")
+        return -1.0
 
     async def close(self) -> None:
         """Gracefully close NATS connection with bounded drain timeout."""

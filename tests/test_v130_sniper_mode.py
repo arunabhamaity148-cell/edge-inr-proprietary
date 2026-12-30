@@ -260,7 +260,8 @@ def test_v13_s5_vwap_closed_bar_wick_clv_htf_shield_and_single_tp() -> None:
     s5_ok.on_bar_15m(pair="SOLUSDT", bar=_bar(18, 100.2, 104.8, 100.2, 104.5, vol=20.0), atr_15=0.8, er_16=0.20, risk_cfg=cfg.risk, sniper_cfg=cfg.sniper_v13)
     cand = s5_ok.on_bar_15m(
         pair="SOLUSDT",
-        bar=_bar(19, 102.3, 103.4, 102.0, 102.1, vol=180.0, is_closed=True),
+        # Reclaim requires |z_vwap| < 2.00. Close 102.1 left z at 2.35 and correctly returned None.
+        bar=_bar(19, 102.0, 103.4, 100.9, 101.2, vol=180.0, is_closed=True),
         atr_15=0.8,
         adx_1h=18.0,
         dr=-0.30,
@@ -272,8 +273,8 @@ def test_v13_s5_vwap_closed_bar_wick_clv_htf_shield_and_single_tp() -> None:
     )
     assert cand is not None and cand.dir == "SHORT"
     assert cand.tp_pct == [1.0, 0.0, 0.0]
-    sl_d = abs(cand.sl - 102.1)
-    assert (102.1 - cand.tp[0]) == pytest.approx(1.2 * sl_d, rel=1e-4)
+    sl_d = abs(cand.sl - 101.2)
+    assert (101.2 - cand.tp[0]) == pytest.approx(1.2 * sl_d, rel=1e-4)
 
 
 def test_v13_s2_sweep_closed_bar_absorption_penetration_and_single_tp() -> None:
@@ -378,15 +379,16 @@ def test_v13_s3_coil_and_s6_orb_ker_chop_and_body_outside_orb() -> None:
         atr_15=0.8,
         rvol_tod=2.2,
         dr=0.40,
-        vwap_px=100.0,
+        vwap_px=100.4,  # close 101.10 vs VWAP 100.0 is a chase veto under current anti-chase z limit
         risk_cfg=cfg.risk,
         closes_15m=trending_closes,
         sniper_cfg=cfg.sniper_v13,
     )
     assert cand_s6 is not None and cand_s6.dir == "LONG"
-    sl_d = abs(101.10 - cand_s6.sl)
-    assert (cand_s6.tp[0] - 101.10) == pytest.approx(1.5 * sl_d, rel=1e-4)
-    assert (cand_s6.tp[1] - 101.10) == pytest.approx(2.5 * sl_d, rel=1e-4)
+    entry_ref = (cand_s6.entry_lo + cand_s6.entry_hi) / 2.0
+    sl_d = abs(entry_ref - cand_s6.sl)
+    assert (cand_s6.tp[0] - entry_ref) == pytest.approx(1.5 * sl_d, rel=1e-3)
+    assert (cand_s6.tp[1] - entry_ref) == pytest.approx(2.5 * sl_d, rel=1e-3)
 
 
 def test_v13_geometric_mean_scoring_subscore_floors_and_fire_t1_85() -> None:

@@ -432,11 +432,11 @@ def test_soft_degrader_s5_consecutive_losses_derate():
     ctx_loss = GateContext.create_valid(consecutive_losses=3)
     dec_loss = engine.evaluate(cand, ctx_loss)
     assert dec_loss.penalties["S5_CONSECUTIVE_LOSS_DERATE"] == 0.20
-    # Final Score: 0.98 - 0.20 = 0.78 -> FIRE_T1 (1.00x) * 0.50 (S5 scaler) = 0.50
-    assert dec_loss.passed is True
-    assert dec_loss.action == "FIRE_T1"
-    assert dec_loss.size_multiplier == 0.50
-    assert dec_loss.approved_notional == 5000.0
+    # Live min_combined_multiplier is 0.35. T2 0.65 * S5 0.50 = 0.325, which is below the floor.
+    # Risk stays fail-closed rather than emitting a sub-floor size.
+    assert dec_loss.passed is False
+    assert dec_loss.action == "VETO"
+    assert any("SOFT_DEGRADER_FLOOR_0.325_LT_0.35" in r for r in dec_loss.veto_reasons)
 
 
 # ==============================================================================

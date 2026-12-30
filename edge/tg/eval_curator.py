@@ -14,6 +14,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from edge.bus.schemas import Candidate, VetoDecision
 from edge.config import EdgeConfig
+from edge.execution.coindcx_feasibility import evaluate_coindcx_feasibility, format_feasibility_block
 
 
 @dataclass(frozen=True)
@@ -135,7 +136,13 @@ class EvalCurator:
         ]
         return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-    def curate(self, decision: VetoDecision) -> CuratedSignal:
+    def curate(
+        self,
+        decision: VetoDecision,
+        *,
+        binance_ref_px: float | None = None,
+        coindcx_px: float | None = None,
+    ) -> CuratedSignal:
         """Validate and construct rich premium notification card for Telegram dispatch (HTML formatted).
 
         Upgraded to institutional-grade, mobile-first UX with Arun — The Crypto Researcher branding.
@@ -374,6 +381,8 @@ class EvalCurator:
             f"⏳ <b>Signal Expiry:</b> <code>{ttl_min}m (Auto-stale)</code> | 🧠 <b>Edge:</b> <i>{safe_reason}</i> | {regime_badge}\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
             f"💡 <b>Action:</b> Tap [ACK / FILL] or type <code>/fill {safe_sig_id} {entry_mid_plain}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"{format_feasibility_block(evaluate_coindcx_feasibility(pair=c.pair, direction=c.dir, entry_lo=c.entry_lo, entry_hi=c.entry_hi, sl=c.sl, tp1=tp1, tp2=tp2, max_chase_px=max_chase_val, binance_ref_px=float(binance_ref_px or entry_mid), coindcx_px=coindcx_px, ttl_s=int(c.ttl_s or 0), model_slippage_bps=None))}"
             f"✍️ <i>Arun — The Crypto Researcher</i>"
         )
 

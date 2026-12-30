@@ -13,8 +13,8 @@ def _norm_exc_pair(pair: str) -> str:
     return s.replace("/", "").replace("-", "").replace("_", "")
 
 
-import sqlite3
 import time
+from edge.store.sqlite_util import sqlite_connection
 from pathlib import Path
 from typing import Any
 
@@ -29,16 +29,12 @@ class MfeMaeTracker:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA cache_size=-2000;")
-        conn.execute("PRAGMA temp_store=MEMORY;")
-        return conn
-
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with sqlite_connection(self.db_path, timeout=5.0) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA cache_size=-2000;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS signal_excursions (
@@ -83,7 +79,11 @@ class MfeMaeTracker:
             return
         now_ts = int(opened_ts if opened_ts and opened_ts > 0 else time.time())
         risk_dist = max(abs(entry_px - sl_px), entry_px * 1e-4)
-        with self._connect() as conn:
+        with sqlite_connection(self.db_path, timeout=5.0) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA cache_size=-2000;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
             conn.execute(
                 """
                 INSERT OR IGNORE INTO signal_excursions (
@@ -105,7 +105,11 @@ class MfeMaeTracker:
         now_ts = int(ts if ts and ts > 0 else time.time())
         cutoff_ts = now_ts - max_age_s
         updated = 0
-        with self._connect() as conn:
+        with sqlite_connection(self.db_path, timeout=5.0) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA cache_size=-2000;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
             conn.execute(
                 "UPDATE signal_excursions SET status = 'EXPIRED', updated_ts = ? "
                 "WHERE status = 'OPEN' AND opened_ts < ?;",
@@ -148,7 +152,11 @@ class MfeMaeTracker:
         return updated
 
     def summary_by_strat(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with sqlite_connection(self.db_path, timeout=5.0) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA cache_size=-2000;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
             cur = conn.execute(
                 """
                 SELECT strat, COUNT(*), ROUND(AVG(mfe_r), 2), ROUND(AVG(mae_r), 2),

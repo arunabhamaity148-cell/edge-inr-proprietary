@@ -512,8 +512,17 @@ async def test_binance_thin_book_returns_zero_depth():
 def test_memory_manager_conservative_rss_fallback():
     """Verify MemoryManager returns conservative fail-closed estimate when RSS reading fails."""
     mgr = MemoryManager()
+    real_open = open
+
+    def _no_proc(path, *args, **kwargs):
+        if str(path) == "/proc/self/status":
+            raise OSError("no proc")
+        return real_open(path, *args, **kwargs)
+
     with patch("edge.common.logger.get_rss_kb", side_effect=OSError("Access denied")), \
-         patch("sys.platform", "unknown_os"):
+         patch("builtins.open", side_effect=_no_proc), \
+         patch("sys.platform", "unknown_os"), \
+         patch.dict("sys.modules", {"psutil": None}):
         rss = mgr.get_rss_mb()
         # Must be conservative fail-closed estimate (>= 300MB), not silent 0.0 or 50.0
         assert rss >= 300.0

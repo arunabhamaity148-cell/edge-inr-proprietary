@@ -312,8 +312,8 @@ async def test_tg_why_word_boundary_no_uni_false_positive_and_tp_validation(tmp_
     why_cb = next(h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_why")
     await why_cb(msg_why)
     why_text = msg_why.reply.call_args[0][0]
-    uni_line = next(line for line in why_text.splitlines() if "UNI/INR" in line)
-    assert "Waiting for enough data to evaluate" in uni_line
+    uni_line = next(line for line in why_text.splitlines() if "UNI/USDT" in line)
+    assert "Scanning — no qualifying setup triggered recently." in uni_line
 
     # /tp rejects negative and NaN prices
     tp_cb = next(h.callback for h in bridge.dp.message.handlers if h.callback.__name__ == "cmd_tp")
