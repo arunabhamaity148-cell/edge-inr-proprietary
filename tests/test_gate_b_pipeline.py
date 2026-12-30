@@ -82,7 +82,9 @@ def test_gate_b_t3_halving_and_curator_card():
     curator = EvalCurator(cfg)
 
     now_ms = int(time.time() * 1000)
-    subs = SubScores(setup=0.80, align=0.76, regime=0.76, rail=0.76, news=0.76)
+    # Rail 0.76 is below the live sniper rail floor of 80. Use a passing rail so this
+    # test still checks T2 sizing; the floor itself is asserted separately below.
+    subs = SubScores(setup=0.80, align=0.76, regime=0.76, rail=0.82, news=0.76)
     cand = Candidate(
         sig_id="SIG-T3-HALVING-001",
         ts=now_ms,
@@ -123,6 +125,34 @@ def test_gate_b_t3_halving_and_curator_card():
     assert "13,000.00 USDT notional" in curated.formatted_text
     assert "0.65%" in curated.formatted_text
     assert "equity" in curated.formatted_text
+
+    floor_cand = Candidate(
+        sig_id="SIG-T3-HALVING-001",
+        ts=now_ms,
+        venue="coindcx",
+        pair="BTC_USDT",
+        dir="LONG",
+        strat="S1-BASIS",
+        ver="2.0",
+        entry_lo=50000.0,
+        entry_hi=50100.0,
+        sl=49000.0,
+        tp=[51500.0, 53000.0],
+        tp_pct=[0.5, 0.5],
+        risk_pct=0.01,
+        notional_inr=20000.0,
+        conf_raw=0.77,
+        sub_scores=SubScores(setup=0.80, align=0.76, regime=0.76, rail=0.76, news=0.76),
+        ttl_s=180,
+        max_hold_h=12,
+        reason="Moderate score setup",
+        ev_net=20.0,
+        hurdle=15.0,
+        is_futures=True,
+    )
+    floor_dec = engine.evaluate(floor_cand, ctx)
+    assert floor_dec.passed is False
+    assert any("VETO_SUBSCORE_FLOOR_RAIL_76.0_LT_80" in r for r in floor_dec.veto_reasons)
 
 
 @pytest.mark.asyncio

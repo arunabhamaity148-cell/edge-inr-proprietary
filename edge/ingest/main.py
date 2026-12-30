@@ -6,11 +6,9 @@ import asyncio
 import gc
 import time
 
-try:
-    import uvloop
-    uvloop.install()
-except (ImportError, RuntimeError, AttributeError) as exc:
-    _ = exc  # Fallback to standard asyncio on Windows
+from edge.common.loop import setup_event_loop
+
+setup_event_loop()
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import (
@@ -96,13 +94,16 @@ async def main() -> None:
                 rss = get_rss_kb()
 
                 # P1: Binance Ingest Feed
+                binance_lag_ms = max(0, int((now_s - last_binance_ts) * 1000))
+                coindcx_lag_ms = max(0, int((now_s - last_coindcx_ts) * 1000))
+                stale_ms = int(float(getattr(cfg.binance, "stale_timeout_s", 60.0) or 60.0) * 1000)
                 hb_binance = Heartbeat(
                     proc="P1:ingest.binance",
                     ts=now_ms,
                     rss_kb=rss,
-                    lag_ms=max(0, int((now_s - last_binance_ts) * 1000)),
+                    lag_ms=binance_lag_ms,
                     last_bar_ts=int(last_binance_ts * 1000),
-                    status="OK",
+                    status="OK" if binance_lag_ms <= stale_ms else "DEGRADED",
                     tick_rate=binance_tick_rate,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_binance), timeout=3.0)
@@ -112,9 +113,9 @@ async def main() -> None:
                     proc="P2:ingest.coindcx",
                     ts=now_ms,
                     rss_kb=rss,
-                    lag_ms=max(0, int((now_s - last_coindcx_ts) * 1000)),
+                    lag_ms=coindcx_lag_ms,
                     last_bar_ts=int(last_coindcx_ts * 1000),
-                    status="OK",
+                    status="OK" if coindcx_lag_ms <= stale_ms else "DEGRADED",
                     tick_rate=coindcx_tick_rate,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_coindcx), timeout=3.0)
@@ -126,7 +127,7 @@ async def main() -> None:
                     rss_kb=rss,
                     lag_ms=max(0, int((now_s - last_event_ts) * 1000)),
                     last_bar_ts=int(last_event_ts * 1000),
-                    status="OK",
+                    status="OK" if max(binance_lag_ms, coindcx_lag_ms) <= stale_ms else "DEGRADED",
                     tick_rate=0.0,
                 )
                 await asyncio.wait_for(bus.publish(SUBJECT_HEALTH_BEAT, hb_generic), timeout=3.0)

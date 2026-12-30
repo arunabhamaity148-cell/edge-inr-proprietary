@@ -483,7 +483,10 @@ async def test_kill_funnel_flush_and_legacy_db_migration(tmp_path):
     rows = await db.get_kill_funnel()
     stages = {r["gate_or_stage"]: r["count"] for r in rows}
     assert stages.get("CANDIDATE_RECEIVED") == 1
-    assert stages.get("FIRE_T1") == 1
+    # conf 0.80 is below sniper fire_t1_min_score 85, so the live path records FIRE_T2.
+    # send_t2_to_telegram is false, so delivery is suppressed after the veto pass.
+    assert stages.get("FIRE_T2") == 1
+    assert stages.get("T2_SUPPRESSED_NO_BUDGET") == 1
 
     # Verify VetoLedger persisted cohort
     recent = await ledger.aget_recent_vetoes(limit=5)

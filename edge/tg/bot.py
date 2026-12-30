@@ -304,6 +304,7 @@ class TelegramBridge:
         self._last_signal_id: str | None = None
         self._agent_heartbeats: dict[str, float] = {}
         self._latest_mid: dict[str, float] = {}
+        self._latest_mid_venue: dict[tuple[str, str], float] = {}
         self._force_delay_in_test: bool = False
 
         if config.telegram.enabled and config.telegram.bot_token:
@@ -366,13 +367,50 @@ class TelegramBridge:
         canon = InstrumentRegistry.to_canonical(symbol, venue=venue).lower()
         self._latest_mid[canon] = float(price)
         self._latest_mid[symbol.strip().lower()] = float(price)
+        self._latest_mid_venue[(venue.strip().lower(), canon)] = float(price)
 
     def _get_live_mid(self, pair: str, venue: str = "binance") -> float | None:
         canon = InstrumentRegistry.to_canonical(pair, venue=venue).lower()
+        venue_px = self._latest_mid_venue.get((venue.strip().lower(), canon))
+        if venue_px is not None:
+            return venue_px
         px = self._latest_mid.get(canon)
         if px is not None:
             return px
         return self._latest_mid.get(pair.strip().lower())
+
+    async def _validate_manual_fill(self, sig_id: str, px: float) -> tuple[bool, str, dict[str, Any] | None]:
+        """Fail-closed checks before a manual fill is journaled."""
+        if not math.isfinite(px) or px <= 0.0:
+            return False, "Fill price must be a positive finite number.", None
+        try:
+            sig = await self.db.get_signal(sig_id)
+        except Exception as exc:
+            logger.error(f"[TG_BRIDGE] Fill validation DB read failed: {exc}")
+            return False, "Journal unavailable. Fill was not recorded.", None
+        if not isinstance(sig, dict):
+            return False, f"Signal #{sig_id} not found in DB.", None
+        state = str(sig.get("state") or "").upper()
+        if state != "PENDING":
+            return False, f"Signal #{sig_id} is {state or 'UNKNOWN'}, not PENDING. Duplicate or late fill rejected.", None
+        now_ms = int(time.time() * 1000)
+        ts = int(sig.get("ts_utc") or sig.get("created_at") or 0)
+        ttl_s = int(sig.get("ttl_s") or 0)
+        if ts > 0 and ttl_s > 0 and ((now_ms - ts) / 1000.0) > ttl_s:
+            return False, f"Signal #{sig_id} expired (TTL {ttl_s}s). Do not chase.", None
+        direction = str(sig.get("dir") or "").upper()
+        sl = float(sig.get("sl") or 0.0)
+        if sl > 0.0:
+            if direction == "LONG" and px <= sl:
+                return False, "Fill price is at or beyond the LONG stop. Fill rejected.", None
+            if direction == "SHORT" and px >= sl:
+                return False, "Fill price is at or beyond the SHORT stop. Fill rejected.", None
+        elo = float(sig.get("entry_lo") or 0.0)
+        ehi = float(sig.get("entry_hi") or 0.0)
+        mid = (elo + ehi) / 2.0 if elo > 0.0 and ehi > 0.0 else 0.0
+        if mid > 0.0 and abs(px - mid) / mid > 0.10:
+            return False, "Fill price is more than 10% away from the signal mid. Typo guard rejected the fill.", None
+        return True, "", sig
 
     async def on_heartbeat_msg(self, raw_bytes: bytes) -> None:
         try:
@@ -998,13 +1036,23 @@ class TelegramBridge:
 
                 if not math.isfinite(px) or px <= 0:
                     raise ValueError("non-finite or non-positive price")
+                ok_fill, fill_err, sig_row = await self._validate_manual_fill(sig_id, px)
+                if not ok_fill:
+                    await message.reply(f"⚠️ {html.escape(fill_err)}", parse_mode=ParseMode.HTML)
+                    return
+
                 fill_qty, sig_exists = await _resolve_sig_qty(sig_id, px)
                 if not sig_exists:
                     await message.reply(f"⚠️ Signal <code>#{html.escape(sig_id)}</code> not found in DB.", parse_mode=ParseMode.HTML)
                     return
 
                 now_ms = int(time.time() * 1000)
-                direction, pair, venue = await _resolve_sig_info(sig_id)
+                direction = str(sig_row.get("dir") or "").upper() if isinstance(sig_row, dict) else ""
+                pair = str((sig_row or {}).get("pair") or (sig_row or {}).get("symbol") or "")
+                venue = str((sig_row or {}).get("venue") or "")
+                if direction not in ("LONG", "SHORT") or not pair:
+                    await message.reply("⚠️ Signal direction or pair missing. Fill rejected.", parse_mode=ParseMode.HTML)
+                    return
                 fill_side = "SELL" if direction == "SHORT" else "BUY"
 
                 try:
@@ -1017,7 +1065,7 @@ class TelegramBridge:
                         slip_bps=0.0,
                         ts=now_ms,
                     )
-                    await self.db.update_signal_state(sig_id, state="ACTIVE")
+                    await self.db.update_signal_fill(sig_id, entry_price=px, state="ACTIVE")
                     if hasattr(self.db, "record_execution_fill_audit"):
                         sig_row = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
                         p_mid_fb = 0.0
@@ -1040,6 +1088,8 @@ class TelegramBridge:
                         )
                 except Exception as db_err:
                     logger.error(f"[TG_BRIDGE] DB insert_fill error: {db_err}")
+                    await message.reply("⚠️ Journal write failed. Fill was NOT recorded.", parse_mode=ParseMode.HTML)
+                    return
 
                 if self.bus is not None:
                     try:
@@ -1610,7 +1660,7 @@ class TelegramBridge:
                 try:
                     days = max(0.5, min(60.0, float(command.args.strip().split()[0])))
                 except ValueError:
-                    pass
+                    logger.warning("[TG_BRIDGE] /shadow days argument invalid; using default 7d")
             try:
                 import os as _os
 
@@ -1660,21 +1710,18 @@ class TelegramBridge:
                     await call.answer("⚠️ Invalid fill price.", show_alert=True)
                     return
 
-                try:
-                    sig_chk = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
-                    if isinstance(sig_chk, dict):
-                        chk_state = str(sig_chk.get("state") or "").upper()
-                        chk_ts = int(sig_chk.get("ts_utc") or sig_chk.get("created_at") or 0)
-                        chk_ttl = int(sig_chk.get("ttl_s") or 0)
-                        chk_age_s = ((now_ms - chk_ts) / 1000.0) if chk_ts > 0 else 0.0
-                        if chk_state == "STALE" or (chk_ts > 0 and chk_ttl > 0 and chk_age_s > chk_ttl):
-                            await call.answer("⏱️ Signal expired (TTL exceeded). Do not chase.", show_alert=True)
-                            return
-                except Exception as chk_exc:
-                    logger.debug(f"[TG_BRIDGE] Button fill TTL check notice: {chk_exc}")
+                ok_fill, fill_err, sig_row = await self._validate_manual_fill(sig_id, px_f)
+                if not ok_fill:
+                    await call.answer(fill_err[:180], show_alert=True)
+                    return
 
                 fill_qty, _sig_exists = await _resolve_sig_qty(sig_id, px_f)
-                direction, pair, venue = await _resolve_sig_info(sig_id)
+                direction = str((sig_row or {}).get("dir") or "").upper()
+                pair = str((sig_row or {}).get("pair") or (sig_row or {}).get("symbol") or "")
+                venue = str((sig_row or {}).get("venue") or "")
+                if direction not in ("LONG", "SHORT") or not pair:
+                    await call.answer("Signal direction or pair missing. Fill rejected.", show_alert=True)
+                    return
                 fill_side = "SELL" if direction == "SHORT" else "BUY"
 
                 try:
@@ -1687,9 +1734,8 @@ class TelegramBridge:
                         slip_bps=0.0,
                         ts=now_ms,
                     )
-                    await self.db.update_signal_state(sig_id, state="ACTIVE")
+                    await self.db.update_signal_fill(sig_id, entry_price=px_f, state="ACTIVE")
                     if hasattr(self.db, "record_execution_fill_audit"):
-                        sig_row = await self.db.get_signal(sig_id) if hasattr(self.db, "get_signal") else None
                         p_mid_fb = 0.0
                         strat_name = ""
                         if isinstance(sig_row, dict):
@@ -1710,6 +1756,8 @@ class TelegramBridge:
                         )
                 except Exception as db_err:
                     logger.error(f"[TG_BRIDGE] Button fill db error: {db_err}")
+                    await call.answer("Journal write failed. Fill was NOT recorded.", show_alert=True)
+                    return
 
                 if self.bus is not None:
                     try:
@@ -1962,7 +2010,14 @@ class TelegramBridge:
                         return False
 
         # Curate and validate with Agent A9
-        curated = self.curator.curate(decision)
+        binance_ref = None
+        coindcx_ref = None
+        if cand is not None:
+            binance_ref = self._get_live_mid(cand.pair, "binance")
+            coindcx_ref = self._latest_mid_venue.get(
+                ("coindcx", InstrumentRegistry.to_canonical(cand.pair, venue="coindcx").lower())
+            )
+        curated = self.curator.curate(decision, binance_ref_px=binance_ref, coindcx_px=coindcx_ref)
         if not curated.is_valid:
             logger.warning(f"[TG_BRIDGE] Signal failed A9 curation: {curated.validation_error}")
             return False

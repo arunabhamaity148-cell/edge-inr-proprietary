@@ -193,12 +193,8 @@ class TradeTracker:
         trade = self._pending_trades.pop(sig_id, None)
         if trade is None:
             if sig_id in self._active_trades:
-                self._active_trades[sig_id]["entry_price"] = float(fill_price)
-                if fill_qty and fill_qty > 0 and fill_qty != 1.0:
-                    self._active_trades[sig_id]["qty"] = float(fill_qty)
-                    if self._active_trades[sig_id].get("state") == TradeState.ACTIVE.value:
-                        self._active_trades[sig_id]["remaining_qty"] = float(fill_qty)
-                return True
+                logger.warning("duplicate_fill_rejected_already_active", sig_id=sig_id, fill_price=fill_price)
+                return False
             logger.warning("fill_received_for_unknown_or_expired_trade", sig_id=sig_id)
             return False
 

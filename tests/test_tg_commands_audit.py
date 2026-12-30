@@ -149,9 +149,9 @@ async def test_why_renders_all_7_symbols_with_relative_age(tmp_path):
     assert "• XRP/USDT: NO SIGNAL. Reason: [LOW_SCORE_REJECT]" in reply_text
 
     # Verify clean distinction for un-vetoed pairs (DOGE, LINK, ADA)
-    assert "• DOGE/USDT: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
-    assert "• LINK/USDT: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
-    assert "• ADA/USDT: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
+    assert "• DOGE/USDT: NO SIGNAL. Reason: Scanning — no qualifying setup triggered recently." in reply_text
+    assert "• LINK/USDT: NO SIGNAL. Reason: Scanning — no qualifying setup triggered recently." in reply_text
+    assert "• ADA/USDT: NO SIGNAL. Reason: Scanning — no qualifying setup triggered recently." in reply_text
 
 
 # ==============================================================================

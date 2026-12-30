@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
-import sqlite3
+from edge.store.sqlite_util import sqlite_connection
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -70,7 +70,9 @@ class ShadowOutcomeTracker:
         self._n_open = 0
         self._ok = True
         try:
-            with self._conn() as c:
+            with sqlite_connection(self.db_path, timeout=3.0) as c:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA synchronous=NORMAL")
                 c.executescript(_SCHEMA)
                 rows = c.execute(
                     "SELECT sig_id, pair, dir, entry, sl, tp1, risk_dist, ts FROM shadow_outcomes WHERE status='OPEN'"
@@ -84,12 +86,6 @@ class ShadowOutcomeTracker:
         except Exception as exc:
             self._ok = False
             logger.warning("[SHADOW] disabled (%s)", exc)
-
-    def _conn(self) -> sqlite3.Connection:
-        c = sqlite3.connect(self.db_path, timeout=3.0)
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA synchronous=NORMAL")
-        return c
 
     def _add(self, key: str, o: _Open) -> None:
         self._open.setdefault(key, []).append(o)
@@ -110,7 +106,7 @@ class ShadowOutcomeTracker:
             cost_r = (self.cost_bps / 1e4) * entry / risk
             t0 = float(ts_s if ts_s else time.time())
             reasons = list(getattr(decision, "veto_reasons", []) or [])
-            with self._conn() as c:
+            with sqlite_connection(self.db_path, timeout=3.0) as c:
                 cur = c.execute(
                     "INSERT OR IGNORE INTO shadow_outcomes(sig_id,ts,strat,dir,pair,action,grp,reasons,conf_final,"
                     "entry,sl,tp1,risk_dist,cost_r) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -154,7 +150,7 @@ class ShadowOutcomeTracker:
 
     def _write_final(self, sig_id: str, status: str, px: float | None, ts: float, r: float | None, mfe: float, mae: float) -> None:
         try:
-            with self._conn() as c:
+            with sqlite_connection(self.db_path, timeout=3.0) as c:
                 c.execute(
                     "UPDATE shadow_outcomes SET status=?, exit_px=?, exit_ts=?, r_gross=?, mfe_r=?, mae_r=? WHERE sig_id=?",
                     (status, px, ts, r, mfe, mae, sig_id),
@@ -174,9 +170,10 @@ class ShadowOutcomeTracker:
             "FROM shadow_outcomes WHERE ts>=? GROUP BY action, grp, strat ORDER BY n DESC LIMIT 40"
         )
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0) as c:
+            with sqlite_connection(f"file:{db_path}?mode=ro", uri=True, timeout=3.0) as c:
                 rows = c.execute(q, (since,)).fetchall()
-        except Exception:
+        except Exception as exc:
+            logger.warning("[SHADOW] summary query failed: %s", exc)
             return []
         keys = ("action", "grp", "strat", "n", "wins", "losses", "expired", "open", "avg_r", "avg_net_r")
         return [dict(zip(keys, r, strict=False)) for r in rows]

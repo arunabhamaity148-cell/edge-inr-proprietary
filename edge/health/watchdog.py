@@ -120,6 +120,8 @@ class Watchdog:
         self.memory_breaker = memory_breaker
         self._last_heartbeat: dict[str, float] = {}
         self._proc_rss: dict[str, int] = {}
+        self._proc_lag_ms: dict[str, int] = {}
+        self._proc_status: dict[str, str] = {}
         self._proc_tick_rates: dict[str, tuple[float, float]] = {}
         self._kill_active: bool = False
         self._kill_publish_pending: bool = False
@@ -195,6 +197,8 @@ class Watchdog:
         canon_proc = normalize_proc_name(beat.proc)
         self._last_heartbeat[canon_proc] = now
         self._proc_rss[canon_proc] = beat.rss_kb
+        self._proc_lag_ms[canon_proc] = int(getattr(beat, "lag_ms", 0) or 0)
+        self._proc_status[canon_proc] = str(getattr(beat, "status", "OK") or "OK")
 
         beat_tick_rate = getattr(beat, "tick_rate", None)
         if beat_tick_rate is not None:
@@ -214,6 +218,19 @@ class Watchdog:
             t = asyncio.create_task(self._trigger_kill("bus_severed"))
             self._bg_tasks.add(t)
             t.add_done_callback(self._on_bg_task_done)
+
+        if (
+            canon_proc == "P1:ingest.binance"
+            and not self._kill_active
+            and (str(getattr(beat, "status", "")).upper() == "DEGRADED" or int(getattr(beat, "lag_ms", 0) or 0) > 90_000)
+        ):
+            logger.critical(
+                f"[WATCHDOG_FEED_STALE] Binance ingest heartbeat status={beat.status} lag_ms={beat.lag_ms}. "
+                "Failing closed."
+            )
+            t_feed = asyncio.create_task(self._trigger_kill(f"BINANCE_FEED_STALE_LAG_{beat.lag_ms}MS"))
+            self._bg_tasks.add(t_feed)
+            t_feed.add_done_callback(self._on_bg_task_done)
 
         if beat.rss_kb > self.MEMORY_CRITICAL_KB and not self._kill_active:
             logger.critical(

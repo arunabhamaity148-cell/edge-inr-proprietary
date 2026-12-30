@@ -219,7 +219,9 @@ def test_xau_tier_ev_hurdle_and_rt_cost():
         ev_net=10.1,
         hurdle=6.5,
     )
-    dec = engine.evaluate(cand, GateContext.create_valid(ev_net_bps=10.1, min_ev_hurdle_bps=6.5))
+    # Pin evaluation time to 12:00 UTC so the XAU Asia dead-zone (00:00-06:30 UTC) cannot flip the result.
+    noon_utc = 1784116800.0  # 2026-07-15 12:00:00 UTC
+    dec = engine.evaluate(cand, GateContext.create_valid(ev_net_bps=10.1, min_ev_hurdle_bps=6.5, now_s=noon_utc))
     assert dec.passed is True
 
 

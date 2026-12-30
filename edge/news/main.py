@@ -3,11 +3,9 @@
 import asyncio
 import time
 
-try:
-    import uvloop
-    uvloop.install()
-except (ImportError, RuntimeError, AttributeError) as exc:
-    _ = exc  # Fallback to standard asyncio on Windows
+from edge.common.loop import setup_event_loop
+
+setup_event_loop()
 
 from edge.bus.nats_client import AsyncNatsBus
 from edge.bus.schemas import Heartbeat, NewsEvent

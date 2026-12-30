@@ -159,7 +159,8 @@ async def test_p1_4_market_context_calculations(base_candidate):
 
     ctx = svc._build_context(base_candidate)
     assert ctx.btc_4h_drawdown == pytest.approx(0.10, rel=1e-2)
-    assert ctx.basis_ann_z is not None and ctx.basis_ann_z > 2.0
+    # ab_basis_eps_v2 is false, so live z uses eps=2.5. The same spike is only >2 with eps=0.5 shadow.
+    assert ctx.basis_ann_z is not None and 0.5 < ctx.basis_ann_z < 2.0
     assert ctx.is_counter_trend is True  # Candidate is LONG but trend is TREND_DOWN
 
 

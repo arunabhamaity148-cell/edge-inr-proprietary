@@ -259,6 +259,6 @@ async def test_tg_why_covers_all_15_pairs_beyond_300_veto_rows(tmp_path):
 
     reply_text = msg.reply.call_args[0][0]
     for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LINK", "ADA", "XAU", "BNB", "UNI", "AAVE", "LTC", "BCH", "AVAX", "NEAR"):
-        assert f"• {sym}/INR:" in reply_text
-    assert "• XAU/INR: NO SIGNAL. Reason: [HARD_VETO] Fail-Closed: Missing spread/depth." in reply_text
-    assert "• NEAR/INR: NO SIGNAL. Reason: Waiting for enough data to evaluate. (No recent reject recorded)" in reply_text
+        assert f"• {sym}/USDT:" in reply_text
+    assert "• XAU/USDT: NO SIGNAL. Reason: [HARD_VETO] Fail-Closed: Missing spread/depth." in reply_text
+    assert "• NEAR/USDT: NO SIGNAL. Reason: Scanning — no qualifying setup triggered recently." in reply_text

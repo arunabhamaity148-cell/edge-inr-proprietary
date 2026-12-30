@@ -5,11 +5,9 @@ import signal
 from collections import deque
 from typing import Any
 
-try:
-    import uvloop
-    uvloop.install()
-except (ImportError, RuntimeError, AttributeError) as exc:
-    _ = exc  # Fallback to standard asyncio on Windows
+from edge.common.loop import setup_event_loop
+
+setup_event_loop()
 
 import time
 

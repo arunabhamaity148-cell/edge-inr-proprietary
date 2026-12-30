@@ -130,7 +130,7 @@ async def test_task2_telegram_db_persistence_and_callback_auth(tmp_path):
         "sl": 4900000.0, "tp1": 5150000.0, "tp2": 5300000.0, "tp3": 0.0, "r_multiple": 0.0,
         "size_pct": 0.01, "conf_raw": 0.85, "conf_cal": 0.85, "conf_final": 0.85,
         "sub_scores": "{}", "veto_hash": "", "news_clearance_id": "", "ttl_s": 300,
-        "state": "ACTIVE", "created_at": now_ms,
+        "state": "PENDING", "created_at": now_ms,
     })
     bridge._last_signal_id = sig_id
 
@@ -145,7 +145,7 @@ async def test_task2_telegram_db_persistence_and_callback_auth(tmp_path):
 
     await cmd_fill_fn(msg, cmd_obj)
     assert msg.reply.called
-    assert "Fill recorded at `5,005,000.00` INR" in msg.reply.call_args[0][0]
+    assert "Fill recorded at <code>5,005,000.00</code> INR" in msg.reply.call_args[0][0]
 
     # Verify fill was actually inserted in SQLite
     async with aiosqlite.connect(str(db.db_path)) as conn:
@@ -179,7 +179,26 @@ async def test_task2_telegram_db_persistence_and_callback_auth(tmp_path):
 
     await handle_cb_fn(auth_call)
     assert auth_call.answer.called
-    assert "Fill confirmed" in auth_call.answer.call_args[0][0]
+    # The command fill already moved the signal to ACTIVE. A second fill must be rejected.
+    assert "not PENDING" in auth_call.answer.call_args[0][0]
+
+    pending_id = "SIG-TG-002"
+    await db.insert_signal({
+        "sig_id": pending_id, "ts_utc": now_ms, "venue": "coindcx", "pair": "BTCINR",
+        "dir": "LONG", "strat_id": "S1", "entry_lo": 5000000.0, "entry_hi": 5010000.0,
+        "sl": 4900000.0, "tp1": 5150000.0, "tp2": 5300000.0, "tp3": 0.0, "r_multiple": 0.0,
+        "size_pct": 0.01, "conf_raw": 0.85, "conf_cal": 0.85, "conf_final": 0.85,
+        "sub_scores": "{}", "veto_hash": "", "news_clearance_id": "", "ttl_s": 300,
+        "state": "PENDING", "created_at": now_ms,
+    })
+    ok_call = MagicMock()
+    ok_call.from_user.id = 88888
+    ok_call.message.chat.id = 88888
+    ok_call.data = f"act:fill:{pending_id}:5006000"
+    ok_call.answer = AsyncMock()
+    ok_call.message.reply = AsyncMock()
+    await handle_cb_fn(ok_call)
+    assert "Fill confirmed" in ok_call.answer.call_args[0][0]
 
 
 @pytest.mark.asyncio

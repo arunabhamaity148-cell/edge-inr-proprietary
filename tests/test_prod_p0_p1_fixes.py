@@ -200,10 +200,11 @@ async def test_p0_3_veto_basis_history_60s_cadence_min_30_and_eps_05(monkeypatch
     ctx_29 = svc._build_context(cand)
     assert ctx_29.basis_ann_z == 0.0
 
-    # 30 samples -> uses eps=0.5 (robust_zscore(5.0, [1.0]*30, eps=0.5) == 4.0 / 0.5 -> winsorized to 4.0)
+    # 30 samples with ab_basis_eps_v2=false uses live eps=2.5, not the shadow eps=0.5 value of 4.0.
     svc._basis_history[("coindcx", norm)] = deque([1.0] * 30, maxlen=500)
     ctx_30 = svc._build_context(cand)
-    assert ctx_30.basis_ann_z == 4.0
+    assert ctx_30.basis_ann_z == pytest.approx(1.08, abs=0.05)
+    assert ctx_30.basis_ann_z < 2.5
 
 
 def test_p0_4_parquet_writer_buffer_capped_at_5000_and_ingest_flush_isolated(tmp_path: Path) -> None:
