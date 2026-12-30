@@ -11,7 +11,7 @@ nats:
 
 db:
   path: "/var/lib/edge/edge.db"
-  cache_size: -16000 # 16 MB page cache cap
+  cache_size: -8000 # 8 MB page cache cap; source of truth for every SQLite connection
   journal_size_limit: 33554432 # 32 MB WAL cap
 
 binance:
@@ -171,7 +171,7 @@ telegram:
   manual_leverage: 10
 
 resources:
-  memory_max_mb: 320
+  memory_max_mb: 220
   memory_kill_ratio: 0.85
 
 sniper_v13:
@@ -206,13 +206,13 @@ sniper_v13:
   confluence_bonus_3plus: 7.0
   confluence_window_s: 900
   send_t2_to_telegram: false
-  ab_basis_eps_v2: false             # basis z eps 2.5 -> 0.5 (code comment/tests say 0.5); shadow-logs [BASIS-EPS-SHADOW] while off
-  ab_s3_s6_feasibility_v2: false     # S3/S6 gate tests the REAL TP2 multiple (2.5R) instead of a hard-coded 3.0R; shadow-logs [S3-S6-SHADOW]
+  ab_basis_eps_v2: false             # false keeps live basis z eps 2.5
+  ab_s3_s6_feasibility_v2: false     # false keeps the legacy 3.0R S3/S6 feasibility check
   s3s6_tp2_atr1h_mult: 3.5           # TP2 distance must be <= this x ATR_1h (unchanged from legacy)
-  ab_funding_z_unify: false          # one canonical funding z (robust MAD, 1440 samples) for veto G01 + strategist I1
-  ab_macro_calendar_enforce: false   # macro phase vetoes/size; off = shadow-log [MACRO-SHADOW] only
-  ab_s4_enabled: true               # S4 emit path was broken (NameError) until Phase 2; keep shadow-only
-  ab_s4_symmetric_funding_z: false   # Phase 2: enable after shadow logs show negative-funding S4 setups
+  ab_funding_z_unify: false          # false keeps the legacy funding z path
+  ab_macro_calendar_enforce: false   # false leaves macro phase unenforced
+  ab_s4_enabled: true               # ignored: S4 is disabled in code and cannot emit
+  ab_s4_symmetric_funding_z: false   # unused while S4 is disabled in code
   max_daily_signals: 3
   symbol_cooldown_minutes: 90
   global_cooldown_minutes: 30

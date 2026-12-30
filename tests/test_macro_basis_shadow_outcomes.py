@@ -1,9 +1,7 @@
-"""Macro calendar (DST + 4 phases + enforce flag), basis-eps flag, shadow outcome tracker."""
+"""Macro calendar (DST + 4 phases + enforce flag) and basis-eps flag."""
 import dataclasses
-import os
 import time
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 import numpy as np
 
@@ -13,7 +11,6 @@ from edge.news.macro_calendar import (
     BLACKOUT, DECAY, IMPULSE, NONE, PRE_DRIFT, MacroCalendar, _us_eastern_offset_hours, local_to_utc_ts,
 )
 from edge.veto.gates import GateContext, VetoEngine
-from edge.veto.shadow_outcomes import ShadowOutcomeTracker, format_summary, reason_group
 
 T = 1_800_000_000.0  # arbitrary release time
 
@@ -123,50 +120,3 @@ def test_basis_eps_old_vs_new_differ_as_audited():
     hist = np.array([0.0, 1.0, -1.0, 0.5, -0.5] * 12, dtype=np.float32)
     z_old, z_new = robust_zscore(4.0, hist, eps=2.5), robust_zscore(4.0, hist, eps=0.5)
     assert abs(z_new) > abs(z_old) and abs(z_new) > 2.5 >= abs(z_old) - 1.0
-
-
-def _dec(action="VETO", reasons=("G11_WIDE_SPREAD_15.2BPS",), conf=0.7, ts=None):
-    return SimpleNamespace(action=action, veto_reasons=list(reasons), conf_final=conf, ts=int((ts or time.time()) * 1000))
-
-
-def test_reason_group_strips_numbers():
-    assert reason_group(["G11_WIDE_SPREAD_15.2BPS"]) == "G11_WIDE_SPREAD_BPS"
-    assert reason_group([]) == ""
-    assert reason_group(["VETO_SUBSCORE_FLOOR_RAIL_76.0_LT_80"]) == "VETO_SUBSCORE_FLOOR_RAIL_LT"
-
-
-def test_shadow_tracker_tp_sl_expiry_and_summary(tmp_path):
-    db = str(tmp_path / "so.db")
-    tr = ShadowOutcomeTracker(db, horizon_s=3600.0, cost_bps=10.0)
-    t0 = time.time()
-    short_win, short_loss, short_exp = _cand(tag="-w"), _cand(tag="-l"), _cand(tag="-x")
-    for c in (short_win, short_loss, short_exp):
-        assert tr.record("sol_usdt", c, _dec(), t0)
-    assert not tr.record("sol_usdt", short_win, _dec(), t0)  # duplicate sig_id ignored
-    tr.on_price("sol_usdt", 99.0, t0 + 10)       # no touch yet (entry 100, tp 98.08, sl 101.6)
-    tr.on_price("sol_usdt", 98.0, t0 + 20)       # all three hit TP1 together
-    rows = ShadowOutcomeTracker.summary(db, 1.0)
-    assert rows and rows[0]["wins"] == 3 and rows[0]["losses"] == 0
-    # SL wins; and expiry marks to market
-    c2, c3 = _cand(tag="-sl"), _cand(tag="-exp")
-    tr.record("sol_usdt", c2, _dec(), t0)
-    tr.on_price("sol_usdt", 101.7, t0 + 30)
-    tr.record("sol_usdt", c3, _dec("WATCHLIST"), t0)
-    tr.on_price("sol_usdt", 99.5, t0 + 7200)
-    by = {(r["action"]): r for r in ShadowOutcomeTracker.summary(db, 1.0)}
-    assert by["VETO"]["losses"] == 1 and by["WATCHLIST"]["expired"] == 1
-    assert "avgR=" in format_summary(ShadowOutcomeTracker.summary(db, 1.0), 1.0)
-
-
-def test_shadow_tracker_restart_restores_open_rows_and_fails_soft(tmp_path):
-    db = str(tmp_path / "so.db")
-    t0 = time.time()
-    a = ShadowOutcomeTracker(db, horizon_s=3600.0)
-    c = _cand()
-    assert a.record("sol_usdt", c, _dec(), t0)
-    b = ShadowOutcomeTracker(db, horizon_s=3600.0)  # simulated restart
-    b.on_price("sol_usdt", 98.0, t0 + 5)
-    assert ShadowOutcomeTracker.summary(db, 1.0)[0]["wins"] == 1
-    bad = ShadowOutcomeTracker(os.path.join(str(tmp_path), "no", "dir", "x.db"))
-    assert bad.record("k", c, _dec(), t0) is False
-    bad.on_price("k", 1.0)  # must not raise

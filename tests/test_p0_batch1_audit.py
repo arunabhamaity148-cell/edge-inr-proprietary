@@ -198,10 +198,6 @@ async def test_p0_1_strategist_s2_to_s6_aligned_with_binance_venue(monkeypatch):
         "edge.strategist.main.CoilReleaseScanner.evaluate",
         staticmethod(lambda **_kw: None),
     )
-    monkeypatch.setattr(
-        "edge.strategist.main.PositioningFadeScanner.evaluate",
-        staticmethod(lambda **_kw: None),
-    )
     monkeypatch.setattr("edge.strategist.main.evaluate_i6_sweep_pattern", lambda **_kw: (False, 0.0))
 
     base_ms = 1_763_625_600_000
@@ -285,9 +281,9 @@ def test_p0_5_vps_load_guards_and_ingest_closed_bar_filter():
     assert "v2.tick.>" not in health_main_text
 
     tracker_main_text = Path("edge/tracker/main.py").read_text(encoding="utf-8")
-    assert "default_max_mb=320" in tracker_main_text
+    assert "default_max_mb=220" in tracker_main_text
     tracker_svc_text = Path("deploy/edge-tracker.service").read_text(encoding="utf-8")
-    assert "MemoryMax=320M" in tracker_svc_text
+    assert "MemoryMax=220M" in tracker_svc_text
 
     ingest_main_text = Path("edge/ingest/main.py").read_text(encoding="utf-8")
     assert "if not bar.is_closed:" in ingest_main_text

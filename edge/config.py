@@ -50,8 +50,8 @@ class DatabaseConfig:
     wal_mode: bool = True
     busy_timeout_ms: int = 5000
     mmap_size_bytes: int = 0  # Disable mmap so shared pages don't trip MemoryBreaker
-    cache_size: int = -16000  # 16 MB negative page cache cap
-    journal_size_limit: int = 33554432  # 32 MB WAL cap  # 8 MB negative page cache (Blueprint §1.7)
+    cache_size: int = -8000  # 8 MB negative page cache cap; applied by every SQLite connection
+    journal_size_limit: int = 33554432  # 32 MB WAL cap
 
 
 @dataclass(frozen=True)
@@ -204,8 +204,8 @@ class TelegramConfig:
 
 @dataclass(frozen=True)
 class SystemResourceConfig:
-    memory_high_mb: int = 240  # Soft limit (Blueprint §5.2)
-    memory_max_mb: int = 320  # Hard cgroup limit (Blueprint §5.2)
+    memory_high_mb: int = 180  # Soft limit for edge-tracker
+    memory_max_mb: int = 220  # Hard cgroup limit for edge-tracker
     memory_kill_ratio: float = 0.85  # Restart at 85% of MemoryMax (Blueprint §1.4)
 
 @dataclass(frozen=True)

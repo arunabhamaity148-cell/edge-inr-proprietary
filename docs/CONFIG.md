@@ -1,6 +1,6 @@
 # Configuration
 
-Source of truth for live values: `config/edge.yaml`. This cleanup does not change those values.
+Source of truth for live values: `config/edge.yaml`. A/B flag values are unchanged. `db.cache_size` is now `-8000`, matching the value connections already applied.
 
 Environment overrides live in `/opt/edge/.env`. The install template is `deploy/.env.example`.
 
@@ -11,7 +11,7 @@ Environment overrides live in `/opt/edge/.env`. The install template is `deploy/
 | `env` | `paper` | Paper mode. Keep this until the runbook checklist is met. |
 | `execution_mode` | `paper` | Manual journal only. |
 | `db.path` | `/var/lib/edge/edge.db` | SQLite file. |
-| `db.cache_size` | `-16000` | Loaded into config, **not applied**. Connections hardcode `cache_size=-8000`. |
+| `db.cache_size` | `-8000` | Source of truth. Every SQLite connection applies this PRAGMA. |
 | `nats.url` | `nats://127.0.0.1:4222` | Loopback only. |
 
 ## Universe
@@ -66,12 +66,12 @@ Environment overrides live in `/opt/edge/.env`. The install template is `deploy/
 | `sniper_v13.enabled` | `true` | Sniper floors and fire threshold apply. |
 | `sniper_v13.fire_t1_min_score` | `85.0` | With sniper on, T1 needs score `>= 0.85`. |
 | `sniper_v13.send_t2_to_telegram` | `false` | `FIRE_T2` stays in SQLite and is not sent. |
-| `sniper_v13.ab_basis_eps_v2` | `false` | Live basis z keeps eps 2.5; shadow-logs the 0.5 path. |
+| `sniper_v13.ab_basis_eps_v2` | `false` | Live basis z keeps eps 2.5. |
 | `sniper_v13.ab_s3_s6_feasibility_v2` | `false` | S3/S6 keep the legacy 3.0R feasibility check. |
 | `sniper_v13.ab_funding_z_unify` | `false` | Canonical funding-z path stays off. |
-| `sniper_v13.ab_macro_calendar_enforce` | `false` | Macro calendar shadow-logs only. |
-| `sniper_v13.ab_s4_enabled` | `true` | S4 scanner runs. Code still keeps S4 shadow-only. |
-| `sniper_v13.ab_s4_symmetric_funding_z` | `false` | Negative-funding S4 path stays off. |
+| `sniper_v13.ab_macro_calendar_enforce` | `false` | Macro phase is computed and not enforced. |
+| `sniper_v13.ab_s4_enabled` | `true` | Ignored. S4 is disabled in code and cannot emit. |
+| `sniper_v13.ab_s4_symmetric_funding_z` | `false` | Unused while S4 is disabled. |
 | `sniper_v13.max_daily_signals` | `3` | Daily signal budget. |
 | `sniper_v13.min_liq_buffer_ratio` | `2.30` | Extra sniper liquidation-buffer check. |
 

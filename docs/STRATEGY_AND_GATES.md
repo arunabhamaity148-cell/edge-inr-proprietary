@@ -13,7 +13,7 @@ Values below are the live `config/edge.yaml` settings and the code that reads th
 | S1 | 1m OU update, 1h fallback | CoinDCX mid versus Binance mid. Skips if CoinDCX price is missing or older than 30s. |
 | S2 | 15m close | Sweep / reclaim with sniper wick, CLV, and RVOL filters. |
 | S3 | 15m close | Compression then breakout. Feasibility v2 flag is off, so the legacy 3.0R check remains. |
-| S4 | 15m close | Scanner runs because `ab_s4_enabled` is true. Candidates are logged as `S4_SHADOW_ONLY` and never published, journaled as PENDING, or sent to Telegram. |
+| S4 | 15m close | Disabled in code. The strategist does not evaluate S4. Tracker and Telegram drop any S4 payload. YAML `ab_s4_enabled` stays `true` and is ignored. |
 | S5 | 15m close | VWAP extension then reclaim, with ADX / KER regime blocks. |
 | S6 | 15m close | Opening range on fixed UTC sessions: ASIA 00:00, LONDON 07:00, NY 13:30. Not London/NY daylight-saving clocks. |
 
@@ -52,7 +52,7 @@ Implementation is `edge/veto/gates.py`. Header comments in that file still descr
 | G12 | ADV participation. |
 | G13 | Friction versus gross edge. |
 | G14 | Weekend UTC hard-vetoes S3. Weekday dead zone 02:30–06:30 IST applies a 0.65x size scale when spread and depth already passed. |
-| G15 | News guard and macro blackout. Macro enforce flag is off, so calendar actions shadow-log. |
+| G15 | News guard and macro blackout. Macro enforce flag is off, so calendar phase does not change the decision. |
 | G16 | ADL top-band veto. |
 | G17 | Cluster, C2 same-direction, same-direction crypto, and net BTC-beta caps. |
 | G18 | Killswitch or PnL ledger halt. Ledger limits are daily -3%, weekly -6%, monthly -10%. |

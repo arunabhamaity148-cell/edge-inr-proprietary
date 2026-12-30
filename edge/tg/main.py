@@ -54,7 +54,7 @@ async def main() -> None:
         logger.critical(f"[TG_BRIDGE] Failed to read killswitch from DB on startup, failing closed: {exc}")
     last_tg_event_ts = time.time()
 
-    breaker = MemoryBreaker(memory_max_mb=250, kill_ratio=0.78, proc_name="P8:tg.bridge")
+    breaker = MemoryBreaker(memory_max_mb=210, kill_ratio=0.78, proc_name="P8:tg.bridge")
 
     async def heartbeat_loop() -> None:
         logger.info("[TG_BRIDGE] Heartbeat loop started (proc=P8:tg.bridge).")

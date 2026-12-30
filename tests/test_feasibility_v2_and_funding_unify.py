@@ -1,5 +1,4 @@
 """S3/S6 feasibility v2 (real TP2 multiple) and canonical funding z. Both flag-gated, default off."""
-import logging
 import math
 from collections import deque
 from types import SimpleNamespace
@@ -77,15 +76,13 @@ def test_scanner_level_legacy_gate_unchanged_with_flag_off():
     assert _london_run(0.4) is None          # SL 1.35 vs 3.5*0.4: legacy rejects (existing behaviour)
 
 
-def test_scanner_obeys_evaluator_and_logs_shadow_case(monkeypatch, caplog):
+def test_scanner_obeys_evaluator(monkeypatch):
     from edge.execution.cost_model import BreakoutFeasibility  # noqa: PLC0415
     from edge.strategies import s6_orb  # noqa: PLC0415
 
     monkeypatch.setattr(s6_orb, "evaluate_breakout_feasibility",
                         lambda *a, **k: BreakoutFeasibility(False, False, True, 0.8, 0.13, 0.01))
-    with caplog.at_level(logging.INFO, logger="edge.strategies.s6"):
-        assert _london_run(2.5) is None      # evaluator says not passed -> scanner must reject
-    assert any("[S3-S6-SHADOW]" in r.getMessage() for r in caplog.records)
+    assert _london_run(2.5) is None      # evaluator says not passed -> scanner must reject
 
     monkeypatch.setattr(s6_orb, "evaluate_breakout_feasibility",
                         lambda *a, **k: BreakoutFeasibility(True, False, True, 0.8, 0.13, 0.01))

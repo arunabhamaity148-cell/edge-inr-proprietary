@@ -338,12 +338,6 @@ class S6ORBScanner:
                     max_atr_1h_mult=float(getattr(sniper_cfg, "s3s6_tp2_atr1h_mult", 3.5) or 3.5),
                 )
                 if not feas.passed:
-                    if feas.v2_ok and not feas.legacy_ok:
-                        logger.info(
-                            f"[S3-S6-SHADOW] S6 {pair}: legacy feasibility rejected a triggered setup that v2 would pass "
-                            f"(atr1h/sl={feas.atr_to_sl:.2f}, need>={_tp2_r / 3.5:.2f} v2 vs {3.0 / 3.5:.2f} legacy; "
-                            f"p_touch tp1={feas.p_touch_tp1:.2f} tp2={feas.p_touch_tp2:.2f}; ab_s3_s6_feasibility_v2=false)"
-                        )
                     continue
 
             b0 = evaluate_b0_cost_gate(pair, entry_px, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)

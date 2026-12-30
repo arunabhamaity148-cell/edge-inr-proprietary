@@ -793,8 +793,7 @@ class VetoEngine:
             penalties["G15_MACRO_BLACKOUT"] = 0.0
             penalties["G15_ADVERSE_NEWS"] = 0.0
 
-        # G15M: scheduled-macro phase (FOMC/CPI/NFP/PCE/PPI). Enforced only behind the A/B flag;
-        # when off, the veto service shadow-logs what this block would have done.
+        # G15M: scheduled-macro phase (FOMC/CPI/NFP/PCE/PPI). Enforced only when ab_macro_calendar_enforce is true.
         if (
             ctx.macro_phase != "NONE"
             and bool(getattr(getattr(self.config, "sniper_v13", None), "ab_macro_calendar_enforce", False))

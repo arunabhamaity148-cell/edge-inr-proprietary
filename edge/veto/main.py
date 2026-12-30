@@ -62,12 +62,11 @@ from edge.common.instruments import InstrumentRegistry
 from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
 from edge.common.logger import log_decode_error
 from edge.config import load_config
-from edge.features.funding_z import canonical_funding_z, funding_bucket
+from edge.features.funding_z import canonical_funding_z
 from edge.features.indicators import robust_zscore
 from edge.health.watchdog import normalize_proc_name
 from edge.news.harvester import NewsIntensityTracker
 from edge.news.macro_calendar import MacroCalendar
-from edge.veto.shadow_outcomes import ShadowOutcomeTracker
 from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import KillFunnelTracker, get_db_connection
 from edge.features.sniper_edges import BTCLeadLagState
@@ -133,7 +132,6 @@ class VetoService:
         self._news_clearance_ts: float = 0.0
         self._macro_blackout_until: float = 0.0
         self._macro_cal: MacroCalendar = MacroCalendar([])
-        self._shadow_tracker: ShadowOutcomeTracker | None = None
         self._news_tracker = NewsIntensityTracker()
         self._btc_prices: deque[tuple[float, float]] = deque(maxlen=240)
         self._last_btc_sample_ts: float = 0.0
@@ -267,7 +265,9 @@ class VetoService:
         try:
             conn = sqlite3.connect(str(p), timeout=5.0)
             conn.execute("PRAGMA busy_timeout=5000;")
-            conn.execute("PRAGMA cache_size = -8000;")
+            from edge.store.sqlite_util import sqlite_cache_size
+
+            conn.execute(f"PRAGMA cache_size = {sqlite_cache_size()};")
             conn.execute("PRAGMA mmap_size=0;")
             # 1. Open positions (ACTIVE / PENDING / TP1_HIT / TP2_HIT)
             cur = conn.execute("SELECT count(*) FROM signals WHERE state IN ('ACTIVE', 'PENDING', 'TP1_HIT', 'TP2_HIT');")
@@ -352,7 +352,9 @@ class VetoService:
         try:
             conn = sqlite3.connect(str(p), timeout=5.0)
             conn.execute("PRAGMA busy_timeout=5000;")
-            conn.execute("PRAGMA cache_size = -8000;")
+            from edge.store.sqlite_util import sqlite_cache_size
+
+            conn.execute(f"PRAGMA cache_size = {sqlite_cache_size()};")
             conn.execute("PRAGMA mmap_size=0;")
             risk_cfg = getattr(self.engine.config, "risk", None)
             base_r = float(getattr(risk_cfg, "base_risk_pct", None) or getattr(risk_cfg, "default_risk_pct", 0.005) or 0.005)
@@ -601,8 +603,6 @@ class VetoService:
                 self._last_beta_sample_ts[norm] = now
             if "btc" in norm:
                 self._record_btc_price(now, mark.mark_price)
-            if self._shadow_tracker is not None:
-                self._shadow_tracker.on_price(norm, float(mark.mark_price), now)
             self._last_event_ts = now
         except Exception as e:
             log_decode_error(logger, f"[VETO] Mark decode error: {e}")
@@ -796,20 +796,8 @@ class VetoService:
             if (fr_raw is not None and f_hist is not None and len(f_hist) >= 30)
             else 0.0
         )
-        _fz_canon = canonical_funding_z(fr_raw, f_hist)
         if bool(getattr(getattr(self.engine.config, "sniper_v13", None), "ab_funding_z_unify", False)):
-            funding_z = _fz_canon
-        else:
-            _vc = getattr(self.engine.config, "veto", None)
-            _pen = float(getattr(_vc, "funding_abs_z_penalty", 2.0))
-            _hard = float(getattr(_vc, "funding_abs_z_hard", 3.0))
-            _b_old, _b_new = funding_bucket(funding_z, _pen, _hard), funding_bucket(_fz_canon, _pen, _hard)
-            if _b_old != _b_new:
-                logger.info(
-                    f"[FUNDING-Z-SHADOW] {norm}: legacy z={funding_z:.2f} ({_b_old}) vs canonical z={_fz_canon:.2f} ({_b_new}); "
-                    "ab_funding_z_unify=false"
-                )
-                self.kill_funnel.record(candidate.strat, f"FUNDING_Z_SHADOW_{_b_old}_TO_{_b_new}")
+            funding_z = canonical_funding_z(fr_raw, f_hist)
 
         # 5. Live SQLite context queries (open_positions, signals_this_week, opposite_position_exists, cluster_aggregate_risk_pct) (P1-4)
         if db_risk_metrics is not None:
@@ -894,17 +882,10 @@ class VetoService:
         b_hist = self._basis_history.get((exec_venue, norm), self._basis_history.get(("binance", norm)))
         if b_hist is not None and len(b_hist) >= 30 and basis_bps is not None:
             _b_arr = np.array(b_hist, dtype=np.float32)
-            z_old = round(float(robust_zscore(basis_bps, _b_arr, eps=2.5)), 2)
-            z_new = round(float(robust_zscore(basis_bps, _b_arr, eps=0.5)), 2)
             if bool(getattr(getattr(self.engine.config, "sniper_v13", None), "ab_basis_eps_v2", False)):
-                basis_ann_z = z_new
+                basis_ann_z = round(float(robust_zscore(basis_bps, _b_arr, eps=0.5)), 2)
             else:
-                basis_ann_z = z_old
-                if abs(z_new) > 2.5 >= abs(z_old):
-                    logger.info(
-                        f"[BASIS-EPS-SHADOW] {norm}: z(eps=0.5)={z_new:.2f} would trigger G09; live z(eps=2.5)={z_old:.2f}"
-                    )
-                    self.kill_funnel.record(candidate.strat, "BASIS_EPS_SHADOW_WOULD_TRIGGER")
+                basis_ann_z = round(float(robust_zscore(basis_bps, _b_arr, eps=2.5)), 2)
 
         # P2-3: Fix adv_ratio unit mismatch and compute real effective_leverage
         usdt_rate = (
@@ -1182,42 +1163,6 @@ class VetoService:
         except Exception:
             return {}
 
-    def _shadow_record(self, cand: Candidate, decision: VetoDecision) -> None:
-        """Register every evaluated candidate for hypothetical-outcome tracking. Never raises."""
-        try:
-            if self._shadow_tracker is not None:
-                key = _norm_sym(cand.pair, venue=cand.venue.lower())
-                self._shadow_tracker.record(key, cand, decision, decision.ts / 1000.0)
-        except Exception as exc:
-            log_decode_error(logger, f"[SHADOW] record failed: {exc}")
-
-    def _shadow_score_v2(self, cand: Candidate, ctx: GateContext, decision: VetoDecision) -> None:
-        """Shadow-only: log what score v2 / the trend gate would have done. Never alters the decision."""
-        try:
-            from edge.scoring.score_v2 import append_jsonl, compute_shadow_v2
-
-            rec = compute_shadow_v2(cand, ctx, decision, self.engine.scorer)
-            self.kill_funnel.record(cand.strat, f"V2SHADOW_{rec['effect']}")
-            if rec["macro_phase"] != "NONE" and not bool(
-                getattr(getattr(self.engine.config, "sniper_v13", None), "ab_macro_calendar_enforce", False)
-            ):
-                self.kill_funnel.record(cand.strat, f"MACRO_SHADOW_{rec['macro_phase']}")
-                logger.info(
-                    f"[MACRO-SHADOW] {cand.sig_id}: phase={rec['macro_phase']} event={rec['macro_event']} "
-                    f"size_mult={rec['macro_size_mult']:.2f} would_block={rec['macro_would_block']} live={rec['action_live']}"
-                )
-            if rec["effect"] != "SAME":
-                logger.info(
-                    f"[SCORE-V2-SHADOW] {cand.sig_id}: live={rec['action_live']}({rec['conf_final_live']:.2f}) "
-                    f"v2={rec['action_v2']}({rec['conf_final_v2']:.2f}) counter_trend={rec['counter_trend']} "
-                    f"btc_confirm={rec['btc_confirm']} flow_confirm={rec['flow_confirm']}"
-                )
-            path = getattr(self, "_shadow_v2_path", None)
-            if path:
-                append_jsonl(path, rec)
-        except Exception as exc:  # shadow code must never break live evaluation
-            log_decode_error(logger, f"[SCORE-V2-SHADOW] failed: {exc}")
-
     def _is_deliverable(self, action: str) -> bool:
         """True if this decision reaches the trader (T2 only when send_t2_to_telegram is enabled)."""
         if action != "FIRE_T2":
@@ -1290,8 +1235,6 @@ class VetoService:
             ctx.signal_conflict = has_conflict
             ctx.signal_conflict_reason = conflict_reason
             decision = self.engine.evaluate(cand, ctx)
-            self._shadow_score_v2(cand, ctx, decision)
-            self._shadow_record(cand, decision)
 
             if decision.passed:
                 self.kill_funnel.record(cand.strat, decision.action)
@@ -1389,13 +1332,7 @@ async def main() -> None:
     await pnl_ledger.initialize()
     svc = VetoService(engine, ledger, bus, pnl_ledger=pnl_ledger)
     if cfg.env != "test":
-        import os as _os2
-
-        svc._shadow_v2_path = _os2.path.join(_os2.path.dirname(cfg.db.path) or ".", "score_v2_shadow.jsonl")
         svc._macro_cal = MacroCalendar.load()
-        svc._shadow_tracker = ShadowOutcomeTracker(
-            _os2.path.join(_os2.path.dirname(cfg.db.path) or ".", "shadow_outcomes.db")
-        )
     await svc.load_killswitch_state()
     breaker = MemoryBreaker(memory_max_mb=125, kill_ratio=0.80, proc_name="P7:veto")
 

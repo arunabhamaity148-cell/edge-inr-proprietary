@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
+from edge.store.sqlite_util import sqlite_cache_size
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
@@ -208,14 +210,14 @@ async def get_db_connection(db_path: str | Path) -> AsyncIterator[aiosqlite.Conn
     """Centralized async SQLite connection factory (R20, P1-40).
 
     Applies WAL mode, busy_timeout=5000ms, synchronous=NORMAL, foreign_keys=ON,
-    16MB cache cap, 32MB journal cap, and mmap_size=0 on EVERY connection.
+    configured cache_size, 32MB journal cap, and mmap_size=0 on EVERY connection.
     """
     path = Path(db_path)
     async with aiosqlite.connect(path) as conn:
         await conn.execute("PRAGMA busy_timeout=10000;")
         await conn.execute("PRAGMA synchronous=NORMAL;")
         await conn.execute("PRAGMA foreign_keys=ON;")
-        await conn.execute("PRAGMA cache_size=-8000;")
+        await conn.execute(f"PRAGMA cache_size={sqlite_cache_size()};")
         await conn.execute("PRAGMA journal_size_limit=33554432;")
         await conn.execute("PRAGMA mmap_size=0;")
         yield conn
@@ -243,6 +245,7 @@ class Database:
         """Initialize SQLite tables and performance PRAGMAs with safe column migrations."""
         async with self.connect() as db:
             await db.executescript(SCHEMA_SQL)
+            await db.execute(f"PRAGMA cache_size={sqlite_cache_size()};")
             # Automatic schema migration for existing databases
             migrations = [
                 "ALTER TABLE metrics ADD COLUMN tick_rate REAL DEFAULT 0.0;",

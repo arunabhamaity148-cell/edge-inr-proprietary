@@ -92,7 +92,7 @@ systemctl is-active nats-tunnel edge-news edge-veto edge-tracker edge-tg edge-wa
 journalctl -u edge-veto -n 40 --no-pager
 ```
 
-If a unit file changed:
+If a unit file changed, copy the units and reload before restart. This production pass changes `edge-tracker.service` and `edge-tg.service` on VPS-B:
 
 ```bash
 sudo cp /opt/edge/deploy/*.service /etc/systemd/system/
