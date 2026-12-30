@@ -204,8 +204,8 @@ class TelegramConfig:
 
 @dataclass(frozen=True)
 class SystemResourceConfig:
-    memory_high_mb: int = 180  # Soft limit for edge-tracker
-    memory_max_mb: int = 220  # Hard cgroup limit for edge-tracker
+    memory_high_mb: int = 240  # Soft limit for edge-tracker
+    memory_max_mb: int = 320  # Hard cgroup limit for edge-tracker
     memory_kill_ratio: float = 0.85  # Restart at 85% of MemoryMax (Blueprint §1.4)
 
 @dataclass(frozen=True)

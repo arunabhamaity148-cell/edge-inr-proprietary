@@ -27,7 +27,7 @@ from edge.bus.subjects import (
     SUBJECT_TRACKER_EVENT,
     SUBJECT_VETO_DECISION,
 )
-from edge.common.logger import MemoryBreaker, get_rss_kb, setup_logger
+from edge.common.logger import MemoryBreaker, get_rss_kb, resolve_memory_limit, setup_logger
 from edge.common.logger import log_decode_error
 from edge.config import load_config
 from edge.store.db import init_db
@@ -54,7 +54,20 @@ async def main() -> None:
         logger.critical(f"[TG_BRIDGE] Failed to read killswitch from DB on startup, failing closed: {exc}")
     last_tg_event_ts = time.time()
 
-    breaker = MemoryBreaker(memory_max_mb=210, kill_ratio=0.78, proc_name="P8:tg.bridge")
+    tg_max_mb, tg_limit_source = resolve_memory_limit(
+        None,
+        default_max_mb=280,
+        env_var="EDGE_TG_MEMORY_MAX_MB",
+    )
+    tg_kill_ratio = 0.78
+    logger.info(
+        "[TG_BRIDGE] MemoryBreaker limit %s MB source=%s kill_ratio=%.2f threshold_kb=%s",
+        tg_max_mb,
+        tg_limit_source,
+        tg_kill_ratio,
+        int(tg_max_mb * 1024 * tg_kill_ratio),
+    )
+    breaker = MemoryBreaker(memory_max_mb=tg_max_mb, kill_ratio=tg_kill_ratio, proc_name="P8:tg.bridge")
 
     async def heartbeat_loop() -> None:
         logger.info("[TG_BRIDGE] Heartbeat loop started (proc=P8:tg.bridge).")

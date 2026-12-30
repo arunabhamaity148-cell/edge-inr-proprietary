@@ -48,7 +48,7 @@ from edge.bus.subjects import (
     SUBJECT_V2_VETO,
     SUBJECT_VETO_DECISION,
 )
-from edge.common.logger import MemoryBreaker, get_rss_kb, resolve_memory_max_mb, setup_logger
+from edge.common.logger import MemoryBreaker, get_rss_kb, resolve_memory_limit, setup_logger
 from edge.config import load_config
 from edge.risk.pnl_ledger import PnLLedger
 from edge.store.db import Database, init_db
@@ -409,9 +409,9 @@ async def main() -> None:
         svc.paused = True
         logger.critical(f"[TRACKER] Failed to read killswitch from DB on startup, failing closed: {exc}")
 
-    tracker_max_mb = resolve_memory_max_mb(
+    tracker_max_mb, tracker_limit_source = resolve_memory_limit(
         getattr(getattr(cfg, "resources", None), "memory_max_mb", None),
-        default_max_mb=220,
+        default_max_mb=320,
         env_var="EDGE_TRACKER_MEMORY_MAX_MB",
     )
     tracker_kill_ratio = 0.74
@@ -425,6 +425,13 @@ async def main() -> None:
                     break
             except ValueError as exc:
                 logger.warning(f"[TRACKER] Ignoring invalid {ratio_env}='{raw_ratio}': {exc}")
+    logger.info(
+        "[TRACKER] MemoryBreaker limit %s MB source=%s kill_ratio=%.2f threshold_kb=%s",
+        tracker_max_mb,
+        tracker_limit_source,
+        tracker_kill_ratio,
+        int(tracker_max_mb * 1024 * tracker_kill_ratio),
+    )
     breaker = MemoryBreaker(
         memory_max_mb=tracker_max_mb,
         kill_ratio=tracker_kill_ratio,

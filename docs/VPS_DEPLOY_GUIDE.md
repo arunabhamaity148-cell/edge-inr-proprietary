@@ -5,144 +5,126 @@ Hosts:
 - `amd-micro-1` = VPS-A: `edge-nats`, `edge-ingest`, `edge-features`, `edge-strategist`
 - `amd-micro-2` = VPS-B: `nats-tunnel`, `edge-news`, `edge-veto`, `edge-tracker`, `edge-tg`, `edge-watchdog`
 
-Git checkout: `/root/edge-repo`. Live tree: `/opt/edge`. Database: `/var/lib/edge/edge.db`. Secrets: `/opt/edge/.env`.
+Live tree on the current hosts: `/opt/edge`, owned and run as `ubuntu`, with the virtualenv at `/opt/edge/.venv`. Database: `/var/lib/edge/edge.db`. Secrets: `/opt/edge/.env`.
 
-This cleanup PR must not be merged until the owner decides. Deploy from the branch only if the owner asks. The commands below assume `main` after a later merge, or a named branch/tag.
+Repo unit files still say `User=trader`. That matches `install.sh`, not every live host. Do not copy `deploy/*.service` over a running host unless the unit `User=` matches that host. A blind copy can stop every service.
 
-## Fresh install
-
-VPS-A:
-
-```bash
-apt-get update -y && apt-get install -y git curl ufw rsync
-git clone -b main https://github.com/arunabhamaity148-cell/edge-inr-proprietary.git /root/edge-repo
-cd /root/edge-repo
-sudo bash install.sh --role vps-a
-```
-
-VPS-B:
-
-```bash
-apt-get update -y && apt-get install -y git curl autossh ufw rsync
-git clone -b main https://github.com/arunabhamaity148-cell/edge-inr-proprietary.git /root/edge-repo
-cd /root/edge-repo
-sudo bash install.sh --role vps-b
-```
-
-`install.sh` copies `deploy/.env.example` to `/opt/edge/.env` only when that file is missing. Edit secrets, then:
-
-```bash
-sudo chmod 600 /opt/edge/.env
-sudo chown trader:trader /opt/edge/.env
-```
-
-Start VPS-A:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now edge-nats edge-ingest edge-features edge-strategist
-```
-
-Start VPS-B after the tunnel key is in place:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now nats-tunnel
-nc -zv 127.0.0.1 4222
-sudo systemctl enable --now edge-news edge-veto edge-tracker edge-tg edge-watchdog
-```
+Do not merge this hotfix until the owner decides.
 
 ## Everyday deploy
 
-Tag the current live commit before copying new code.
+Run as `ubuntu` on each node. Tag the live commit first.
 
-VPS-A (`amd-micro-1`):
+### VPS-A (`amd-micro-1`)
 
 ```bash
-cd /root/edge-repo
-git fetch origin
-git rev-parse HEAD | sudo tee /root/edge-pre-deploy.sha
+cd /opt/edge
+git rev-parse HEAD | tee /opt/edge/pre-deploy.sha
 git tag -f pre-deploy-$(date +%Y%m%d-%H%M%S)
 git pull --ff-only origin main
-sudo rsync -a --delete \
-  --exclude='.git' --exclude='.env' --exclude='.ssh/' --exclude='data/' \
-  --exclude='venv' --exclude='.venv' --exclude='__pycache__' \
-  /root/edge-repo/ /opt/edge/
-sudo chown -R trader:trader /opt/edge
+.venv/bin/python -c "import edge.ingest.main, edge.features.main, edge.strategist.main; print('imports ok')"
 sudo systemctl restart edge-ingest edge-features edge-strategist
 systemctl is-active edge-nats edge-ingest edge-features edge-strategist
 journalctl -u edge-strategist -n 40 --no-pager
 ```
 
-VPS-B (`amd-micro-2`):
+### VPS-B (`amd-micro-2`)
 
 ```bash
-cd /root/edge-repo
-git fetch origin
-git rev-parse HEAD | sudo tee /root/edge-pre-deploy.sha
+cd /opt/edge
+git rev-parse HEAD | tee /opt/edge/pre-deploy.sha
 git tag -f pre-deploy-$(date +%Y%m%d-%H%M%S)
 git pull --ff-only origin main
-sudo rsync -a --delete \
-  --exclude='.git' --exclude='.env' --exclude='.ssh/' --exclude='data/' \
-  --exclude='venv' --exclude='.venv' --exclude='__pycache__' \
-  /root/edge-repo/ /opt/edge/
-sudo chown -R trader:trader /opt/edge
+.venv/bin/python -c "import edge.news.main, edge.veto.main, edge.tracker.main, edge.tg.main, edge.health.main; print('imports ok')"
 sudo systemctl restart edge-news edge-veto edge-tracker edge-tg edge-watchdog
 systemctl is-active nats-tunnel edge-news edge-veto edge-tracker edge-tg edge-watchdog
-journalctl -u edge-veto -n 40 --no-pager
+journalctl -u edge-tg -u edge-tracker -n 40 --no-pager
 ```
 
-If a unit file changed, copy the units and reload before restart. This production pass changes `edge-tracker.service` and `edge-tg.service` on VPS-B:
+Do not copy `.env` or the SQLite database.
+
+## Memory caps
+
+`MemoryBreaker` reads the running cgroup `memory.max` first. `systemctl set-property` changes the cgroup, but the old breaker ignored that value. After this hotfix, the breaker follows the live cgroup cap.
+
+Apply cap changes with a drop-in. Do not replace the whole unit file.
 
 ```bash
-sudo cp /opt/edge/deploy/*.service /etc/systemd/system/
-sudo systemctl daemon-reload
+sudo systemctl edit edge-tracker
 ```
 
-Do not copy `.env` or `/var/lib/edge/edge.db` from the repo.
+```ini
+[Service]
+MemoryHigh=240M
+MemoryMax=320M
+```
 
-## Rollback by git tag
+```bash
+sudo systemctl edit edge-tg
+```
 
-Use the tag created immediately before the deploy. Existing repo tags include `v1.2.0` and `v1.3.1`. The owner also used `pre-grok-audit` on the previous deploy.
+```ini
+[Service]
+MemoryHigh=220M
+MemoryMax=280M
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart edge-tracker edge-tg
+systemctl show edge-tracker -p MemoryMax -p MemoryHigh
+systemctl show edge-tg -p MemoryMax -p MemoryHigh
+```
+
+Tracker baseline RSS is about 190 MB. Telegram baseline RSS is about 189 MB. Breaker thresholds must stay above that baseline and below `MemoryMax`.
+
+## Crash loop
+
+If `journalctl` shows `[OOM_BREAKER]` and exit 42, then `Start request repeated too quickly`:
+
+```bash
+sudo systemctl reset-failed edge-tracker edge-tg
+sudo systemctl restart edge-tracker edge-tg
+journalctl -u edge-tg -u edge-tracker -n 80 --no-pager
+```
+
+`/status` stays silent while `edge-tg` is down, because that process owns Telegram polling. Watchdog logs `[WATCHDOG_VPS_B_GAP]` when tracker or Telegram heartbeats stop. Watchdog does not kill the node for those two processes.
+
+## Rollback
+
+```bash
+TAG=pre-deploy-YYYYMMDD-HHMMSS
+cd /opt/edge
+git fetch origin --tags
+git checkout "$TAG"
+.venv/bin/python -c "import edge.tracker.main, edge.tg.main; print('imports ok')"
+```
 
 VPS-A:
 
 ```bash
-TAG=pre-deploy-YYYYMMDD-HHMMSS
-cd /root/edge-repo
-git fetch origin --tags
-git checkout "$TAG"
-sudo rsync -a --delete \
-  --exclude='.git' --exclude='.env' --exclude='.ssh/' --exclude='data/' \
-  --exclude='venv' --exclude='.venv' --exclude='__pycache__' \
-  /root/edge-repo/ /opt/edge/
-sudo chown -R trader:trader /opt/edge
 sudo systemctl restart edge-ingest edge-features edge-strategist
 ```
 
 VPS-B:
 
 ```bash
-TAG=pre-deploy-YYYYMMDD-HHMMSS
-cd /root/edge-repo
-git fetch origin --tags
-git checkout "$TAG"
-sudo rsync -a --delete \
-  --exclude='.git' --exclude='.env' --exclude='.ssh/' --exclude='data/' \
-  --exclude='venv' --exclude='.venv' --exclude='__pycache__' \
-  /root/edge-repo/ /opt/edge/
-sudo chown -R trader:trader /opt/edge
+sudo systemctl reset-failed edge-tracker edge-tg
 sudo systemctl restart edge-news edge-veto edge-tracker edge-tg edge-watchdog
 ```
 
 If the SHA was saved instead of a tag:
 
 ```bash
-git checkout "$(cat /root/edge-pre-deploy.sha)"
+git checkout "$(cat /opt/edge/pre-deploy.sha)"
 ```
 
-Then repeat the rsync and restart for that node. Return to `main` only after the rollback is confirmed:
+Return to `main` only after the rollback is confirmed:
 
 ```bash
 git checkout main
 ```
+
+## Fresh install note
+
+`install.sh` still creates a `trader` user and copies repo units. Use that path only on a new host that will actually run as `trader`. Existing `ubuntu` hosts should keep their current units and apply memory changes with drop-ins.

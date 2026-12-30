@@ -133,6 +133,7 @@ class Watchdog:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._last_tick_sample_time: float = time.time()
         self._last_re_alert_ts: float = 0.0
+        self._last_vps_b_gap_log_ts: float = 0.0
         self._last_cleanup_ts: float = 0.0
 
     def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
@@ -457,6 +458,23 @@ class Watchdog:
                 local_rss = get_process_rss_kb()
                 if local_rss > self.MEMORY_CRITICAL_KB and not self._kill_active:
                     await self._trigger_kill(f"WATCHDOG_LOCAL_OOM_{local_rss}KB")
+
+                # 1b. Telegram and tracker are not kill-critical, but a crash loop makes /status silent.
+                vps_b_gaps = []
+                for proc in ("P8:tg.bridge", "A8:tracker"):
+                    last_ts = self._last_heartbeat.get(proc)
+                    if last_ts is None:
+                        if (now - self._start_time) >= self.HEARTBEAT_TIMEOUT_S:
+                            vps_b_gaps.append(f"{proc} (never reported)")
+                    elif (now - last_ts) >= self.HEARTBEAT_TIMEOUT_S:
+                        vps_b_gaps.append(f"{proc} (gap={now - last_ts:.1f}s)")
+                if vps_b_gaps and (now - self._last_vps_b_gap_log_ts) >= 60.0:
+                    self._last_vps_b_gap_log_ts = now
+                    logger.critical(
+                        "[WATCHDOG_VPS_B_GAP] %s. /status stays silent while edge-tg is down. "
+                        "Check journalctl for exit 42 and systemd Start request repeated too quickly.",
+                        ", ".join(vps_b_gaps),
+                    )
 
                 # 2. Check heartbeat gaps for critical services (missed 3 heartbeats)
                 dead_procs = self.check_heartbeat_timeouts(now)

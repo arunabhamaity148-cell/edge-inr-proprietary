@@ -5,9 +5,11 @@ Wants=network-online.target
 Requires=nats-tunnel.service
 After=nats-tunnel.service
 StartLimitIntervalSec=300
-StartLimitBurst=5
+StartLimitBurst=10
 
 [Service]
+# User/Group must match the host account that owns /opt/edge.
+# Repo default is trader. Some hosts run these units as ubuntu; use a drop-in instead of copying this file blindly.
 User=trader
 Group=trader
 WorkingDirectory=/opt/edge
@@ -17,10 +19,10 @@ ExecStartPre=/bin/bash -c 'until nc -z 127.0.0.1 4222; do sleep 1; done'
 ExecStartPre=/bin/sleep 2
 ExecStart=/opt/edge/.venv/bin/python -u -m edge.tracker.main
 Restart=always
-RestartSec=5
+RestartSec=10
 Nice=5
-MemoryHigh=180M
-MemoryMax=220M
+MemoryHigh=240M
+MemoryMax=320M
 TasksMax=64
 LimitNOFILE=65536
 NoNewPrivileges=true

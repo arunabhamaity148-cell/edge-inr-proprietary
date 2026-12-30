@@ -35,7 +35,7 @@ Admin ids come from `TELEGRAM_ADMIN_CHAT_IDS`. Empty admin list fails closed.
 
 ## Health checks
 
-On each node:
+Run as `ubuntu` from `/opt/edge`.
 
 ```bash
 free -m
@@ -55,10 +55,23 @@ VPS-B:
 ```bash
 nc -zv 127.0.0.1 4222
 systemctl is-active nats-tunnel edge-news edge-veto edge-tracker edge-tg edge-watchdog
-journalctl -u edge-veto -u edge-tg -n 40 --no-pager
+journalctl -u edge-veto -u edge-tg -u edge-tracker -n 40 --no-pager
 ```
 
-`/status` should show 9/9 heartbeats when both nodes are healthy. Exit code 42 in a unit log is `MemoryBreaker`, not an unexplained crash. systemd restarts the unit.
+`/status` should show 9/9 heartbeats when both nodes are healthy. `/status` is answered only by `edge-tg`. If that unit is crash-looping or stopped by `Start request repeated too quickly`, Telegram stays silent. That is a dead poller, not a NATS or SQLite lock by itself.
+
+Exit code 42 is `MemoryBreaker`. The breaker threshold must stay above the normal RSS of about 190 MB for tracker and Telegram. Check the startup line `MemoryBreaker limit ... source=...`.
+
+## Deploy and rollback
+
+Use [VPS_DEPLOY_GUIDE.md](VPS_DEPLOY_GUIDE.md). Live hosts run from `/opt/edge` as `ubuntu`. Do not `cp` `deploy/*.service` over those units. Apply memory-cap changes with `systemctl edit` drop-ins.
+
+If a unit has stopped after repeated exit 42:
+
+```bash
+sudo systemctl reset-failed edge-tracker edge-tg
+sudo systemctl restart edge-tracker edge-tg
+```
 
 ## Emergency
 
@@ -72,7 +85,7 @@ journalctl -u edge-veto -u edge-tg -n 40 --no-pager
 ## SQLite backup
 
 ```bash
-sudo -u trader sqlite3 /var/lib/edge/edge.db ".backup '/var/lib/edge/edge_backup_$(date +%Y%m%d_%H%M%S).db'"
+sqlite3 /var/lib/edge/edge.db ".backup '/var/lib/edge/edge_backup_$(date +%Y%m%d_%H%M%S).db'"
 ```
 
 ## Paper to live
