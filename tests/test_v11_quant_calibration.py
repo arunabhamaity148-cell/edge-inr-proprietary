@@ -34,7 +34,6 @@ from edge.news.harvester import NewsIntensityTracker
 from edge.news.lexer import NewsLexer, classify_news_scope
 from edge.strategies.confluence import detect_sweep_reclaim
 from edge.strategies.s1_basis import BasisSnapScanner
-from edge.strategies.s2_sweep import SweepFailScanner
 from edge.strategies.s3_coil import CoilReleaseScanner
 from edge.strategies.s5_vwap import S5VWAPScanner
 from edge.strategies.s6_orb import S6ORBScanner
@@ -224,7 +223,7 @@ def test_v11_b0_cost_gate_and_tp2_feasibility() -> None:
     assert check_tp2_feasibility(1.0, float("nan")) is False
 
 
-def test_v11_s2_sweep_s3_coil_and_shared_sweep_reclaim() -> None:
+def test_v11_s3_coil_and_shared_sweep_reclaim() -> None:
     # Shared Sweep_d(t) Short & Long boundaries
     opens = [100.0] * 21
     highs = [100.2] * 21
@@ -238,27 +237,6 @@ def test_v11_s2_sweep_s3_coil_and_shared_sweep_reclaim() -> None:
     lows[-1] = 100.50
     swept, extreme = detect_sweep_reclaim(-1, opens, highs, lows, closes, atr15=1.0)
     assert swept is True and extreme == 101.50
-
-    # S2-SWEEP respects ADX_1h < 34 and stale OI neutral
-    h_15 = np.full(35, 95300.0)
-    l_15 = np.full(35, 94700.0)
-    o_15 = np.full(35, 95000.0)
-    c_15 = np.full(35, 95050.0)
-    v_15 = np.full(35, 100.0)
-    h_15[18] = 95500.0
-    o_15[-1], c_15[-1], h_15[-1], l_15[-1] = 95400.0, 95250.0, 96050.0, 95100.0
-    assert (
-        SweepFailScanner.evaluate(
-            "BTCUSDT", h_15, l_15, o_15, c_15, v_15,
-            absorption_ratio=2.3, dr=-0.20, adx_1h=34.0, oi_valid=False,
-        )
-        is None
-    )
-    cand_s2 = SweepFailScanner.evaluate(
-        "BTCUSDT", h_15, l_15, o_15, c_15, v_15,
-        absorption_ratio=2.3, dr=-0.20, adx_1h=25.0, doi_15m=+0.005, oi_valid=False,
-    )
-    assert cand_s2 is not None and cand_s2.dir == "SHORT"
 
     # S3-COIL checks RVOL_tod threshold (1.50) and TP2 feasibility (3.5 * ATR_1h)
     h_c = np.array([100.5 + np.sin(i) * 0.15 for i in range(55)], dtype=np.float64)

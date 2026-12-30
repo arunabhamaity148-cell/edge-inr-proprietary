@@ -282,29 +282,28 @@ def test_directional_funding_gate():
 def test_g04_oi_collapse_split_and_g14_dead_zone_and_rvol_scalers():
     engine = VetoEngine(load_config())
 
-    # G04 catastrophic flush (15m drop > 12% or 1h drop > 20%) -> HARD VETO even for S2
+    # G04 catastrophic flush (15m drop > 12% or 1h drop > 20%) -> HARD VETO
     d_flush_15m = engine.evaluate(
-        _make_candidate(strat="S2-SWEEP", conf_raw=0.90),
+        _make_candidate(strat="S1-BASIS", conf_raw=0.90),
         GateContext.create_valid(oi_delta_15m_pct=-0.13),
     )
     assert d_flush_15m.passed is False
     assert d_flush_15m.penalties["G04_OI_COLLAPSE"] == 1.0
 
     d_flush_1h = engine.evaluate(
-        _make_candidate(strat="S2-SWEEP", conf_raw=0.90),
+        _make_candidate(strat="S1-BASIS", conf_raw=0.90),
         GateContext.create_valid(oi_delta_1h_pct=-0.21),
     )
     assert d_flush_1h.passed is False
     assert d_flush_1h.penalties["G04_OI_COLLAPSE"] == 1.0
 
-    # G04 moderate drop (4% - 12%): S2 passes 1.0x, S4 gets 0.75x, S1/S3 get 0.50x
+    # G04 moderate drop (4% - 12%): S4 gets 0.75x, S1/S3 get 0.50x
     ctx_mod_oi = GateContext.create_valid(oi_delta_15m_pct=-0.08)
-    assert engine.evaluate(_make_candidate(strat="S2-SWEEP", conf_raw=0.90), ctx_mod_oi).size_multiplier == 1.0
     assert engine.evaluate(_make_candidate(strat="S4-POSN", conf_raw=0.90), ctx_mod_oi).size_multiplier == 0.75
     assert engine.evaluate(_make_candidate(strat="S1-BASIS", conf_raw=0.90), ctx_mod_oi).size_multiplier == 0.50
     assert engine.evaluate(_make_candidate(strat="S3-COIL", conf_raw=0.90), ctx_mod_oi).size_multiplier == 0.50
 
-    # G14 Dead Zone: S3 weekend UTC -> HARD VETO; S1/S2 weekday dead zone -> SOFT 0.65x
+    # G14 Dead Zone: S3 weekend UTC -> HARD VETO; S1 weekday dead zone -> SOFT 0.65x
     d_s3_wknd = engine.evaluate(
         _make_candidate(strat="S3-COIL", conf_raw=0.90),
         GateContext.create_valid(is_weekend_utc=True),
@@ -312,14 +311,14 @@ def test_g04_oi_collapse_split_and_g14_dead_zone_and_rvol_scalers():
     assert d_s3_wknd.passed is False
     assert d_s3_wknd.penalties["G14_DEAD_ZONE"] == 1.0
 
-    d_s2_asian = engine.evaluate(
-        _make_candidate(strat="S2-SWEEP", conf_raw=0.90),
+    d_s1_asian = engine.evaluate(
+        _make_candidate(strat="S1-BASIS", conf_raw=0.90),
         GateContext.create_valid(is_dead_zone=True, is_weekend_utc=False),
     )
-    assert d_s2_asian.passed is True
-    assert d_s2_asian.size_multiplier == 0.65
+    assert d_s1_asian.passed is True
+    assert d_s1_asian.size_multiplier == 0.65
 
-    # RVOL > 0.95 & OI spike 3.0 < z <= 4.5 -> SOFT 0.75x for S2/S3; HARD VETO only > 4.5z
+    # RVOL > 0.95 & OI spike 3.0 < z <= 4.5 -> SOFT 0.75x for S3; HARD VETO only > 4.5z
     d_rvol = engine.evaluate(
         _make_candidate(strat="S3-COIL", conf_raw=0.90),
         GateContext.create_valid(rvol_pctl=0.97, oi_delta_15m_z=3.4),

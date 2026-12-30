@@ -208,7 +208,7 @@ class Candidate(msgspec.Struct, frozen=True):
     venue: str  # "coindcx"
     pair: str  # "BTC/INR", "ETH/INR"
     dir: str  # "LONG" | "SHORT"
-    strat: str  # "S1-BASIS" | "S2-SWEEP" | "S3-COIL" | "S4-POSN" | "S5-VWAP" | "S6-ORB"
+    strat: str  # "S1-BASIS" | "S3-COIL" | "S5-VWAP" | "S6-ORB" | "S7-CASCADE" (legacy ids such as S2-SWEEP still load)
     ver: str  # Strategy version, e.g. "3.1"
     entry_lo: float  # Limit entry zone lower bound
     entry_hi: float  # Limit entry zone upper bound

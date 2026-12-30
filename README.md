@@ -43,7 +43,7 @@ amd-micro-1-এ `edge-strategist` (`User=trader`) `/var/lib/edge/edge.db`-এ �
 ## আজকের আসল নিয়ম
 
 - ১৫টা pair, `config/edge.yaml`-এ।
-- Live scanner: S1, S2, S3, S5, S6। S4 পুরোপুরি উঠে গেছে।
+- Live scanner: S1, S3, S5, S6। S7 experiment চালু। S2 আর S4 পুরোপুরি উঠে গেছে।
 - `send_t2_to_telegram: false`। `FIRE_T2` journal হয়, Telegram-এ যায় না।
 - অন্য `ab_*` flag `false` আছে।
 - Signal card এলে tracker নিজে paper-track করে। ACK বা `/fill` লাগে না।
@@ -57,7 +57,7 @@ amd-micro-1-এ `edge-strategist` (`User=trader`) `/var/lib/edge/edge.db`-এ �
 |---|---|
 | [docs/README.md](docs/README.md) | শুরুর মানচিত্র, glossary |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | NATS, SQLite WAL, heartbeat, JetStream |
-| [docs/STRATEGIES_AND_EDGES.md](docs/STRATEGIES_AND_EDGES.md) | S1/S2/S3/S5/S6, skip counter, paper track |
+| [docs/STRATEGIES_AND_EDGES.md](docs/STRATEGIES_AND_EDGES.md) | S1/S3/S5/S6/S7, skip counter, paper track |
 | [docs/VETOS_AND_NEWS.md](docs/VETOS_AND_NEWS.md) | ১৭টা gate, RSS, macro calendar, budget |
 | [docs/RUNBOOK_DEPLOY.md](docs/RUNBOOK_DEPLOY.md) | deploy, ownership, JetStream, rollback |
 | [docs/INDIA_TAX_AND_MATH.md](docs/INDIA_TAX_AND_MATH.md) | fee, FX, tax, CA note |

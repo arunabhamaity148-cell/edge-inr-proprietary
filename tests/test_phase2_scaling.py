@@ -17,7 +17,6 @@ from edge.ingest.binance import BinanceFeed
 from edge.store.db import Database, init_db
 from edge.strategies.confluence import CoreAnchoredConfluence, EWMAStandardizer
 from edge.strategies.s1_basis import BasisSnapScanner
-from edge.strategies.s2_sweep import SweepFailScanner
 from edge.strategies.s3_coil import CoilReleaseScanner
 from edge.strategies.s5_vwap import S5VWAPScanner
 from edge.strategies.s6_orb import S6ORBScanner
@@ -113,42 +112,6 @@ def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
     assert cand_s1.dir == "LONG"
     assert cand_s1.tier in ("T1", "T2")
 
-    # S2: Sweep+Reclaim on bar t (15m trigger + A_t >= 2.0 + ADX_1h < 34)
-    s2 = SweepFailScanner()
-    base = np.full(32, 100.0, dtype=np.float64)
-    opens_15 = base.copy()
-    closes_15 = base + 0.1
-    highs_15 = base + 0.5
-    lows_15 = base - 0.5
-    vols_15 = np.full(32, 100.0, dtype=np.float64)
-    lows_15[-10] = 98.5  # L20
-    # Bar [-1]: Sweep_d(+1) overshoot 98.5 - 97.6 = 0.90 (~0.9*ATR15), close 99.6 (> L20 + 0.05*ATR15), lower wick >= 0.45 range
-    opens_15[-1] = 99.4
-    closes_15[-1] = 99.6
-    highs_15[-1] = 99.9
-    lows_15[-1] = 97.6
-    vols_15[-1] = 300.0
-    reg_up = RegimeState("TREND_UP", "VOL_MED", 100.5, 99.0, 0.002, 0.55)
-    cand_s2 = s2.evaluate(
-        pair="SOL_USDT",
-        highs_15m=highs_15,
-        lows_15m=lows_15,
-        opens_15m=opens_15,
-        closes_15m=closes_15,
-        volumes_15m=vols_15,
-        regime=reg_up,
-        funding_z=-1.0,
-        regime_1h=reg_up,
-        absorption_ratio=2.30,
-        dr=0.35,
-        z_cvd_div=-1.80,
-        doi_15m=-0.0025,
-        oi_valid=True,
-        adx_1h=22.0,
-    )
-    assert cand_s2 is not None
-    assert cand_s2.dir == "LONG"
-
     # S3: Coil Release (BBW/KCW < 1.0 for >= 4 bars + RVOL_tod >= 1.8 + dr >= 0.25)
     s3 = CoilReleaseScanner()
     c_s3 = np.array([100.0 + (0.12 if i % 2 == 0 else -0.12) for i in range(59)] + [102.2], dtype=np.float64)
@@ -161,6 +124,7 @@ def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
     v_s3[-1] = 240.0
     tb_s3 = np.full(60, 50.0, dtype=np.float64)
     tb_s3[-1] = 200.0
+    reg_up = RegimeState("TREND_UP", "VOL_MED", 100.5, 99.0, 0.002, 0.55)
     cand_s3 = s3.evaluate(
         pair="ETH_USDT",
         highs_15m=h_s3,

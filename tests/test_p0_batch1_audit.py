@@ -138,8 +138,8 @@ def test_p0_1_s6_orb_venue_isolation_and_duplicate_bar_idempotency():
 
 
 @pytest.mark.asyncio
-async def test_p0_1_strategist_s2_to_s6_aligned_with_binance_venue(monkeypatch):
-    """Strategist evaluates S2-S6 only on Binance 15m bars and propagates venue='binance'."""
+async def test_p0_1_strategist_s3_to_s6_aligned_with_binance_venue(monkeypatch):
+    """Strategist evaluates S3-S6 only on Binance 15m bars and propagates venue='binance'."""
     cfg = load_config("config/edge.yaml")
     bus = SimpleNamespace(publish=AsyncMock())
     svc = StrategistService(config=cfg, bus=bus)
@@ -167,12 +167,12 @@ async def test_p0_1_strategist_s2_to_s6_aligned_with_binance_venue(monkeypatch):
     from edge.bus.schemas import Candidate, SubScores
 
     fake_cand = Candidate(
-        sig_id="S2-DOGE-TEST",
+        sig_id="S3-DOGE-TEST",
         ts=1_763_625_600_000,
         venue="coindcx",  # Deliberately hardcoded to coindcx as legacy scanner output
         pair="DOGEUSDT",
         dir="LONG",
-        strat="S2-SWEEP",
+        strat="S3-COIL",
         ver="1.0",
         entry_lo=0.199,
         entry_hi=0.201,
@@ -191,12 +191,8 @@ async def test_p0_1_strategist_s2_to_s6_aligned_with_binance_venue(monkeypatch):
         is_futures=True,
     )
     monkeypatch.setattr(
-        "edge.strategist.main.SweepFailScanner.evaluate",
-        staticmethod(lambda **_kw: fake_cand),
-    )
-    monkeypatch.setattr(
         "edge.strategist.main.CoilReleaseScanner.evaluate",
-        staticmethod(lambda **_kw: None),
+        staticmethod(lambda **_kw: fake_cand),
     )
     monkeypatch.setattr("edge.strategist.main.evaluate_i6_sweep_pattern", lambda **_kw: (False, 0.0))
 
@@ -227,7 +223,7 @@ async def test_p0_1_strategist_s2_to_s6_aligned_with_binance_venue(monkeypatch):
     published_cand = svc._process_and_publish_candidate.await_args_list[0].args[0]
     assert published_cand.venue == "binance"
 
-    # CoinDCX 15m bar must not trigger S2-S6 duplicates
+    # CoinDCX 15m bar must not trigger S3-S6 duplicates
     svc._process_and_publish_candidate.reset_mock()
     dcx_bar = _make_bar(
         venue="coindcx",

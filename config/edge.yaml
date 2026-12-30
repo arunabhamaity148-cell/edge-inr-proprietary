@@ -190,10 +190,6 @@ sniper_v13:
   s5_dr_min: 0.15
   s5_htf_ker_1h_block: 0.35
   s5_htf_adx_1h_block: 25.0
-  s2_a_t_sniper_min: 0.35
-  s2_rvol_tod_min: 1.35
-  s2_sweep_min_atr: 0.15
-  s2_sweep_max_atr: 0.90
   s3_ker_10_15m_min: 0.36
   s6_ker_10_15m_min: 0.38
   s6_body_outside_orb_min: 0.65

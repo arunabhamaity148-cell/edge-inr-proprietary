@@ -457,7 +457,6 @@ class VetoEngine:
         direction = candidate.dir.upper()
         d_sign = 1.0 if direction == "LONG" else -1.0
         strat_upper = candidate.strat.upper()
-        is_s2 = "S2" in strat_upper
         is_s3 = "S3" in strat_upper
         is_s4 = "S4" in strat_upper
         is_s5 = "S5" in strat_upper
@@ -610,7 +609,7 @@ class VetoEngine:
 
         # G04: OI Collapse Split (Deliverable 3.2)
         # Hard veto ONLY on catastrophic flush (15m OI drop > 12% or 1h OI drop > 20%).
-        # Moderate 4%-12% 15m drop: S2 passes at 1.0x, S4 soft 0.75x, S1/S3 soft 0.50x.
+        # Moderate 4%-12% 15m drop: S4 soft 0.75x, other live strategies soft 0.50x.
         oi_z = ctx.oi_delta_15m_z if (ctx.oi_delta_15m_z is not None and math.isfinite(ctx.oi_delta_15m_z)) else 0.0
         oi_drop_15m = (
             -(ctx.oi_delta_15m_pct)
@@ -626,9 +625,7 @@ class VetoEngine:
             penalties["G04_OI_COLLAPSE"] = 1.0
             reasons.append(f"G04_OI_COLLAPSE_FLUSH_15M_{oi_drop_15m*100:.1f}PCT_1H_{oi_drop_1h*100:.1f}PCT")
         elif oi_drop_soft <= oi_drop_15m <= oi_drop_15m_hard:
-            if is_s2:
-                reasons.append(f"G04_OI_COLLAPSE_S2_PASS_{oi_drop_15m*100:.1f}PCT")
-            elif is_s4:
+            if is_s4:
                 m_extra *= 0.75
                 reasons.append(f"G04_OI_COLLAPSE_SOFT_S4_{oi_drop_15m*100:.1f}PCT_0.75X")
             else:
@@ -637,7 +634,7 @@ class VetoEngine:
 
         # G05: OI Spike & Extreme Squeeze (Deliverable 3.4)
         # Hard veto ONLY at extreme oi_spike_z > 4.5 (or extreme counter-trend squeeze > 4.5).
-        # Soft 0.75x volatility scaler when rvol_pctl > 0.95 or 3.0 < oi_spike_z <= 4.5 (for S2/S3 breakouts & general).
+        # Soft 0.75x volatility scaler when rvol_pctl > 0.95 or 3.0 < oi_spike_z <= 4.5 (for S3 breakouts & general).
         if oi_z > oi_spike_hard:
             penalties["G05_OI_SPIKE_EXTREME"] = 1.0
             reasons.append(f"G05_OI_SPIKE_EXTREME_{oi_z:.2f}Z")
@@ -648,7 +645,7 @@ class VetoEngine:
         rvol_triggered = ctx.rvol_pctl is not None and math.isfinite(ctx.rvol_pctl) and ctx.rvol_pctl > rvol_pctl_soft
         oi_spike_soft = 3.0 < oi_z <= oi_spike_hard
         if rvol_triggered or oi_spike_soft:
-            if is_s2 or is_s3:
+            if is_s3:
                 m_extra *= 0.75
                 reasons.append(f"G05_BREAKOUT_VOL_SOFT_0.75X_RVOL_{ctx.rvol_pctl or 0.0:.2f}_OIZ_{oi_z:.2f}")
             else:
@@ -804,7 +801,7 @@ class VetoEngine:
                         else (d_sign * float(getattr(candidate, "bar_dr", 0.0) or 0.0))
                     )
                     is_breakout = is_s3 or is_s6
-                    is_mr = is_s2 or is_s4 or is_s5
+                    is_mr = is_s4 or is_s5
                     if is_breakout and rvol_val >= 2.50 and dir_dr_val >= 0.30:
                         m_g15 = 1.0
                         post_news_q_bonus = 8.0
@@ -824,7 +821,7 @@ class VetoEngine:
             and bool(getattr(getattr(self.config, "sniper_v13", None), "ab_macro_calendar_enforce", False))
         ):
             _breakout = is_s3 or is_s6
-            _mr = is_s2 or is_s4 or is_s5
+            _mr = is_s4 or is_s5
             if ctx.macro_phase == "BLACKOUT" or (_breakout and ctx.macro_block_breakout) or (_mr and ctx.macro_block_mr):
                 m_g15 = 0.0
                 penalties["G15M_MACRO_PHASE"] = 1.0
@@ -1048,7 +1045,6 @@ class VetoEngine:
         if s13_enabled and subs_populated:
             _setup_map = {
                 "S1-BASIS": 72.0,
-                "S2-SWEEP": 72.0,
                 "S4-POSN": 74.0,
                 "S5-VWAP": 76.0,
                 "S3-COIL": 82.0,
@@ -1056,7 +1052,7 @@ class VetoEngine:
             }
             _default_setup = float(getattr(s13, "subscore_floor_setup", 82.0) or 82.0)
             _setup_min = _setup_map.get(_strat, _default_setup)
-            _align_min = 60.0 if _strat in ("S1-BASIS", "S2-SWEEP") else float(getattr(s13, "subscore_floor_align", 78.0) or 78.0)
+            _align_min = 60.0 if _strat == "S1-BASIS" else float(getattr(s13, "subscore_floor_align", 78.0) or 78.0)
             floors_ok, floor_reasons = self.scorer.check_subscore_floors(
                 candidate.sub_scores,
                 setup_min=_setup_min,

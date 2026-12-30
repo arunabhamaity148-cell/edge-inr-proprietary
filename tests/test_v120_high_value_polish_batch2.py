@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-import numpy as np
 import pytest
 
 from edge.bus.nats_client import AsyncNatsBus
@@ -20,7 +19,6 @@ from edge.features.regime import RegimeState
 from edge.features.sniper_edges import MicrostructureSnapshot
 from edge.health.watchdog import Watchdog
 from edge.store.db import Database
-from edge.strategies.s2_sweep import SweepFailScanner
 from edge.strategies.s5_vwap import S5VWAPScanner
 from edge.strategies.s6_orb import S6ORBScanner
 from edge.strategist.main import StrategistService
@@ -53,41 +51,6 @@ def _make_bar(
         is_closed=True,
         taker_buy_vol=taker_buy_vol,
     )
-
-
-# 1. S2-SWEEP relaxed absorption / RVOL fallback & OI delta 0.0030
-def test_s2_sweep_relaxed_absorption_and_oi_gate():
-    h = np.full(35, 95300.0)
-    l = np.full(35, 94700.0)
-    o = np.full(35, 95000.0)
-    c = np.full(35, 95050.0)
-    v = np.full(35, 100.0)
-    h[18] = 95500.0
-    o[-1], c[-1], h[-1], l[-1] = 95400.0, 95250.0, 96050.0, 95100.0
-
-    # Passes with A_t=0.90 (>= 0.85) and doi_15m=+0.0025 (<= 0.0030)
-    cand_at = SweepFailScanner.evaluate(
-        "BTCUSDT", h, l, o, c, v,
-        absorption_ratio=0.90, dr=-0.10, adx_1h=24.0, doi_15m=0.0025, oi_valid=True,
-    )
-    assert cand_at is not None and cand_at.dir == "SHORT"
-
-    # Passes via RVOL_tod >= 1.60 + body_ratio <= 0.40 even when A_t < 0.85
-    snap = MicrostructureSnapshot(
-        bar_delta=-10.0, dr=-0.10, z_cvd_div=0.0, rvol_tod=1.75,
-        v_tod_baseline=100.0, absorption_ratio=0.50, er_16=0.20,
-        doi_15m=0.0020, doi_45m=0.0, doi_z=0.0, oi_valid=True,
-    )
-    cand_rvol = SweepFailScanner.evaluate(
-        "BTCUSDT", h, l, o, c, v, micro_snapshot=snap, adx_1h=24.0,
-    )
-    assert cand_rvol is not None and cand_rvol.dir == "SHORT"
-
-    # Still rejected when doi_15m > 0.0030
-    assert SweepFailScanner.evaluate(
-        "BTCUSDT", h, l, o, c, v,
-        absorption_ratio=1.50, dr=-0.10, adx_1h=24.0, doi_15m=0.0040, oi_valid=True,
-    ) is None
 
 
 # 2. S5-VWAP relaxed A_t / directional reclaim & 0.75R TP1 / 1.50R TP2

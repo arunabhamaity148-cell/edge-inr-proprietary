@@ -120,7 +120,6 @@ async def test_strategist_does_not_publish_s4(monkeypatch) -> None:
     )
     svc._latest_features[("binance", "doge_usdt", "4h")] = (1e12, doge_4h)
 
-    monkeypatch.setattr("edge.strategist.main.SweepFailScanner.evaluate", staticmethod(lambda **_kw: None))
     monkeypatch.setattr("edge.strategist.main.CoilReleaseScanner.evaluate", staticmethod(lambda **_kw: None))
 
     base_ms = 1_763_625_600_000

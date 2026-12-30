@@ -86,6 +86,41 @@ journalctl -u edge-veto -n 80 --no-pager | grep -E "10012|10104|creating store|c
 
 `error creating store for consumer` আর না থাকলে, আর `Falling back to core subscribe` না উঠলে, store ঠিক আছে।
 
+## PR #15 মার্জের পর
+
+S2-SWEEP পুরোপুরি সরানো। S1, S3, S5, S6 চলে। S7 চালু। S8, S9, S10 বন্ধ। Gate, budget, Q-floor, `max_daily_signals` বদলায়নি। পুরনো S2 paper row DB-তে থাকে, tracker close পর্যন্ত চালায়। পুরনো YAML-এর S2 key ignore হয়, WARNING ওঠে।
+
+amd-micro-1:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr15 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-features
+sudo systemctl restart edge-strategist
+journalctl -u edge-strategist -n 120 --no-pager | grep -E "S2|S3|S5|S6|S7|Ignoring removed S2"
+```
+
+নতুন S2 candidate আসা উচিত না। S3, S5, S6, S7 চলতে থাকবে। `edge-ingest` এই PR-এ বদলায়নি।
+
+amd-micro-2:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr15 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-tg
+```
+
+`edge-tracker` আর `edge-veto` এই PR-এ unit restart লাগে না, যদি না pull-এর পর পুরনো process পুরনো code ধরে রাখে। Tracker পুরনো S2 row পড়তে পারে, নতুন scanner code লাগে না। `/positions`-এ পুরনো `#S2-...` row দেখা উচিত।
+
+Rollback:
+
+```bash
+sudo git checkout pre-pr15
+sudo systemctl restart edge-features
+sudo systemctl restart edge-strategist
+sudo systemctl restart edge-tg
+```
+
+Unit file copy করিস না।
+
 ## PR #14 মার্জের পর
 
 S7 experiment চালু। S8, S9, S10 বন্ধ। Gate ঢিলে হয়নি।
