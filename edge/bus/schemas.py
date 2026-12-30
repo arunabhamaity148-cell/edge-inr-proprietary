@@ -173,6 +173,20 @@ class FeatureEvent(msgspec.Struct, frozen=True):
     version: str = SCHEMA_VERSION
 
 
+class InrFlowEvent(msgspec.Struct, frozen=True):
+    """India USDT/INR premium and CoinDCX conversion snapshot. Published only when S9 is enabled."""
+
+    ts: int
+    usdt_inr_mid: float
+    usd_inr_fx: float
+    conv_price: float
+    usdt_prem_pct: float
+    prem_roc_24h: float
+    conv_gap_pct: float
+    stale: bool = False
+    version: str = SCHEMA_VERSION
+
+
 class SubScores(msgspec.Struct, frozen=True):
     """Sub-scores contributing to raw composite confidence C_raw (Blueprint §3.6)."""
 

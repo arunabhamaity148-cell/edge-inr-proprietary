@@ -309,6 +309,26 @@ async def main() -> None:
         rate_limit_hz=getattr(cfg.coindcx, "rate_limit_hz", 1.0),
     )
 
+    india_task = None
+    india_poller = None
+    edges = getattr(cfg, "edges_2027", None)
+    s8_on = bool(getattr(edges, "s8_funding_oi_enabled", False)) if edges is not None else False
+    s9_on = bool(getattr(edges, "s9_inr_flow_enabled", False)) if edges is not None else False
+    if (s8_on or s9_on) and cfg.env != "test":
+        from edge.ingest.india_public import IndiaPublicPoller
+
+        async def _india_publish(subject: str, event: object) -> None:
+            await bus.publish(subject, event)
+
+        india_poller = IndiaPublicPoller(
+            symbols=list(binance_symbols),
+            publish=_india_publish,
+            s8_enabled=s8_on,
+            s9_enabled=s9_on,
+        )
+        india_task = asyncio.create_task(india_poller.run())
+        logger.info("[INGEST] India public poller started s8=%s s9=%s", s8_on, s9_on)
+
     try:
         feed_results = await asyncio.gather(
             binance_feed.run(),
@@ -326,6 +346,10 @@ async def main() -> None:
             await asyncio.wait_for(hb_task, timeout=1.0)
         except (TimeoutError, asyncio.CancelledError) as exc:
             _ = exc
+        if india_poller is not None:
+            india_poller.stop()
+        if india_task is not None and not india_task.done():
+            india_task.cancel()
         binance_feed.stop()
         coindcx_feed.stop()
         parquet_writer.close()
