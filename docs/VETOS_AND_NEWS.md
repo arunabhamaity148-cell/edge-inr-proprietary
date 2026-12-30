@@ -3,6 +3,7 @@
 ## G01–G20
 
 Threshold-এর বেশিরভাগ `config/edge.yaml`-এ। কিছু এখনও code-এ। এই PR কোনো পুরনো risk threshold ঢিলে করেনি, নতুন thresholdও যোগ করেনি।
+G06 আর G16 উঠে গেছে। Cascade intensity ingest সবসময় 0.0 দিত, ADL flag কোনো feed সেট করত না। বাকি gate-এর নম্বর আগের মতোই আছে। G07 এখনও G07।
 
 মনে রাখার মতো:
 - G03 EV hurdle
@@ -13,7 +14,7 @@ Threshold-এর বেশিরভাগ `config/edge.yaml`-এ। কিছু
 - Sniper floor: setup/align/regime/rail, `fire_t1_min_score: 85`
 - Budget: দিনে সর্বোচ্চ 3, symbol cooldown 90 মিনিট, global 30 মিনিট
 
-Budget প্রথম signal-এও চলে, খালি history হলেও। `veto_budget.db` লিখতে না পারলে ERROR log, তারপর memory-তে চলে। Restart-এর আগে `sudo chown -R ubuntu:ubuntu /var/lib/edge`।
+Budget প্রথম signal-এও চলে, খালি history হলেও। `veto_budget.db` লিখতে না পারলে ERROR log, তারপর memory-তে চলে। Restart-এর আগে `systemctl show -p User edge-veto` দেখে সেই user-কে `/var/lib/edge` chown কর। amd-micro-2-তে owner এখন `ubuntu` দেখেছে।
 
 ## News
 
@@ -27,7 +28,7 @@ Macro calendar network থেকে আসে না, `config/macro_calendar.yam
 খালি `investigation` শব্দ আর T1 না। আসল hack/exploit T1 থাকে।
 RSS item-এর `pubDate` ধরা হয়। ২ ঘণ্টার বেশি পুরনো item restart-এ আবার T1 হয় না।
 Feed ৩০০ সেকেন্ড চুপ থাকলে stale T1 veto।
-News persist fail হলে এখন ERROR, ৬০ সেকেন্ডে একবার।
+News persist fail হলে এখন ERROR, ৬০ সেকেন্ডে একবার। পুরনো `news_events` table-এ `action` না থাকলে insert ফেলত। এখন start-এ missing column যোগ হয়, তারপর row লেখা যায়।
 
 `/why` `news_events.ttl_min` পড়ে। খালি থাকলে 15 মিনিট, পুরনো hardcoded 20 না। Card আসার আগে `/why` দেখ।
 

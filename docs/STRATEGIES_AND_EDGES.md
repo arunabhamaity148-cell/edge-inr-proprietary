@@ -23,14 +23,18 @@ Skip এখন `kill_funnel`-এ ওঠে:
 ## S3 Coil Release
 
 কমপক্ষে 4 bar coil, তারপর breakout। Weekend-এ S3 hard veto।
+Skip এখন `kill_funnel`-এ ওঠে, যেমন `S3_SKIP_NO_COIL`, `S3_SKIP_NO_BREAKOUT`, `S3_SKIP_RVOL`, `S3_SKIP_DELTA`, `S3_SKIP_B0_COST`। Threshold বদলায়নি।
 
 ## S5 VWAP Reclaim
 
 `|z|` 2.20 থেকে 2.00-এর নিচে ফেরা। UTC 00:00–03:00 বন্ধ।
+Skip counter: `S5_SKIP_UTC_OPEN_WINDOW`, `S5_SKIP_NOT_ROTATIONAL`, `S5_SKIP_NO_RECLAIM`, আর sniper/B0 reject।
 
 ## S6 ORB
 
 Asia 00:00, London 07:00, NY 13:30 UTC। XAU-তে S3/S6 Asia deadzone আর weekend veto আছে।
+Skip counter: `S6_SKIP_OR_WIDTH`, `S6_SKIP_RVOL`, `S6_SKIP_NO_BREAKOUT`, `S6_SKIP_B0_COST`।
+Strategist প্রতিবার flush-এর আগে একটা ছোট skip log দেয়।
 
 ## Feature warmup
 
@@ -38,9 +42,10 @@ Asia 00:00, London 07:00, NY 13:30 UTC। XAU-তে S3/S6 Asia deadzone আর 
 
 ## CoinDCX XAU
 
-`B-XAU_USDT` পুরনো `/market_data/candles` আর `/market_data/orderbook`-এ 422 দেয়। এখন futures endpoint:
+`B-XAU_USDT` পুরনো `/market_data/candles` আর `/market_data/orderbook`-এ এখনও 422 দেয়। Live GET-এ futures endpoint 200 দিয়েছে:
 - `https://public.coindcx.com/market_data/v3/orderbook/B-XAU_USDT-futures/50`
 - `https://public.coindcx.com/market_data/candlesticks?pair=B-XAU_USDT&from=...&to=...&resolution=1&pcode=f`
 
-Book বা candle না এলে veto spread/depth না পেয়ে fail-closed। নকল XAU data বানানো হয় না।
+Repo-তে `B-*` pair আর পুরনো path-এ যায় না। PR #8-এর পরও 422 দেখলে আগে `edge-ingest` restart হয়েছে কিনা দেখ। পুরনো process পুরনো URL-এই থাকবে।
+কোনো pair এখনও non-200 দিলে সেই symbol backoff-এ যায়, ঘণ্টায় একটা WARNING ওঠে, নকল book/candle বানানো হয় না। CoinDCX XAU mid না থাকলে বা ৩০ সেকেন্ডের বেশি পুরনো হলে XAU candidate fail-closed।
 `B-XAUT_USDT` আলাদা instrument, সেটা substitute না।

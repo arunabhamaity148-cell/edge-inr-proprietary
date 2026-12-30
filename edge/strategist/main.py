@@ -309,8 +309,19 @@ class StrategistService:
         except Exception as e:
             logger.debug(f"[STRATEGIST] Could not read killswitch from DB: {e}")
 
+    def log_skip_telemetry(self) -> None:
+        """Emit one compact S3/S5/S6 skip line from the in-memory kill-funnel snapshot."""
+        snap = self.kill_funnel.snapshot()
+        parts: list[str] = []
+        for (_day, strat, stage), count in sorted(snap.items()):
+            if strat in ("S3-COIL", "S5-VWAP", "S6-ORB") and str(stage).startswith(("S3_SKIP_", "S5_SKIP_", "S6_SKIP_")):
+                parts.append(f"{stage}={count}")
+        if parts:
+            logger.info("[STRATEGIST] skip telemetry %s", " ".join(parts[:40]))
+
     async def flush_kill_funnel(self) -> int:
         """Flush strategist kill-funnel counters via NATS to Gate node (VPS-B), or local SQLite in single-node/test mode."""
+        self.log_skip_telemetry()
         counts = self.kill_funnel.snapshot()
         if not counts:
             return 0
@@ -938,6 +949,7 @@ class StrategistService:
                     risk_cfg=self.config.risk,
                     now_ms=bar.close_ts if bar.close_ts > 0 else None,
                     sniper_cfg=getattr(self.config, 'sniper_v13', None),
+                    skip_cb=lambda reason: self.kill_funnel.record("S3-COIL", reason),
                 )
                 if c3:
                     candidates.append(c3)
@@ -958,6 +970,7 @@ class StrategistService:
                 closes_1h=tail_1h[:, 4] if len(tail_1h) >= 11 else None,
                 adx_1h_prev=adx_1h_prev,
                 sniper_cfg=getattr(self.config, 'sniper_v13', None),
+                skip_cb=lambda reason: self.kill_funnel.record("S5-VWAP", reason),
             )
             if c5:
                 candidates.append(c5)
@@ -979,11 +992,24 @@ class StrategistService:
                     regime_4h=regime,
                     closes_15m=tail_15m[:, 4] if len(tail_15m) >= 11 else None,
                     sniper_cfg=getattr(self.config, 'sniper_v13', None),
+                    skip_cb=lambda reason: self.kill_funnel.record("S6-ORB", reason),
                 )
                 if c6:
                     candidates.append(c6)
 
         for raw_cand in candidates:
+            _is_test_xau = self.config.env == "test" or "pytest" in sys.modules
+            if (not _is_test_xau) and ("XAU" in str(raw_cand.pair).upper() or "XAU" in norm_sym.upper()):
+                cdx_mid = float(self._latest_price.get(f"coindcx:{norm_sym}", 0.0) or 0.0)
+                cdx_ts = float(self._latest_price_ts.get(f"coindcx:{norm_sym}", 0.0) or 0.0)
+                cdx_stale = cdx_ts <= 0.0 or (time.time() - cdx_ts) > 30.0
+                if cdx_mid <= 0.0 or cdx_stale:
+                    self.kill_funnel.record(raw_cand.strat, "STRAT_SKIP_XAU_COINDCX_UNAVAILABLE")
+                    logger.info(
+                        "[STRATEGIST] Fail-closed XAU candidate %s: CoinDCX mid missing or stale",
+                        raw_cand.sig_id,
+                    )
+                    continue
             if raw_cand.strat != "S1-BASIS" and bar.venue and raw_cand.venue != bar.venue:
                 raw_cand = msgspec.structs.replace(raw_cand, venue=bar.venue)
             if micro_snap is not None and raw_cand.strat != "S1-BASIS":

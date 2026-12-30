@@ -1338,6 +1338,12 @@ async def main() -> None:
     await bus.connect()
 
     engine = VetoEngine(cfg)
+    try:
+        from edge.store.db import init_db
+
+        await init_db(cfg.db.path)
+    except Exception as db_init_err:
+        logger.error("[VETO] Shared SQLite schema migration failed path=%s: %s", cfg.db.path, db_init_err)
     if cfg.env != "test":
         import os as _os
         engine.budget_controller.enable_persistence(

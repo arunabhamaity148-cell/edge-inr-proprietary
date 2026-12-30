@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from edge.bus.schemas import VetoDecision
-from edge.store.db import get_db_connection
+from edge.store.db import get_db_connection, migrate_missing_columns, migrate_missing_columns_sync
 
 if TYPE_CHECKING:
     pass
@@ -69,12 +69,9 @@ class VetoLedger:
                 );
                 """
             )
-            try:
-                conn.execute("ALTER TABLE veto_log ADD COLUMN cohort TEXT DEFAULT '';")
-            except sqlite3.OperationalError as exc:
-                if "duplicate column name" not in str(exc).lower():
-                    logger.error(f"[VETO_LEDGER] Migration failed: {exc}")
-                    raise
+            added = migrate_missing_columns_sync(conn, tables=("veto_log",))
+            if added:
+                logger.info("[VETO_LEDGER] Schema migration added columns: %s", ", ".join(added))
             conn.commit()
         finally:
             if conn:
@@ -98,12 +95,9 @@ class VetoLedger:
                 );
                 """
             )
-            try:
-                await conn.execute("ALTER TABLE veto_log ADD COLUMN cohort TEXT DEFAULT '';")
-            except Exception as exc:
-                if "duplicate column name" not in str(exc).lower():
-                    logger.error(f"[VETO_LEDGER] Async migration failed: {exc}")
-                    raise
+            added = await migrate_missing_columns(conn, tables=("veto_log",))
+            if added:
+                logger.info("[VETO_LEDGER] Schema migration added columns: %s", ", ".join(added))
             await conn.commit()
 
     def log_veto(self, decision: Any, *args: Any, **kwargs: Any) -> Any:

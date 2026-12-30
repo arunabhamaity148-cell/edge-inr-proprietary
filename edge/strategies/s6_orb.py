@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import time
-import logging
 from collections import deque
 from datetime import UTC, datetime
 
-from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.bus.schemas import Bar, Candidate, SubScores
 from edge.execution.cost_model import (
     evaluate_b0_cost_gate,
@@ -21,7 +20,9 @@ from edge.features.sniper_edges import (
     SymbolMicrostructureState,
     compute_structural_sl_corridor,
 )
+from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.strategies.confluence import CoreAnchoredConfluence, clip_z
+from edge.strategies.skip import SkipCb, note_skip
 
 # Session schedule in UTC: name -> (open_minutes_utc, k_min, s_cap)
 logger = logging.getLogger("edge.strategies.s6")
@@ -138,6 +139,7 @@ class S6ORBScanner:
         regime_4h: object = None,
         closes_15m: object = None,
         sniper_cfg: object = None,
+        skip_cb: SkipCb = None,
     ) -> Candidate | None:
         """Update Asia/London/NY 30m OR state on closed 15m bar and emit v1.1 ORB Candidate."""
         if (
@@ -155,6 +157,7 @@ class S6ORBScanner:
             or bar.volume < 0.0
             or atr_15 <= 0.0
         ):
+            note_skip(skip_cb, "S6_SKIP_BAD_BAR")
             return None
 
         ts_open_s = (
@@ -194,6 +197,7 @@ class S6ORBScanner:
             raw_buy = getattr(bar, "taker_buy_vol", 0.0) or 0.0
             eff_dr = snap_fallback.dr if (math.isfinite(raw_buy) and raw_buy > 0.0) else 0.0
         if not (math.isfinite(eff_rvol) and math.isfinite(eff_dr)):
+            note_skip(skip_cb, "S6_SKIP_NONFINITE_MICRO")
             return None
 
         rt_map = getattr(risk_cfg, "rt_cost_bps", None) if risk_cfg is not None else None
@@ -246,11 +250,13 @@ class S6ORBScanner:
             or_30m = st.or_high - st.or_low
             if or_30m < (k_min * atr_15) or or_30m > (2.30 * atr_15):
                 st.armed = False
+                note_skip(skip_cb, "S6_SKIP_OR_WIDTH")
                 continue
 
             min_rvol_req = 2.00 if is_range_chop else 1.50
             min_disp_mult = 0.40 if is_range_chop else 0.25
             if eff_rvol < min_rvol_req:
+                note_skip(skip_cb, "S6_SKIP_RVOL")
                 continue
 
             long_disp = bar.close - st.or_high
@@ -265,21 +271,25 @@ class S6ORBScanner:
                 d = -1
                 close_disp = short_disp
             else:
+                note_skip(skip_cb, "S6_SKIP_NO_BREAKOUT")
                 continue
 
             if sniper_on:
                 ker_src = closes_15m if (closes_15m is not None and len(closes_15m) >= 11) else list(c15_ring)
                 ker_10 = compute_ker(ker_src, n=10)
                 if ker_10 < float(getattr(sniper_cfg, "s6_ker_10_15m_min", 0.38) or 0.38):
+                    note_skip(skip_cb, "S6_SKIP_KER")
                     continue
                 body = abs(bar.close - bar.open)
                 if body <= 1e-12:
+                    note_skip(skip_cb, "S6_SKIP_BODY")
                     continue
                 if d == 1:
                     outside_body = max(0.0, bar.close - max(bar.open, st.or_high))
                 else:
                     outside_body = max(0.0, min(bar.open, st.or_low) - bar.close)
                 if (outside_body / body) < float(getattr(sniper_cfg, "s6_body_outside_orb_min", 0.65) or 0.65):
+                    note_skip(skip_cb, "S6_SKIP_BODY")
                     continue
 
             direction = "LONG" if d == 1 else "SHORT"
@@ -306,6 +316,7 @@ class S6ORBScanner:
                 min_sl_bps=_min_sl_bps, is_xau=_is_xau,
             )
             if _ci >= 0.70 or bool(_ac["veto_chase"]):
+                note_skip(skip_cb, "S6_SKIP_CHASE")
                 continue
             entry_px = float(_ac["limit_entry"]) if _ci >= 0.40 else bar.close
             tier_floor_dist = get_tier_sl_floor_dist(pair, entry_px, tier_sl_floor_bps=floor_map)
@@ -320,6 +331,7 @@ class S6ORBScanner:
                     sl_bounds_pct=getattr(sniper_cfg, "sl_bounds_pct", None),
                 )
                 if not sl_res.passed:
+                    note_skip(skip_cb, "S6_SKIP_SL_CORRIDOR")
                     continue
                 sl_dist = max(tier_floor_dist, entry_px * sl_res.sl_pct)
             else:
@@ -338,10 +350,12 @@ class S6ORBScanner:
                     max_atr_1h_mult=float(getattr(sniper_cfg, "s3s6_tp2_atr1h_mult", 3.5) or 3.5),
                 )
                 if not feas.passed:
+                    note_skip(skip_cb, "S6_SKIP_TP2_FEASIBILITY")
                     continue
 
             b0 = evaluate_b0_cost_gate(pair, entry_px, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
             if not b0.passed:
+                note_skip(skip_cb, "S6_SKIP_B0_COST")
                 continue
 
             brk_tp1_r = float(getattr(sniper_cfg, "brk_tp1_r", 1.5) or 1.5) if sniper_on else 1.5
@@ -358,6 +372,7 @@ class S6ORBScanner:
                 weighted_features=[(0.40, clip_z(breakout_atr * 2.0)), (0.35, z_flow), (0.25, z_vol)],
             )
             if not passed:
+                note_skip(skip_cb, "S6_SKIP_CONFLUENCE")
                 continue
             if is_range_chop:
                 conf_raw = round(max(0.0, conf_raw - 0.10), 3)

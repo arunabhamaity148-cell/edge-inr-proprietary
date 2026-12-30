@@ -221,7 +221,7 @@ def test_veto_g01_funding_against_you():
 
 
 def test_veto_g06_cascade_in_progress():
-    """G06: Cascade Intensity CI > 3.0 must trigger hard veto."""
+    """G06 was removed: cascade intensity is never produced, so CI must not create a G06 veto."""
     config = EdgeConfig()
     engine = VetoEngine(config)
     c = Candidate(
@@ -246,10 +246,10 @@ def test_veto_g06_cascade_in_progress():
         reason="Test",
         is_futures=True,
     )
-    ctx = GateContext(cascade_intensity=4.2)
+    ctx = GateContext.create_valid(cascade_intensity=4.2)
     dec = engine.evaluate(c, ctx)
-    assert dec.passed is False
-    assert any("G06_CASCADE_IN_PROGRESS" in r for r in dec.veto_reasons)
+    assert "G06_CASCADE_IN_PROGRESS" not in "".join(dec.veto_reasons)
+    assert "G06_CASCADE_IN_PROGRESS" not in dec.penalties
 
 
 def test_veto_g07_liquidation_geometry():
