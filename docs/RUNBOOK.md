@@ -82,6 +82,43 @@ sudo systemctl restart edge-tracker edge-tg
 
 `/kill` latches `config.k = killswitch`. Confirm with `/status`. Use `/resume` only after the cause is cleared.
 
+## PAUSED / Emissions Frozen
+
+`/status` prints `Veto Engine: PAUSED (Emissions Frozen)` when either:
+
+- Telegram `bridge.paused` is true, or
+- `SELECT v FROM config WHERE k = 'killswitch'` is `1`, `true`, `True`, `ON`, or `kill`
+
+The config table schema is `(k, v, updated_at)`.
+
+Supported unpause:
+
+1. Confirm the cause is gone.
+2. Send `/resume` from an admin id in `TELEGRAM_ADMIN_CHAT_IDS`.
+3. Confirm `/status` shows `ACTIVE (20 Hard Gates Armed)` and `Killswitch: DB=0 local_pause=0`.
+
+Do not rely on a manual SQLite edit alone. Killswitch commands are retained on JetStream `EDGE_CMD` for 7 days. A service restart replays the last `edge.cmd.killswitch` message. `/resume` publishes `RESUME`, which becomes that last message.
+
+```bash
+sudo sqlite3 /var/lib/edge/edge.db "SELECT k, v, updated_at FROM config WHERE k = 'killswitch';"
+journalctl -u edge-tg -u edge-veto -u edge-watchdog -n 80 --no-pager | grep -E "Killswitch|PAUSED|RESUME|readonly|stale killswitch"
+```
+
+## Host gotchas
+
+- After switching a unit from `trader` to `ubuntu` with a drop-in `override.conf`, run `sudo chown -R ubuntu:ubuntu /var/lib/edge` before restarting `edge-veto` or `edge-watchdog`. Otherwise SQLite returns `attempt to write a readonly database`.
+- If `/opt/edge` contains root-owned files, `git pull` as `ubuntu` fails. Use `sudo git` in `/opt/edge`.
+- Switch `User=` with a systemd drop-in. Do not copy `deploy/*.service` over a live `ubuntu` host.
+
+## VPS-B RAM check
+
+```bash
+systemctl show edge-tg edge-tracker edge-veto edge-news edge-watchdog nats-tunnel -p Id -p MemoryCurrent -p MemoryMax -p MemoryHigh
+ps -o pid,rss,cmd -C python,autossh,nats-server
+ls -la /var/lib/edge/edge.db /var/lib/edge/edge.db-wal /var/lib/edge/edge.db-shm
+sudo sqlite3 /var/lib/edge/edge.db "PRAGMA wal_checkpoint(PASSIVE);"
+```
+
 ## SQLite backup
 
 ```bash

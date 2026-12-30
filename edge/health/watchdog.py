@@ -170,6 +170,13 @@ class Watchdog:
             is_halt = bool(kill.state) or action in ("HALT", "KILL", "PAUSE")
 
             if is_halt:
+                db_path = getattr(self.db, "db_path", None) if self.db is not None else None
+                if db_path is not None:
+                    from edge.store.db import stale_halt_superseded
+
+                    if await stale_halt_superseded(db_path, int(getattr(kill, "ts", 0) or 0)):
+                        logger.warning("[WATCHDOG] Ignoring stale killswitch halt ts=%s; SQLite killswitch is already clear.", getattr(kill, "ts", 0))
+                        return
                 self._kill_active = True
                 logger.critical(f"[WATCHDOG] Killswitch engaged via NATS: {kill.reason}")
                 if self.db and hasattr(self.db, "set_config"):

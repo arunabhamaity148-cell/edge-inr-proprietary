@@ -43,6 +43,14 @@ journalctl -u edge-tg -u edge-tracker -n 40 --no-pager
 
 Do not copy `.env` or the SQLite database.
 
+## Host gotchas
+
+- Live units run as `ubuntu` through a drop-in `override.conf`. Repo units still say `User=trader`.
+- After any user change, run `sudo chown -R ubuntu:ubuntu /var/lib/edge` before restarting `edge-veto` or `edge-watchdog`.
+- If `/opt/edge` has root-owned files, run git as `sudo git -C /opt/edge ...`.
+- Config table schema is `(k, v, updated_at)`.
+- Do not clear a pause with SQL alone. Send `/resume` so the retained JetStream killswitch message is a `RESUME`.
+
 ## Memory caps
 
 `MemoryBreaker` reads the running cgroup `memory.max` first. `systemctl set-property` changes the cgroup, but the old breaker ignored that value. After this hotfix, the breaker follows the live cgroup cap.

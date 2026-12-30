@@ -325,6 +325,15 @@ class TelegramBridge:
             action = str(getattr(kill, "action", "") or "").strip().upper()
             is_halt = bool(kill.state) or action in ("HALT", "KILL", "PAUSE")
             if is_halt:
+                db_path = getattr(self.db, "db_path", getattr(self.config.db, "path", "/var/lib/edge/edge.db"))
+                from edge.store.db import stale_halt_superseded
+
+                if await stale_halt_superseded(db_path, int(getattr(kill, "ts", 0) or 0)):
+                    logger.warning(
+                        "[TG_BRIDGE] Ignoring stale killswitch halt ts=%s; SQLite killswitch is already clear.",
+                        getattr(kill, "ts", 0),
+                    )
+                    return
                 self.paused = True
                 logger.warning(f"[TG_BRIDGE] Killswitch synced -> PAUSED ({kill.reason}).")
                 actor_l = str(getattr(kill, "actor", "") or "").strip().lower()
@@ -614,6 +623,12 @@ class TelegramBridge:
 
             effective_paused = self.paused or db_killswitch_on
             veto_status = "PAUSED (Emissions Frozen)" if effective_paused else "ACTIVE (20 Hard Gates Armed)"
+            pause_source = []
+            if db_killswitch_on:
+                pause_source.append("db")
+            if self.paused:
+                pause_source.append("telegram")
+            pause_detail = ",".join(pause_source) if pause_source else "none"
             overall_status = "⏸ PAUSED" if effective_paused else "🟢 OPERATIONAL"
             bus_state = (
                 "Disconnected"
@@ -627,6 +642,7 @@ class TelegramBridge:
                 f"• VPS B (Gate): RAM {html.escape(vps_b_ram_str)} | Heartbeats: {html.escape(hb_report)}\n"
                 f"• NATS Tunnel: {bus_state} (Latency: {nats_latency:.1f}ms)\n"
                 f"• Veto Engine: {html.escape(veto_status)}\n"
+                f"• Killswitch: DB={'1' if db_killswitch_on else '0'} local_pause={'1' if self.paused else '0'} source={html.escape(pause_detail)}\n"
                 f"• Status: {html.escape(overall_status)}"
             )
             await message.reply(status_msg, parse_mode=ParseMode.HTML)

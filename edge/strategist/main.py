@@ -254,6 +254,12 @@ class StrategistService:
             action = str(getattr(kill, "action", "") or "").strip().upper()
             is_halt = bool(kill.state) or action in ("HALT", "KILL", "PAUSE")
             if is_halt:
+                from edge.store.db import stale_halt_superseded
+
+                _dbp = getattr(self.config.db, "path", "/var/lib/edge/edge.db")
+                if await stale_halt_superseded(_dbp, int(getattr(kill, "ts", 0) or 0)):
+                    logger.warning("[STRATEGIST] Ignoring stale killswitch halt ts=%s; SQLite killswitch is already clear.", getattr(kill, "ts", 0))
+                    return
                 self.paused = True
                 logger.critical(f"[STRATEGIST] 🛑 Killswitch triggered: {kill.reason}. Freezing candidate scanning.")
             else:
