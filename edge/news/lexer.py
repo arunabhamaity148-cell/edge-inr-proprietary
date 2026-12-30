@@ -40,14 +40,24 @@ LIQUIDATION_CONTEXT_PATTERN: Final[str] = (
     r"|(?:enter(?:s|ed)?|file[ds]?|face[ds]?|ordered\s+into|placed\s+in(?:to)?)\s+liquidat(?:ion|ing))"
 )
 
+# Bare "investigation" / "arrested" / "subpoena" fire on ordinary news
+# ("CoinSwitch named in FX investigation"). Require a market-structure actor.
+INVESTIGATION_CONTEXT_PATTERN: Final[str] = (
+    r"(?:(?:sec|cftc|doj|fbi|fca|finra|regulators?|binance|coinbase|coindcx|tether|protocol|issuer)"
+    r"\s+(?:[a-z0-9_\-]+\s+){0,4}(?:investigation|investigates|investigated|probe|subpoena|arrested)"
+    r"|(?:investigation|probe|subpoena)\s+(?:into|of|against|on)\s+(?:the\s+)?"
+    r"(?:sec|cftc|binance|coinbase|coindcx|tether|hack|exploit|issuer))"
+)
+
 CRITICAL_ADVERSE_REGEX: Final[re.Pattern] = re.compile(
     r"\b(hack|hacked|exploit|exploited|bridge hack|bridge exploit|bridge drain|drain|drained|depeg|de-peg|"
     r"freeze|frozen|insolvent|insolvency|bankrupt|bankruptcy|delist|delisted|"
     r"sec charges|sec sues|sanction|ofac|rug|rugpull|withdrawal paused|paused withdrawals|"
-    r"investigation|arrested|subpoena|(?:security|data|wallet|protocol|smart\s+contract)\s+breach)\b|"
+    r"(?:security|data|wallet|protocol|smart\s+contract)\s+breach)\b|"
     rf"\b{HALT_CONTEXT_PATTERN}\b|"
     rf"\b{LAWSUIT_CONTEXT_PATTERN}\b|"
-    rf"\b{LIQUIDATION_CONTEXT_PATTERN}\b",
+    rf"\b{LIQUIDATION_CONTEXT_PATTERN}\b|"
+    rf"\b{INVESTIGATION_CONTEXT_PATTERN}\b",
     re.IGNORECASE,
 )
 

@@ -634,10 +634,16 @@ class VetoService:
             self._news_tracker.record_event(news, now_s=now)
             asset = str(getattr(news, "asset", "GLOBAL")).upper()
             if news.impact == "structural_adverse" or news.pol <= -0.60:
-                self._has_adverse_news = True
-                self._news_clearance_ts = now + (news.ttl_min * 60.0)
-                self._adverse_news_assets[asset] = now + (news.ttl_min * 60.0)
-                logger.warning(f"[VETO] Structural adverse news received for {asset}: {news.title}")
+                raw_ts = float(getattr(news, "ts", 0) or 0.0)
+                event_ts_s = (raw_ts / 1000.0) if raw_ts > 1e11 else (raw_ts if raw_ts > 0.0 else now)
+                ttl_s = (news.ttl_min * 60.0) if news.ttl_min > 0 else 900.0
+                clearance_ts = event_ts_s + ttl_s
+                if now < clearance_ts:
+                    self._has_adverse_news = True
+                    self._news_clearance_ts = max(self._news_clearance_ts, clearance_ts)
+                    prev = self._adverse_news_assets.get(asset, 0.0)
+                    self._adverse_news_assets[asset] = max(prev, clearance_ts)
+                    logger.warning(f"[VETO] Structural adverse news received for {asset}: {news.title}")
             # P1-12: Arm macro blackout ONLY for macro-impact class items (not single-asset news)
             if news.impact in ("macro_blackout", "macro_impact", "macro"):
                 ttl_s = (news.ttl_min * 60.0) if news.ttl_min > 0 else 1200.0
@@ -751,7 +757,7 @@ class VetoService:
 
         # 3. Agent heartbeats check (90s threshold for critical processes, fail closed past startup grace)
         hb_timeout = float(getattr(self.engine.config.veto, "heartbeat_timeout_s", 90.0) or 90.0)
-        critical_procs = ["P1:ingest.binance", "P2:ingest.coindcx", "P3:features", "P4:strategist", "P7:veto"]
+        critical_procs = ["P1:ingest.binance", "P2:ingest.coindcx", "P3:features", "P4:strategist", "P6:news", "P7:veto"]
         dead_agents: list[str] = []
         for p in critical_procs:
             last_beat = self._agent_heartbeats.get(p)
@@ -876,6 +882,7 @@ class VetoService:
                 cluster_aggregate_risk_pct=cluster_aggregate_risk,
                 btc_4h_drawdown=btc_4h_drawdown,
                 is_counter_trend=is_counter_trend,
+                enforce_budget=True,
             )
 
         feed_age = now - last_tick
@@ -1006,6 +1013,7 @@ class VetoService:
                 btc_4h_drawdown=btc_4h_drawdown,
                 basis_ann_z=basis_ann_z,
                 is_counter_trend=is_counter_trend,
+                enforce_budget=True,
             )
 
         # Fail-closed: futures contract missing funding or mark price basis triggers VETO
@@ -1051,6 +1059,7 @@ class VetoService:
                 btc_4h_drawdown=btc_4h_drawdown,
                 basis_ann_z=basis_ann_z,
                 is_counter_trend=is_counter_trend,
+                enforce_budget=True,
             )
 
         raw_ci = self._latest_cascade_intensity.get(norm)
@@ -1151,6 +1160,7 @@ class VetoService:
             atr_15_pct=(float(getattr(candidate, 'atr_15', 0.0) or 0.0) / max(1e-9, (candidate.entry_lo + candidate.entry_hi) / 2.0))
             if float(getattr(candidate, 'atr_15', 0.0) or 0.0) > 0.0
             else None,
+            enforce_budget=True,
         )
 
     def _macro_ctx_kwargs(self, candidate: Candidate, now: float) -> dict[str, Any]:

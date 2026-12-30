@@ -468,7 +468,7 @@ class Watchdog:
 
                 # 1b. Telegram and tracker are not kill-critical, but a crash loop makes /status silent.
                 vps_b_gaps = []
-                for proc in ("P8:tg.bridge", "A8:tracker"):
+                for proc in ("P6:news", "P8:tg.bridge", "A8:tracker"):
                     last_ts = self._last_heartbeat.get(proc)
                     if last_ts is None:
                         if (now - self._start_time) >= self.HEARTBEAT_TIMEOUT_S:
@@ -478,7 +478,8 @@ class Watchdog:
                 if vps_b_gaps and (now - self._last_vps_b_gap_log_ts) >= 60.0:
                     self._last_vps_b_gap_log_ts = now
                     logger.critical(
-                        "[WATCHDOG_VPS_B_GAP] %s. /status stays silent while edge-tg is down. "
+                        "[WATCHDOG_VPS_B_GAP] %s. News death fails closed at veto G19; "
+                        "/status stays silent while edge-tg is down. "
                         "Check journalctl for exit 42 and systemd Start request repeated too quickly.",
                         ", ".join(vps_b_gaps),
                     )
