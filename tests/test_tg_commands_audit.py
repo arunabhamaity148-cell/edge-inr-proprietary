@@ -184,21 +184,20 @@ async def test_help_lists_all_registered_commands_grouped():
     assert parse_mode == ParseMode.HTML
 
     # Check structural groupings
-    assert "Read-Only & Diagnostics:" in help_text
-    assert "Trade & Risk Controls (State-Changing):" in help_text
+    assert "COMMANDS" in help_text
+    assert "paper" in help_text.lower()
 
     # Check all Read-Only commands
-    read_only_cmds = ["/status", "/why", "/positions", "/pnl", "/vetolog", "/calib", "/help"]
+    read_only_cmds = ["/status", "/why", "/positions", "/pnl"]
     for c in read_only_cmds:
         assert c in help_text, f"Missing read-only command {c} in /help"
 
-    # Check all Trade & Risk Controls commands
-    trade_cmds = ["/fill", "/sl", "/tp", "/close", "/cancel", "/skip", "/confirm", "/size", "/pause", "/resume", "/liquidate"]
+    trade_cmds = ["/close", "/pause", "/resume", "/kill"]
     for c in trade_cmds:
         assert c in help_text, f"Missing trade command {c} in /help"
+    assert "/fill" in help_text  # mentioned only as a hidden alias
 
-    # Check personal brand signature
-    assert "Arun — The Crypto Researcher" in help_text
+    assert "Auto-track needs no ACK" in help_text
 
 
 # ==============================================================================
@@ -292,9 +291,11 @@ async def test_status_html_escaping_with_special_characters(tmp_path):
     parse_mode = msg.reply.call_args[1].get("parse_mode")
 
     assert parse_mode == ParseMode.HTML
-    assert "SYSTEM HEALTH REPORT" in reply_text
+    assert "STATUS" in reply_text
     assert "RAM 180MB / 1000MB" in reply_text
     assert "Ticks: 85.0/s" in reply_text
+    assert "20 Hard Gates" not in reply_text
+    assert "17 Hard Gates" in reply_text
 
 
 # ==============================================================================
@@ -431,14 +432,13 @@ async def test_pnl_command_reporting(tmp_path):
     assert msg.reply.called
     pnl_text = msg.reply.call_args[0][0]
 
-    assert "PORTFOLIO & PnL PERFORMANCE" in pnl_text
-    assert "Total Closed Trades:</b> <code>3</code>" in pnl_text
-    assert "Wins: <code>2</code> | Losses: <code>1</code>" in pnl_text
-    assert "Win Rate:</b> <code>66.7%</code>" in pnl_text
-    # Total R = +1.5 + 1.2 - 1.0 = +1.70R
-    assert "Accumulated Return:</b> <code>+1.70R</code>" in pnl_text
+    assert "PAPER PnL" in pnl_text
+    assert "card prices" in pnl_text
+    assert "<code>3</code>" in pnl_text
+    assert "66.7%" in pnl_text
+    assert "+1.70" in pnl_text
     # Net PnL = 145 + 96 - 52 = +$189.00
-    assert "$+189.00 USDT" in pnl_text
+    assert "$+189.00" in pnl_text
 
 
 # ==============================================================================

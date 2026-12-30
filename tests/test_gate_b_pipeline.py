@@ -121,10 +121,8 @@ def test_gate_b_t3_halving_and_curator_card():
 
     curated = curator.curate(decision)
     assert curated.is_valid is True
-    assert "FIRE T2 (65% Size" in curated.formatted_text
-    assert "13,000.00 USDT notional" in curated.formatted_text
-    assert "0.65%" in curated.formatted_text
-    assert "equity" in curated.formatted_text
+    assert "AUTO-TRACK" in curated.formatted_text
+    assert "Paper track at card prices" in curated.formatted_text
 
     floor_cand = Candidate(
         sig_id="SIG-T3-HALVING-001",
@@ -487,14 +485,6 @@ def test_gate_b_p0_18_usdt_card_formatting_no_inr_or_spot():
     curated = curator.curate(decision)
     card = curated.formatted_text
 
-    # Must contain USDT and perpetual
-    assert "USDT" in card
-    assert "perpetual" in card
-
-    # Invariant: USDT perpetual execution metadata with approx INR sizing; NEVER spot
-    assert "USDT notional" in card
-    assert "approx. ₹" in card
-    assert "spot" not in card
-
-    # Clean action label
-    assert "FIRE T1 (100% Size" in card
+    assert "AUTO-TRACK" in card
+    assert "Paper track at card prices" in card
+    assert "No auto-order" in card

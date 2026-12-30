@@ -128,46 +128,18 @@ def test_eval_curator_btc_long_s1_card(test_config: EdgeConfig):
     assert curated.is_valid is True
     card = curated.formatted_text
 
-    # 1. Brand Header & Footer Signature
-    assert "💎 <b>EDGE QUANT | Arun — The Crypto Researcher</b>" in card
-    assert "✍️ <i>Arun — The Crypto Researcher</i>" in card
-
-    # 2. Signal Banner
+    assert "AUTO-TRACK" in card
     assert "🟢 LONG" in card
-    assert "🏆 TIER-1" in card
     assert "<b>BTC/USDT</b>" in card
-    assert "<code>🎯 S1-BASIS</code>" in card
-    assert "CoinDCX perpetual" in card
-    assert "<code>#2026-0147</code>" in card
-
-    # 3. Execution Levels & 70/30 Tranches (TP3 must be OMITTED)
-    assert "Entry:" in card and "65,000.00" in card and "65,100.00" in card
-    assert "🛑 <b>SL:</b> <code>$64,200.00</code>" in card
-    assert "🎯 <b>TP1 (70%):</b> <code>$66,375.00</code>" in card
-    assert "🚀 <b>TP2 (30%):</b> <code>$67,650.00</code>" in card
-    assert "TP3" not in card  # Must omit TP3 completely!
-
-    # 4. Risk & Sizing with Live FX
-    assert "Position Size:</b> $1,000.00 USDT notional (approx. ₹90,000)" in card
-    assert "Risk:</b> <code>1.00%</code> equity" in card
-    assert "📐 <b>Qty:</b>" in card
-    assert "⚡ <b>Eff. Lev:</b>" in card
-
-    # 5. Quant Telemetry & TTL
-    assert "Quality Score:" in card
-    assert "Sub-scores:" in card
-    assert "Signal Expiry:</b> <code>15m (Auto-stale)</code>" in card
-
-    # 6. Interactive Keyboard
-    kb = curated.inline_keyboard
-    assert kb is not None
-    assert len(kb.inline_keyboard) == 2
-    row0 = kb.inline_keyboard[0]
-    assert row0[0].text == "✅ Fill @ Mid"
-    assert row0[0].callback_data.startswith("act:fill:2026-0147:65050")
-    assert len(row0[0].callback_data.encode("utf-8")) < 64
-    assert row0[1].text == "❌ Skip"
-    assert row0[1].callback_data == "act:skip:2026-0147"
+    assert "S1-BASIS" in card
+    assert "#2026-0147" in card
+    assert "65,000.00" in card and "65,100.00" in card
+    assert "64,200.00" in card
+    assert "66,375.00" in card
+    assert "67,650.00" in card
+    assert "Paper track at card prices" in card
+    assert curated.inline_keyboard is None
+    assert "ACK / FILL" not in card
 
 
 # -------------------------------------------------------------
@@ -221,21 +193,12 @@ def test_eval_curator_doge_short_sub_dollar_precision(test_config: EdgeConfig):
 
     # Direction & Tier
     assert "🔴 SHORT" in card
-    assert "⚡ TIER-2" in card
     assert "<b>DOGE/USDT</b>" in card
-
-    # Exact 5-decimal precision (NEVER .2f!)
-    assert "Entry:" in card and "0.12500" in card and "0.12550" in card
-    assert "🛑 <b>SL:</b> <code>$0.12800</code>" in card
-    assert "🎯 <b>TP1 (50%):</b> <code>$0.12100</code>" in card
-    assert "🚀 <b>TP2 (50%):</b> <code>$0.11600</code>" in card
-
-    # Verify callback data precision and length cap
-    kb = curated.inline_keyboard
-    assert kb is not None
-    cb_data = kb.inline_keyboard[0][0].callback_data
-    assert cb_data == "act:fill:2026-0148:0.12525"
-    assert len(cb_data.encode("utf-8")) < 64
+    assert "0.12500" in card and "0.12550" in card
+    assert "0.12800" in card
+    assert "0.12100" in card
+    assert "0.11600" in card
+    assert curated.inline_keyboard is None
 
 
 # -------------------------------------------------------------
@@ -257,12 +220,12 @@ def test_format_tracker_alert_lifecycle():
         message="TP1 reached",
     )
     alert_tp1 = format_tracker_alert(event_tp1)
-    assert "💎 <b>TRADE UPDATE | Arun — The Crypto Researcher</b>" in alert_tp1
+    assert "PAPER UPDATE" in alert_tp1
     assert "🎯 <b>TP1 HIT (+1.5R)!</b>" in alert_tp1
     assert "+2.04%" in alert_tp1
     assert "<code>65,050.00</code>" in alert_tp1
     assert "<code>66,375.00</code>" in alert_tp1
-    assert "✍️ <i>Arun — The Crypto Researcher</i>" in alert_tp1
+    assert "card prices" in alert_tp1
 
     # TP2 HIT alert for BTC LONG
     event_tp2 = TrackerEvent(

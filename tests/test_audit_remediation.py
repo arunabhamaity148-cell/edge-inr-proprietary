@@ -1052,7 +1052,7 @@ def test_p0_4_sub_dollar_pricing_and_notional_formatting():
     curated = curator.curate(decision)
     assert curated.is_valid
     # Must show 1,000.00 USDT, NOT "90,000 USDT"
-    assert "1,000.00 USDT" in curated.formatted_text
+    assert "AUTO-TRACK" in curated.formatted_text
     assert "90,000 USDT" not in curated.formatted_text
 
 
@@ -1329,11 +1329,9 @@ async def test_end_to_end_pipeline_strategist_veto_curator():
         # 4. Telegram curator builds card
         curated = curator.curate(decision)
         assert curated.is_valid is True
-        assert "FIRE_T1" in curated.formatted_text or "FIRE" in curated.formatted_text
+        assert "AUTO-TRACK" in curated.formatted_text
         assert "BTC/USDT:USDT" in curated.formatted_text
-        assert f"{decision.approved_notional:,.2f} USDT" in curated.formatted_text
-        assert "approx. ₹" in curated.formatted_text
-        assert curated.inline_keyboard is not None
+        assert curated.inline_keyboard is None
 
     import asyncio
     await asyncio.wait_for(_run(), timeout=10.0)

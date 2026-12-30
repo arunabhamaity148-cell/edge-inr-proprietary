@@ -590,12 +590,11 @@ def test_limit_zone_card_shows_chase_ceiling_and_ttl() -> None:
     )
     curated = curator.curate(dec)
     assert curated.is_valid
-    assert "Post-Only Limit Zone" in curated.formatted_text
-    assert "Max Chase Ceiling" in curated.formatted_text
-    assert "Card TTL" in curated.formatted_text
-    assert curated.inline_keyboard is not None
-    btn_texts = [btn.text for row in curated.inline_keyboard.inline_keyboard for btn in row]
-    assert any("ACK / FILL" in t for t in btn_texts)
+    assert "AUTO-TRACK" in curated.formatted_text
+    assert "TTL" in curated.formatted_text
+    assert "Paper track at card prices" in curated.formatted_text
+    assert curated.inline_keyboard is None
+    assert "ACK / FILL" not in curated.formatted_text
 
 
 @pytest.mark.asyncio

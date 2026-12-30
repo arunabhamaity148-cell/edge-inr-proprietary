@@ -57,6 +57,32 @@ from edge.veto.risk_caps import evaluate_signed_g17, extract_base_symbol
 
 logger = logging.getLogger("edge.veto.gates")
 
+# Live hard-gate registry. Numbering stays stable; removed gates are omitted.
+ACTIVE_HARD_GATES: tuple[str, ...] = (
+    "G01",
+    "G03",
+    "G04",
+    "G05",
+    "G07",
+    "G08",
+    "G09",
+    "G10",
+    "G11",
+    "G12",
+    "G13",
+    "G14",
+    "G15",
+    "G17",
+    "G18",
+    "G19",
+    "G20",
+)
+
+
+def active_hard_gate_count() -> int:
+    """Return the live hard-gate count used by /status."""
+    return len(ACTIVE_HARD_GATES)
+
 
 @dataclass
 class GateContext:

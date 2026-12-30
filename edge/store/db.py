@@ -181,6 +181,13 @@ CREATE TABLE IF NOT EXISTS tg_broadcasts (
     status TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tracker_alerts (
+    alert_key TEXT PRIMARY KEY,
+    sig_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    ts INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS kill_funnel (
     date_utc TEXT NOT NULL,
     strategy TEXT NOT NULL,
@@ -314,6 +321,11 @@ TABLE_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
         ("consec", "INTEGER DEFAULT 0"),
         ("lock_until", "REAL DEFAULT 0.0"),
         ("last_sl_ts", "REAL DEFAULT 0.0"),
+    ),
+    "tracker_alerts": (
+        ("sig_id", "TEXT DEFAULT ''"),
+        ("state", "TEXT DEFAULT ''"),
+        ("ts", "INTEGER DEFAULT 0"),
     ),
 }
 
@@ -948,6 +960,44 @@ class Database:
         async with self.connect() as db:
             await db.execute(sql, (sig_id, now, str(chat_id), status))
             await db.commit()
+
+    async def is_tracker_alert_sent(self, sig_id: str, state: str) -> bool:
+        """True when this paper-trade alert was already delivered."""
+        alert_key = f"{sig_id}:{str(state).upper()}"
+        sql = "SELECT 1 FROM tracker_alerts WHERE alert_key = ?;"
+        try:
+            async with self.connect() as db:
+                async with db.execute(sql, (alert_key,)) as cursor:
+                    row = await cursor.fetchone()
+                    return row is not None
+        except Exception:
+            return False
+
+    async def mark_tracker_alert_sent(self, sig_id: str, state: str) -> None:
+        """Persist tracker alert delivery so restart/replay cannot re-send TP1 etc."""
+        alert_key = f"{sig_id}:{str(state).upper()}"
+        sql = """
+        INSERT INTO tracker_alerts (alert_key, sig_id, state, ts)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(alert_key) DO NOTHING;
+        """
+        now = int(time.time() * 1000)
+        try:
+            async with self.connect() as db:
+                await db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS tracker_alerts (
+                        alert_key TEXT PRIMARY KEY,
+                        sig_id TEXT NOT NULL,
+                        state TEXT NOT NULL,
+                        ts INTEGER NOT NULL
+                    );
+                    """
+                )
+                await db.execute(sql, (alert_key, sig_id, str(state).upper(), now))
+                await db.commit()
+        except Exception as exc:
+            logger.warning("[DB] tracker alert persist failed: %s", exc)
 
     async def run_lightweight_cleanup(self, retention_days: int = 30) -> dict[str, Any]:
         """Prune old metrics rows and run non-blocking PASSIVE WAL checkpoint (no live VACUUM)."""

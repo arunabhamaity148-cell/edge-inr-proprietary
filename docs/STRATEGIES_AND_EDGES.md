@@ -36,6 +36,10 @@ Asia 00:00, London 07:00, NY 13:30 UTC। XAU-তে S3/S6 Asia deadzone আর 
 Skip counter: `S6_SKIP_OR_WIDTH`, `S6_SKIP_RVOL`, `S6_SKIP_NO_BREAKOUT`, `S6_SKIP_B0_COST`।
 Strategist প্রতিবার flush-এর আগে একটা ছোট skip log দেয়।
 
+## Paper auto-track
+
+Card যাওয়ার পর tracker নিজে দেখে। Entry zone-এ price না গেলে TTL শেষে STALE। একই bar-এ SL আর TP দুটোই ছুঁলে SL আগে। এটা তোর exchange fill না।
+
 ## Feature warmup
 
 `edge-features` ২টা bar-এর পরও event পাঠায়, কিন্তু ২১টা bar না হলে `is_ready=false`। RSI তখনও 50, RVOL তখনও 1.0 হতে পারে। Strategist unready feature দিয়ে ATR নেয় না। Test env ছাড়া ATR না পেলে candidate reject।

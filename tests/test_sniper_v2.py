@@ -1486,7 +1486,8 @@ async def test_telegram_positions_command_empty_and_active(tmp_path):
 
     await cmd_positions(msg)
     reply_empty = msg.reply.call_args[0][0]
-    assert reply_empty == "No active positions found."
+    assert "No active paper-tracked signals." in reply_empty
+    assert "card prices" in reply_empty
 
     # 2. Insert active position into SQLite DB
     sig_data = {
@@ -1520,7 +1521,8 @@ async def test_telegram_positions_command_empty_and_active(tmp_path):
     await cmd_positions(msg)
     reply_active = msg.reply.call_args[0][0]
 
-    assert "ACTIVE POSITIONS" in reply_active
+    assert "PAPER POSITIONS" in reply_active
+    assert "card prices" in reply_active
     assert "#POS-TEST-001" in reply_active
     assert "BTCINR" in reply_active
     assert "LONG" in reply_active

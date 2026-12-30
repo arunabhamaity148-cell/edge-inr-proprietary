@@ -3,7 +3,7 @@
 ## G01–G20
 
 Threshold-এর বেশিরভাগ `config/edge.yaml`-এ। কিছু এখনও code-এ। এই PR কোনো পুরনো risk threshold ঢিলে করেনি, নতুন thresholdও যোগ করেনি।
-G06 আর G16 উঠে গেছে। Cascade intensity ingest সবসময় 0.0 দিত, ADL flag কোনো feed সেট করত না। বাকি gate-এর নম্বর আগের মতোই আছে। G07 এখনও G07।
+G06 আর G16 উঠে গেছে। Cascade intensity ingest সবসময় 0.0 দিত, ADL flag কোনো feed সেট করত না। বাকি gate-এর নম্বর আগের মতোই আছে। G07 এখনও G07। `/status` এখন live registry থেকে গোনে, hardcode 20 না। এখন 17টা hard gate।
 
 মনে রাখার মতো:
 - G03 EV hurdle
