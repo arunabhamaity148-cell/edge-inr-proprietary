@@ -230,10 +230,11 @@ sniper_v13:
   time_stop_max_r: 0.50
   time_stop_abs_pnl_r: 0.25
 
-# 2027 research edges. All OFF. Thresholds inside the scanners are UNCALIBRATED.
+# 2027 research edges. S7 is ON as an unproven experiment. S8-S10 stay OFF.
+# Thresholds inside the scanners are UNCALIBRATED.
 # Turning a flag on does not loosen G01-G20, B0, budget, confluence, or calibration.
 edges_2027:
-  s7_cascade_enabled: false
+  s7_cascade_enabled: true
   s8_funding_oi_enabled: false
   s9_inr_flow_enabled: false
   s10_macro_session_enabled: false

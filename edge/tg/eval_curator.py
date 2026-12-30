@@ -398,6 +398,7 @@ class EvalCurator:
             f"RR <code>{rr_txt}</code> · Conf <code>{decision.conf_final:.2f}</code>"
             f" · {regime_badge} · TTL <code>{c.ttl_s}s</code>\n"
             f"{skip_line}"
+            f"{'🧪 UNPROVEN · no backtest' + chr(10) if 'S7' in c.strat.upper() else ''}"
             f"Paper track at card prices. Not your live fill.\n"
             f"Manual CoinDCX / Delta India only. No auto-order."
         )

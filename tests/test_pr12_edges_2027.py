@@ -18,7 +18,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 def test_edges_2027_flags_default_false() -> None:
     cfg = load_config("config/edge.yaml")
-    assert cfg.edges_2027.s7_cascade_enabled is False
+    assert cfg.edges_2027.s7_cascade_enabled is True
     assert cfg.edges_2027.s8_funding_oi_enabled is False
     assert cfg.edges_2027.s9_inr_flow_enabled is False
     assert cfg.edges_2027.s10_macro_session_enabled is False
@@ -30,7 +30,7 @@ def test_flags_off_do_not_change_existing_strategy_ids() -> None:
     assert "BasisSnapScanner" in exported
     cfg = load_config("config/edge.yaml")
     assert cfg.sniper_v13.send_t2_to_telegram is False
-    assert cfg.edges_2027.s7_cascade_enabled is False
+    assert cfg.edges_2027.s7_cascade_enabled is True
 
 
 def _flat_bars(n: int, px: float = 100.0) -> tuple[np.ndarray, ...]:
