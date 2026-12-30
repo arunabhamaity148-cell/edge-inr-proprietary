@@ -15,7 +15,7 @@ Python 3.11 and 3.13 were not available in this environment. The 3.12 collection
 
 ## After
 
-390 passed under `-W error`. Statement coverage of `edge/`: **73%** (13490 statements, 3595 missed).
+Follow-up suite: **398 passed** under `-W error`. Previous post-audit baseline on merged main: **390 passed**.
 
 ## What the new tests cover
 

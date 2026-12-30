@@ -76,6 +76,8 @@ class BinanceFeed:
         self._last_warn_log_ts: dict[str, float] = {}
         self._running: bool = False
         self._tasks: list[asyncio.Task[Any]] = []
+        self._last_market_event_ts: float = time.time()
+        self.stale_timeout_s: float = 60.0
 
     def _log_rate_limited_warning(self, key: str, msg: str, interval_s: float = 10.0) -> None:
         """Emit a rate-limited WARNING log to avoid log flooding."""
@@ -98,8 +100,8 @@ class BinanceFeed:
 
     @property
     def is_stale(self) -> bool:
-        """Backward compatibility: depth20 is decoupled from klines; klines are not globally stale."""
-        return False
+        """True when no Binance market event has been processed within stale_timeout_s."""
+        return (time.time() - self._last_market_event_ts) > float(self.stale_timeout_s)
 
     def reset_sequence_state(self) -> None:
         """Reset sequence tracking dictionary on reconnect to prevent false gap alarms."""
@@ -124,6 +126,7 @@ class BinanceFeed:
     @fail_closed(default_return=None)
     async def process_message(self, raw_msg: str) -> None:
         """Parse incoming WebSocket message (dict or array frame), check sequence IDs, and dispatch events."""
+        self._last_market_event_ts = time.time()
         envelope = json.loads(raw_msg)
         data = envelope.get("data", envelope) if isinstance(envelope, dict) else envelope
         if isinstance(data, list):
@@ -434,6 +437,7 @@ class BinanceFeed:
                             if isinstance(message, (bytes, bytearray))
                             else str(message)
                         )
+                        self._last_market_event_ts = time.time()
                         await self.process_message(raw_text)
             except asyncio.CancelledError:
                 break

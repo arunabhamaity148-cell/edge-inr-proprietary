@@ -1,6 +1,10 @@
 # VPS RESOURCE AUDIT
 
-Live RSS, swap, disk, and file-descriptor counts on the two Oracle 1 GB nodes: **NOT VERIFIED**. This environment is not those servers.
+Owner-reported live `/status` after the previous deploy:
+- VPS-A RAM 194/1000 MB, ticks 18/s
+- VPS-B RAM 479/1000 MB, heartbeats 9/9, NATS tunnel 1.0 ms
+
+Those figures are operator telemetry, not independently sampled by this audit. Per-process RSS was not provided.
 
 ## Configured budgets from unit files
 
@@ -42,4 +46,4 @@ Units use `Restart=always`, `RestartSec=5`, `NoNewPrivileges`, `ProtectSystem=st
 
 ## 24/7 verdict
 
-The unit files are written for small nodes, but VPS-B MemoryMax sum is too close to 1 GB to call stable without measurement. Do not add Redis, extra Python workers, or model inference.
+Reported VPS-B RSS 479 MB leaves about 521 MB against a 1000 MB node. The MemoryMax sum of 927 MB is still a cap risk if processes grow toward their limits. No systemd cap was changed, because per-process peaks were not measured. Do not add Redis, extra Python workers, or model inference.

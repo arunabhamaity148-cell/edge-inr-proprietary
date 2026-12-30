@@ -7,6 +7,12 @@ Production VPS access: **NOT VERIFIED** (no SSH to the live Oracle nodes)
 
 This audit inspected the repository as it exists on `main` at `ad0b89a`, then applied Stage-1 fixes on the branch above. Documentation was treated as a claim, not as evidence.
 
+## Follow-up S4 finding
+
+With `ab_s4_enabled: true`, S4 candidates could reach Telegram as `FIRE_T1` signals. The YAML comment said shadow-only, but the strategist published whenever the flag was true. Shadow-only is now enforced in code. The flag was not changed.
+
+`delta_oi_4h_pct` and `sweep_failure` did not affect S4 emission. The strategist now supplies the computed 4h OI delta for shadow logging. No undocumented 4h hard gate was added.
+
 ## 1. Architecture assessment
 
 The implemented topology matches the dual-VPS design in broad outline:

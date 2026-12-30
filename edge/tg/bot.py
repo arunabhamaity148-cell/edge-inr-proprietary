@@ -1933,6 +1933,13 @@ class TelegramBridge:
             logger.info(f"[TG_BRIDGE] Signal #{decision.sig_id} skipped: system paused.")
             return False
 
+        cand_guard = decision.candidate
+        if cand_guard is not None and str(getattr(cand_guard, "strat", "")).upper().startswith("S4"):
+            logger.info(
+                f"[TG_BRIDGE] S4 signal #{decision.sig_id} suppressed: S4 is shadow-only and must not reach Telegram."
+            )
+            return False
+
         # v1.3 Sniper Mode: suppress FIRE_T2 alerts from Telegram when send_t2_to_telegram is False
         if decision.action == "FIRE_T2":
             s13 = getattr(self.config, "sniper_v13", None)
