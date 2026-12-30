@@ -249,7 +249,10 @@ def format_tracker_alert(event: TrackerEvent) -> str:
         )
 
     footer = "\nPaper PnL at card prices. Approx fee/slippage haircut. Not a live fill."
-    return f"{header}\n{body}{footer}"
+    unproven = ""
+    if str(event.sig_id).upper().startswith("S7"):
+        unproven = "\n🧪 UNPROVEN · no backtest"
+    return f"{header}\n{body}{unproven}{footer}"
 
 
 def format_relative_age(ts_ms: int | float, now_ms: int | float | None = None) -> str:
@@ -780,11 +783,13 @@ class TelegramBridge:
                     px_txt = "n/a"
                     stale = True
                 stale_txt = " · STALE" if stale else ""
+                unproven = "\n  🧪 UNPROVEN · no backtest" if "S7" in str(pos.get("strat_id", "")).upper() else ""
 
                 lines.append(
                     f"• {dir_emoji} <b>#{sig_id}</b> | <b>{pair}</b> {direction} (<code>{strat}</code>)\n"
                     f"  State: <code>{state}</code> | {size_txt} | R: <code>{r_mult:+.2f}R</code> | <code>{move_pct:+.2f}%</code>{stale_txt}\n"
                     f"  Px: <code>{px_txt}</code> | Entry: <code>{entry_str}</code> | SL: <code>{format_price(sl)}</code> | TP1: <code>{format_price(tp1)}</code> | TP2: <code>{format_price(tp2)}</code>"
+                    f"{unproven}"
                 )
 
             await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)

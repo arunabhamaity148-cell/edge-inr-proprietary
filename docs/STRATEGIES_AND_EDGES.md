@@ -199,17 +199,19 @@ TTL শেষ:
 Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
 ```
 
-## S7–S10, সব বন্ধ
+## S7 চালু, বাকি তিনটে বন্ধ
 
-চারটে নতুন edge `config/edge.yaml`-এর `edges_2027` সেকশনে। সব flag default `false`:
+S7 এখন experiment হিসেবে চালু। Backtest হয়নি, কারণ ফ্রি historical liquidation data নেই। তাই এটা unproven। Card, `/positions`, আর paper update-এ `🧪 UNPROVEN · no backtest` দেখাবে।
 
 ```yaml
 edges_2027:
-  s7_cascade_enabled: false
+  s7_cascade_enabled: true
   s8_funding_oi_enabled: false
   s9_inr_flow_enabled: false
   s10_macro_session_enabled: false
 ```
+
+S7 বন্ধ করতে `s7_cascade_enabled: false` কর, তারপর amd-micro-1-এ `edge-ingest` আর `edge-strategist` restart কর। Unit file copy করিস না।
 
 চালু করতে একটা flag `true` কর, তারপর শুধু যে service সেই file পড়ে সেটা restart কর। Unit file copy করিস না। Flag চালু হলেও candidate পুরনো G01–G20, budget, B0, confluence, calibration দিয়েই যায়। কোনো gate ঢিলে হয় না। নিচের সব threshold `UNCALIBRATED`।
 

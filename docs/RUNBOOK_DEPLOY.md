@@ -86,6 +86,42 @@ journalctl -u edge-veto -n 80 --no-pager | grep -E "10012|10104|creating store|c
 
 `error creating store for consumer` আর না থাকলে, আর `Falling back to core subscribe` না উঠলে, store ঠিক আছে।
 
+## PR #14 মার্জের পর
+
+S7 experiment চালু। S8, S9, S10 বন্ধ। Gate ঢিলে হয়নি।
+
+amd-micro-1:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr14 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-ingest
+sleep 5
+sudo systemctl restart edge-features
+sudo systemctl restart edge-strategist
+journalctl -u edge-ingest -n 80 --no-pager | grep -E "forceOrder|WebSocket connected|BINANCE_FEED"
+journalctl -u edge-strategist -n 80 --no-pager | grep -E "S7|forceOrder|LIQ_STREAM"
+```
+
+amd-micro-2:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr14 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-tg
+```
+
+`edge-tracker` এই PR-এ বদলায়নি।
+
+Rollback:
+
+```bash
+sudo git checkout pre-pr14
+sudo systemctl restart edge-ingest
+sleep 5
+sudo systemctl restart edge-features
+sudo systemctl restart edge-strategist
+sudo systemctl restart edge-tg
+```
+
 ## PR #13 মার্জের পর
 
 এই PR `/positions`-এর live R আর size দেখায়, আর MFE init fail হলে log spam থামায়। Gate বা `edges_2027` flag বদলায়নি।
@@ -152,4 +188,4 @@ VPS-B SQLite লিখতে না পারলে আগে `systemctl show -p
 3. `git pull` কর।
 4. Runtime file না বদলালে restart করিস না।
 5. Telegram-এ `/status` দেখ।
-6. কিছু ভাঙলে `pre-pr13` tag-এ ফিরে যা।
+6. কিছু ভাঙলে `pre-pr14` tag-এ ফিরে যা।

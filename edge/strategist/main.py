@@ -192,6 +192,7 @@ class StrategistService:
         self._prev_conv_price: float | None = None
         self._taker_5m: dict[str, deque[tuple[float, float]]] = {}
         self._last_s9_warn_ts: float = 0.0
+        self._last_liq_ts: float = 0.0
         self.micro_tracker = MicrostructureTracker()
         self.kill_funnel = KillFunnelTracker()
 
@@ -412,7 +413,8 @@ class StrategistService:
 
             liq = decode(raw_bytes, LiquidationEvent)
             self.s7_scanner.record_liquidation(liq.symbol, liq.side, liq.price, liq.qty)
-            self._last_event_ts = time.time()
+            self._last_liq_ts = time.time()
+            self._last_event_ts = self._last_liq_ts
         except Exception as e:
             log_decode_error(logger, f"[STRATEGIST] Liquidation decode error: {e}")
 
@@ -1095,30 +1097,37 @@ class StrategistService:
 
         edges = getattr(self.config, "edges_2027", None)
         if edges is not None and bool(getattr(edges, "s7_cascade_enabled", False)) and is_binance_bar and bar.timeframe == "5m":
-            ring_5m = self._get_bar_ring(f"{bar.venue}:{norm_sym}:5m")
-            tail_5m = ring_5m.tail(ring_5m.n)
-            feat_15 = self.get_features(norm_sym, timeframe="15m", venue=bar.venue)
-            atr_15_s7 = feat_15.atr_14 if (feat_15 and feat_15.atr_14 > 0) else 0.0
-            taker = self._taker_5m.get(norm_sym)
-            if tail_5m is not None and len(tail_5m) >= 30 and taker is not None and len(taker) >= 30:
-                c7 = self.s7_scanner.on_bar_5m(
-                    pair=bar.symbol,
-                    opens=tail_5m[:, 1],
-                    highs=tail_5m[:, 2],
-                    lows=tail_5m[:, 3],
-                    closes=tail_5m[:, 4],
-                    volumes=tail_5m[:, 5],
-                    taker_buy=np.array([v for v, _vol in list(taker)[-len(tail_5m) :]], dtype=np.float64),
-                    oi_hist=list(self._oi_history.get(norm_sym, [])),
-                    atr_15=atr_15_s7,
-                    now_ms=bar.close_ts or int(time.time() * 1000),
-                    risk_cfg=self.config.risk,
-                    skip_cb=lambda reason: self.kill_funnel.record("S7-CASCADE", reason),
-                )
-                if c7:
-                    candidates.append(c7)
+            # UNCALIBRATED: forceOrder is event-driven, but a silent stream for 15 minutes is treated as dropped.
+            if self._last_liq_ts <= 0.0 or (time.time() - self._last_liq_ts) > 900.0:
+                self.kill_funnel.record("S7-CASCADE", "S7_SKIP_LIQ_STREAM_STALE")
+                if time.time() - float(getattr(self, "_last_s7_stream_warn", 0.0) or 0.0) >= 300.0:
+                    self._last_s7_stream_warn = time.time()
+                    logger.warning("[STRATEGIST] S7 fail-closed: forceOrder stream missing or stale")
             else:
-                self.kill_funnel.record("S7-CASCADE", "S7_SKIP_MISSING_BARS")
+                ring_5m = self._get_bar_ring(f"{bar.venue}:{norm_sym}:5m")
+                tail_5m = ring_5m.tail(ring_5m.n)
+                feat_15 = self.get_features(norm_sym, timeframe="15m", venue=bar.venue)
+                atr_15_s7 = feat_15.atr_14 if (feat_15 and feat_15.atr_14 > 0) else 0.0
+                taker = self._taker_5m.get(norm_sym)
+                if tail_5m is not None and len(tail_5m) >= 30 and taker is not None and len(taker) >= 30:
+                    c7 = self.s7_scanner.on_bar_5m(
+                        pair=bar.symbol,
+                        opens=tail_5m[:, 1],
+                        highs=tail_5m[:, 2],
+                        lows=tail_5m[:, 3],
+                        closes=tail_5m[:, 4],
+                        volumes=tail_5m[:, 5],
+                        taker_buy=np.array([v for v, _vol in list(taker)[-len(tail_5m) :]], dtype=np.float64),
+                        oi_hist=list(self._oi_history.get(norm_sym, [])),
+                        atr_15=atr_15_s7,
+                        now_ms=bar.close_ts or int(time.time() * 1000),
+                        risk_cfg=self.config.risk,
+                        skip_cb=lambda reason: self.kill_funnel.record("S7-CASCADE", reason),
+                    )
+                    if c7:
+                        candidates.append(c7)
+                else:
+                    self.kill_funnel.record("S7-CASCADE", "S7_SKIP_MISSING_BARS")
 
         if edges is not None and bool(getattr(edges, "s8_funding_oi_enabled", False)) and is_binance_bar and bar.timeframe in ("15m", "1h"):
             tail_1h_s8 = ring_1h.tail(ring_1h.n)
