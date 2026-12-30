@@ -271,7 +271,7 @@ class BudgetController:
             logger.info(f"[BUDGET] Persistence enabled at {path}: {len(self._signals)} signals restored")
         except Exception as exc:  # fail soft: budget still works in memory
             self._persist_path = None
-            logger.warning(f"[BUDGET] Persistence disabled ({exc}); running in-memory only")
+            logger.error("[BUDGET] Persistence disabled path=%s (%s); running in-memory only", path, exc)
 
     def _persist(self, sql: str, args: tuple) -> None:
         if not self._persist_path:

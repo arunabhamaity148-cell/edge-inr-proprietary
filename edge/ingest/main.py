@@ -54,6 +54,15 @@ async def main() -> None:
 
     parquet_writer = ParquetDailyWriter()
     logger.info("[INGEST] Parquet base dir=%s", parquet_writer.base_dir)
+    try:
+        parquet_writer.base_dir.mkdir(parents=True, exist_ok=True)
+        probe = parquet_writer.base_dir / ".write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        parquet_writer._writes_disabled = True
+        parquet_writer._warn_write_failure(exc)
+        logger.error("[INGEST] Parquet dir is not writable: %s (%s). Ingest continues without parquet.", parquet_writer.base_dir, exc)
     breaker_p1 = MemoryBreaker(memory_max_mb=180, proc_name="P1:ingest.binance")
     breaker_p2 = MemoryBreaker(memory_max_mb=180, proc_name="P2:ingest.coindcx")
 

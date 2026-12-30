@@ -36,7 +36,6 @@ from edge.strategies.confluence import detect_sweep_reclaim
 from edge.strategies.s1_basis import BasisSnapScanner
 from edge.strategies.s2_sweep import SweepFailScanner
 from edge.strategies.s3_coil import CoilReleaseScanner
-from edge.strategies.s4_positioning import PositioningFadeScanner
 from edge.strategies.s5_vwap import S5VWAPScanner
 from edge.strategies.s6_orb import S6ORBScanner
 from edge.tg.bot import format_tracker_alert
@@ -287,82 +286,6 @@ def test_v11_s2_sweep_s3_coil_and_shared_sweep_reclaim() -> None:
         rvol_tod=1.85, dr=0.40, oi_valid=False, atr_1h=3.0,
     )
     assert cand_s3 is not None and cand_s3.dir == "LONG"
-
-
-def test_v11_s4_schmitt_squeeze_and_settlement_windows() -> None:
-    h = np.full(30, 95300.0)
-    lows = np.full(30, 94700.0)
-    o = np.full(30, 95000.0)
-    c = np.full(30, 95050.0)
-    v = np.full(30, 100.0)
-    h[18] = 95500.0
-    o[-1], c[-1], h[-1], lows[-1] = 95400.0, 95250.0, 96050.0, 95100.0
-    reg = RegimeState("CHOP", "VOL_MED", 95000.0, 95000.0, 0.0, 0.5)
-
-    # Funding settlement 4h XAUUSDT vs 8h BTCUSDT (03:45 UTC = 15m before 04:00 XAU settlement)
-    xau_settle_near = int(datetime(2026, 7, 15, 3, 45, tzinfo=UTC).timestamp() * 1000)
-    mid_utc = int(datetime(2026, 7, 15, 5, 0, tzinfo=UTC).timestamp() * 1000)
-
-    h_x, l_x, o_x, c_x = h * 0.03, lows * 0.03, o * 0.03, c * 0.03
-    assert PositioningFadeScanner.evaluate(
-        "XAUUSDT", float(c_x[-1]), 2.5, highs_15m=h_x, lows_15m=l_x, opens_15m=o_x, closes_15m=c_x,
-        volumes_15m=v, regime=reg, absorption_ratio=2.4, dr=-0.1, oi_valid=False, er_16=0.1,
-        ts_ms=xau_settle_near, schmitt_registry={},
-    ) is None
-
-    # BTCUSDT is NOT suppressed at 03:45 UTC (next settlement is 08:00 UTC)
-    schmitt: dict = {}
-    cand1 = PositioningFadeScanner.evaluate(
-        "BTCUSDT", 95250.0, 2.5, highs_15m=h, lows_15m=lows, opens_15m=o, closes_15m=c,
-        volumes_15m=v, regime=reg, absorption_ratio=2.4, dr=-0.1, oi_valid=False, er_16=0.1,
-        ts_ms=xau_settle_near, schmitt_registry=schmitt,
-    )
-    assert cand1 is not None and cand1.dir == "SHORT"
-
-    # Schmitt Trigger Episode Lock: CONSUMED after firing; 1 bar < 1.0 NOT enough; 2 consecutive bars < 1.0 re-arms
-    assert PositioningFadeScanner.evaluate(
-        "BTCUSDT", 95250.0, 2.5, highs_15m=h, lows_15m=lows, opens_15m=o, closes_15m=c,
-        volumes_15m=v, regime=reg, absorption_ratio=2.4, dr=-0.1, oi_valid=False, er_16=0.1,
-        ts_ms=xau_settle_near + 900_000, schmitt_registry=schmitt,
-    ) is None
-
-    # Bar 1 < 1.0
-    PositioningFadeScanner.evaluate(
-        "BTCUSDT", 95250.0, 0.8, highs_15m=h, lows_15m=lows, opens_15m=o, closes_15m=c,
-        volumes_15m=v, regime=reg, absorption_ratio=2.4, dr=-0.1, oi_valid=False, er_16=0.1,
-        ts_ms=mid_utc, schmitt_registry=schmitt,
-    )
-    # Still locked on bar 1
-    assert PositioningFadeScanner.evaluate(
-        "BTCUSDT", 95250.0, 2.5, highs_15m=h, lows_15m=lows, opens_15m=o, closes_15m=c,
-        volumes_15m=v, regime=reg, absorption_ratio=2.4, dr=-0.1, oi_valid=False, er_16=0.1,
-        ts_ms=mid_utc + 900_000, schmitt_registry=schmitt,
-    ) is None
-
-    # Two consecutive bars < 1.0 -> re-armed!
-    PositioningFadeScanner.evaluate(
-        "BTCUSDT", 95250.0, 0.7, highs_15m=h, lows_15m=lows, opens_15m=o, closes_15m=c,
-        volumes_15m=v, regime=reg, absorption_ratio=2.4, dr=-0.1, oi_valid=False, er_16=0.1,
-        ts_ms=mid_utc + 1_800_000, schmitt_registry=schmitt,
-    )
-    PositioningFadeScanner.evaluate(
-        "BTCUSDT", 95250.0, 0.5, highs_15m=h, lows_15m=lows, opens_15m=o, closes_15m=c,
-        volumes_15m=v, regime=reg, absorption_ratio=2.4, dr=-0.1, oi_valid=False, er_16=0.1,
-        ts_ms=mid_utc + 2_700_000, schmitt_registry=schmitt,
-    )
-    cand_rearmed = PositioningFadeScanner.evaluate(
-        "BTCUSDT", 95250.0, 2.5, highs_15m=h, lows_15m=lows, opens_15m=o, closes_15m=c,
-        volumes_15m=v, regime=reg, absorption_ratio=2.4, dr=-0.1, oi_valid=False, er_16=0.1,
-        ts_ms=mid_utc + 3_600_000, schmitt_registry=schmitt,
-    )
-    assert cand_rearmed is not None
-
-    # Squeeze hard veto: dOI_15m > +0.35% and c*dr > +0.18 -> blocked
-    assert PositioningFadeScanner.evaluate(
-        "BTCUSDT", 95250.0, 2.5, highs_15m=h, lows_15m=lows, opens_15m=o, closes_15m=c,
-        volumes_15m=v, regime=reg, absorption_ratio=2.6, dr=0.25, z_cvd_div=2.0,
-        doi_15m=0.0040, oi_valid=True, er_16=0.1, ts_ms=mid_utc + 4_500_000, schmitt_registry={},
-    ) is None
 
 
 def test_v11_s1_ou_basis_s5_vwap_and_s6_asia_london_ny() -> None:

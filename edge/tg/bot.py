@@ -1445,13 +1445,13 @@ class TelegramBridge:
                                     "ORDER BY ts DESC LIMIT 20"
                                 ) as ncur:
                                     for nrow in await ncur.fetchall():
-                                        ttl_min = nrow["ttl_min"] or 20
+                                        ttl_min = nrow["ttl_min"] if nrow["ttl_min"] else 15
                                         if now_ms < (nrow["ts"] + ttl_min * 60 * 1000):
                                             n_asset = str(nrow["asset"] or "GLOBAL").upper().strip()
                                             if n_asset not in active_news_blocks:
                                                 active_news_blocks[n_asset] = f"[HARD_VETO] Macro Blackout Active ({nrow['impact']})."
                 except Exception as e:
-                    logger.debug(f"[TG_BRIDGE] news_events check error: {e}")
+                    logger.warning("[TG_BRIDGE] news_events check error: %s", e)
 
             # 2. Query recent rejection logs from veto_log
             recent_logs: list[dict[str, Any]] = []

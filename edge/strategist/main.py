@@ -2,7 +2,7 @@
 
 Blueprint §1.2, §2, §4.3 & Institutional Upgrade:
 - Subscribes to closed bar streams (v2.bar.>), features (v2.feature.>), funding (v2.funding.>), and mark (v2.mark.>).
-- Evaluates S1 (Basis-Snap), S2 (Sweep-Fail), S3 (Coil-Release), S5, and S6. S4 is disabled.
+- Evaluates S1 (Basis-Snap), S2 (Sweep-Fail), S3 (Coil-Release), S5, and S6.
 - Orthogonalizes Crowding Edges (I1, I2, I4) through a single non-stacking cluster.
 - Connects RiskManager for dynamic sizing (enforcing 2% max equity risk, zero hardcoded notionals).
 - Evaluates net Expected Value (EV_net) via CostModeler against institutional hurdle floor.
@@ -807,6 +807,15 @@ class StrategistService:
             _cdx_ts = self._latest_price_ts.get(f"coindcx:{norm_sym}", 0.0)
             _cdx_stale = (_cdx_ts > 0.0 and (_now_s1 - _cdx_ts) > 30.0) or (not _is_test_s1 and _cdx_ts <= 0.0)
             skip_s1 = (coindcx_mid <= 0.0 or binance_mid <= 0.0 or _in_s1_cd or _cdx_stale)
+            if skip_s1:
+                if coindcx_mid <= 0.0:
+                    self.kill_funnel.record("S1-BASIS", "S1_SKIP_MISSING_COINDCX_MID")
+                elif binance_mid <= 0.0:
+                    self.kill_funnel.record("S1-BASIS", "S1_SKIP_MISSING_BINANCE_MID")
+                elif _in_s1_cd:
+                    self.kill_funnel.record("S1-BASIS", "S1_SKIP_COOLDOWN_5400S")
+                elif _cdx_stale:
+                    self.kill_funnel.record("S1-BASIS", "S1_SKIP_COINDCX_STALE_30S")
             is_inr_quote = coindcx_mid > binance_mid * 5.0
             if is_inr_quote:
                 if not usdt_inr_mid:
@@ -819,6 +828,7 @@ class StrategistService:
                                 f"[STRATEGIST] Skipping S1 for {norm_sym}: Missing USDT/INR live FX rate in price cache"
                             )
                         skip_s1 = True
+                        self.kill_funnel.record("S1-BASIS", "S1_SKIP_MISSING_USDTINR")
                     else:
                         usdt_inr_mid = 90.0
 
@@ -906,8 +916,6 @@ class StrategistService:
                 )
                 if c2:
                     candidates.append(c2)
-
-                # S4 is disabled in code. YAML ab_s4_enabled is ignored and cannot emit a candidate.
 
             # S3: Coil Release on 15m close aligned with 1H/4H context
             if has_valid_4h_regime and len(tail_15m) >= 30:
@@ -1062,10 +1070,14 @@ class StrategistService:
         entry_mid = (raw_cand.entry_lo + raw_cand.entry_hi) / 2.0
         # P1-24: Retrieve real ATR for declared timeframe; refuse to score if unavailable
         feat = self.get_features(norm_sym, timeframe=bar.timeframe, venue=bar.venue)
+        if feat is not None and not bool(getattr(feat, "is_ready", True)):
+            feat = None
         if not feat:
             feat = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
+            if feat is not None and not bool(getattr(feat, "is_ready", True)):
+                feat = None
 
-        if feat and feat.atr_14 > 0:
+        if feat and feat.atr_14 > 0 and bool(getattr(feat, "is_ready", True)):
             atr_val = feat.atr_14
         elif self.config.env == "test" or "pytest" in sys.modules:
             atr_val = bar.close * (0.009 if bar.timeframe == "15m" else 0.015)

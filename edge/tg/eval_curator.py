@@ -189,7 +189,7 @@ class EvalCurator:
         elif "S3" in strat_upper:
             strat_badge = "🎯 S3-COIL"
         elif "S4" in strat_upper:
-            strat_badge = "🎯 S4-POSN"
+            strat_badge = "S4-REMOVED"
         elif "S5" in strat_upper:
             strat_badge = "🎯 S5-VWAP"
         elif "S6" in strat_upper:

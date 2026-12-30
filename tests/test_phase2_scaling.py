@@ -19,7 +19,6 @@ from edge.strategies.confluence import CoreAnchoredConfluence, EWMAStandardizer
 from edge.strategies.s1_basis import BasisSnapScanner
 from edge.strategies.s2_sweep import SweepFailScanner
 from edge.strategies.s3_coil import CoilReleaseScanner
-from edge.strategies.s4_positioning import PositioningFadeScanner
 from edge.strategies.s5_vwap import S5VWAPScanner
 from edge.strategies.s6_orb import S6ORBScanner
 from edge.strategist.main import StrategistService
@@ -177,41 +176,6 @@ def test_s1_to_s4_soft_confluence_and_mtf_15m_triggers() -> None:
     assert cand_s3 is not None
     assert cand_s3.dir == "LONG"
     assert cand_s3.atr_15 > 0.0
-
-    # S4: Positioning Fade (Schmitt ARMED + Sweep_d(-1) + A_t >= 2.20)
-    s4 = PositioningFadeScanner()
-    h_s4 = np.full(30, 0.504, dtype=np.float64)
-    l_s4 = np.full(30, 0.496, dtype=np.float64)
-    o_s4 = np.full(30, 0.500, dtype=np.float64)
-    c_s4 = np.full(30, 0.501, dtype=np.float64)
-    h_s4[12] = 0.506
-    h_s4[-1] = 0.511
-    l_s4[-1] = 0.500
-    o_s4[-1] = 0.502
-    c_s4[-1] = 0.501
-    cand_s4 = s4.evaluate(
-        pair="XRP_USDT",
-        current_px=0.501,
-        funding_z=2.4,
-        delta_oi_4h_pct=-0.02,
-        highs_15m=h_s4,
-        lows_15m=l_s4,
-        opens_15m=o_s4,
-        closes_15m=c_s4,
-        volumes_15m=np.full(30, 100.0),
-        regime=RegimeState("CHOP", "VOL_MED", 0.50, 0.50, 0.0, 0.5),
-        absorption_ratio=2.50,
-        dr=-0.10,
-        z_cvd_div=1.90,
-        doi_15m=-0.0030,
-        doi_45m=-0.0040,
-        oi_valid=True,
-        er_16=0.20,
-        ts_ms=1_752_552_000_000,
-        schmitt_registry={},
-    )
-    assert cand_s4 is not None
-    assert cand_s4.dir == "SHORT"
 
 
 # ---------------------------------------------------------------------------

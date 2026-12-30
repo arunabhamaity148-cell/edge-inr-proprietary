@@ -29,7 +29,16 @@ async def main() -> None:
     try:
         await db.init_db()
     except Exception as e:
-        logger.warning("[NEWS] DB init failed path=%s: %s", db.db_path, e)
+        logger.error("[NEWS] DB init failed path=%s: %s", db.db_path, e)
+    else:
+        try:
+            async with db.connect() as conn:
+                mode_row = await (await conn.execute("PRAGMA journal_mode;")).fetchone()
+                await conn.execute("BEGIN IMMEDIATE;")
+                await conn.execute("ROLLBACK;")
+            logger.info("[NEWS] SQLite ready path=%s journal_mode=%s", db.db_path, mode_row[0] if mode_row else "unknown")
+        except Exception as e:
+            logger.error("[NEWS] SQLite WAL/write check failed path=%s: %s", db.db_path, e)
 
     breaker = MemoryBreaker(memory_max_mb=110, kill_ratio=0.80, proc_name="P6:news")
     last_news_event_ts = time.time()
@@ -60,7 +69,7 @@ async def main() -> None:
             now = time.time()
             if (now - last_persist_warn_ts) >= 60.0:
                 last_persist_warn_ts = now
-                logger.warning(
+                logger.error(
                     "[NEWS] News persistence failed path=%s event=%s: %s",
                     db.db_path,
                     event.id,
