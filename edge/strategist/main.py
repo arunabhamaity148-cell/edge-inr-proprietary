@@ -709,15 +709,33 @@ class StrategistService:
 
     def _get_mfe_tracker(self) -> MfeMaeTracker | None:
         t = getattr(self, "_mfe_tracker", None)
-        if t is None:
-            try:
-                _dbp = getattr(getattr(self, "config", None), "db", None)
-                _path = getattr(_dbp, "path", None) or "/var/lib/edge/edge.db"
-                t = MfeMaeTracker(str(_path))
-            except Exception as exc:
-                logger.error(f"[MFE_MAE] Init failed: {exc}", exc_info=True)
-                t = None
-            self._mfe_tracker = t
+        if t is not None:
+            return t
+        now = time.time()
+        retry_after = float(getattr(self, "_mfe_retry_after", 0.0) or 0.0)
+        if now < retry_after:
+            return None
+        _dbp = getattr(getattr(self, "config", None), "db", None)
+        _path = getattr(_dbp, "path", None) or "/var/lib/edge/edge.db"
+        try:
+            t = MfeMaeTracker(str(_path))
+        except Exception as exc:
+            self._mfe_tracker = None
+            self._mfe_retry_after = now + 300.0
+            last_warn = float(getattr(self, "_mfe_warn_ts", 0.0) or 0.0)
+            if now - last_warn >= 300.0:
+                self._mfe_warn_ts = now
+                import getpass
+
+                logger.warning(
+                    "[MFE_MAE] Init failed path=%s user=%s: %s. Retrying at most every 5 minutes.",
+                    _path,
+                    getpass.getuser(),
+                    exc,
+                )
+            return None
+        self._mfe_tracker = t
+        self._mfe_retry_after = 0.0
         return t
 
     async def on_bar_msg(self, raw_bytes: bytes) -> None:

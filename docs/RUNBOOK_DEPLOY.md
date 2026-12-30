@@ -24,9 +24,19 @@ Owner-এর live host থেকে এই টেবিল:
 |---|---|---|---|
 | `amd-micro-1` | `edge-nats` | `edge` | `/var/lib/edge/jetstream` |
 | `amd-micro-1` | `edge-ingest`, `edge-features`, `edge-strategist` | `trader` | `/opt/edge/data`, `/var/lib/edge/parquet` |
+| `amd-micro-1` | `edge-strategist` | `trader` | `/var/lib/edge/edge.db`, `edge.db-wal`, `edge.db-shm` |
 | `amd-micro-2` | `edge-news`, `edge-veto`, `edge-tracker`, `edge-tg`, `edge-watchdog` | `ubuntu` | `/var/lib/edge` |
 
 Repo-র `deploy/*.service`-এ VPS-B unit এখনও `User=trader` লেখা। Live host-এ `ubuntu` দেখা গেছে। `systemctl show -p User` যা বলে, সেটাই সত্যি।
+
+amd-micro-1-এ `edge-strategist` `trader` user-এ চলে আর `/var/lib/edge/edge.db` লেখে। SQLite WAL হলে directory-তেও write লাগে, কারণ `-wal` আর `-shm` ওই directory-তেই তৈরি হয়। Owner-এর কাজ করা fix:
+
+- `/var/lib/edge` → `ubuntu:trader`, mode `775`
+- `edge.db` → `trader`
+- `/var/lib/edge/jetstream` → `edge:edge`
+- `/var/lib/edge/parquet` → `trader:trader`
+
+amd-micro-1-এ `chown -R` দিয়ে পুরো `/var/lib/edge` বদলাস না। JetStream `edge` user-এর থাকতে হবে।
 
 ## JetStream store safeguard
 
@@ -76,25 +86,33 @@ journalctl -u edge-veto -n 80 --no-pager | grep -E "10012|10104|creating store|c
 
 `error creating store for consumer` আর না থাকলে, আর `Falling back to core subscribe` না উঠলে, store ঠিক আছে।
 
-## PR #12 মার্জের পর
+## PR #13 মার্জের পর
 
-এই PR-এ S7–S10 যোগ হয়েছে, কিন্তু চারটে flag default `false`। Flag বন্ধ থাকলে live candidate, gate, আর card বদলায় না।
+এই PR `/positions`-এর live R আর size দেখায়, আর MFE init fail হলে log spam থামায়। Gate বা `edges_2027` flag বদলায়নি।
 
 দুই নোডেই:
 
 ```bash
-cd /opt/edge && sudo git tag -f pre-pr12 && sudo git pull --ff-only origin main
+cd /opt/edge && sudo git tag -f pre-pr13 && sudo git pull --ff-only origin main
 ```
-
-amd-micro-1-এ `edge-ingest`, `edge-features`, `edge-strategist` restart শুধু তখনই কর, যদি সেই service যে file চালায় সেটা বদলে থাকে। Flag বন্ধ রাখলে নতুন poller চালু হয় না।
 
 ### amd-micro-1
 
-Pull-ই যথেষ্ট। কোনো service file বদলায়নি। দরকার হলে পরে `systemctl status` দেখ।
+`edge-strategist` বদলেছে। Pull-এর পর:
+
+```bash
+sudo systemctl restart edge-strategist
+```
 
 ### amd-micro-2
 
-একই pull। Runtime file বদলায়নি বলে restart লাগবে না। Menu বা card পুরনো দেখালে তখনই `edge-tg` restart কর।
+একই pull। `edge-tg` বদলেছে, তাই:
+
+```bash
+sudo systemctl restart edge-tg
+```
+
+`edge-tracker` এই PR-এ বদলায়নি।
 
 তারপর Telegram-এ `/status`, `/positions`, `/pnl` দেখ।
 
@@ -102,7 +120,7 @@ Pull-ই যথেষ্ট। কোনো service file বদলায়নি�
 
 ```bash
 cd /opt/edge
-sudo git checkout pre-pr12
+sudo git checkout pre-pr13
 ```
 
 এই PR runtime বদলায়নি। Rollback-এর পরও service restart শুধু তখনই কর, যদি কোনো চালু file আগের commit-এ ফিরে যায়।
@@ -134,4 +152,4 @@ VPS-B SQLite লিখতে না পারলে আগে `systemctl show -p
 3. `git pull` কর।
 4. Runtime file না বদলালে restart করিস না।
 5. Telegram-এ `/status` দেখ।
-6. কিছু ভাঙলে `pre-pr12` tag-এ ফিরে যা।
+6. কিছু ভাঙলে `pre-pr13` tag-এ ফিরে যা।
