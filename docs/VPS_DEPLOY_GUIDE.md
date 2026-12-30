@@ -47,6 +47,7 @@ Do not copy `.env` or the SQLite database.
 
 - Live units run as `ubuntu` through a drop-in `override.conf`. Repo units still say `User=trader`.
 - After any user change, run `sudo chown -R ubuntu:ubuntu /var/lib/edge` before restarting `edge-veto` or `edge-watchdog`.
+- One-time data ownership: `sudo mkdir -p /var/lib/edge/parquet && sudo chown -R ubuntu:ubuntu /var/lib/edge /opt/edge/data`. Do not copy unit files; keep the `ubuntu` drop-in.
 - If `/opt/edge` has root-owned files, run git as `sudo git -C /opt/edge ...`.
 - Config table schema is `(k, v, updated_at)`.
 - Do not clear a pause with SQL alone. Send `/resume` so the retained JetStream killswitch message is a `RESUME`.

@@ -8,6 +8,7 @@ Blueprint §1.3, §1.4, §5.3:
 
 import json
 import logging
+import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -36,12 +37,32 @@ if not HAVE_PYARROW:
     except ImportError:
         HAVE_POLARS = False
 
+DEFAULT_PARQUET_DIR = Path("/var/lib/edge/parquet")
+_WARN_INTERVAL_S = 60.0
+
+
+def resolve_parquet_base_dir(explicit: str | Path | None = None) -> Path:
+    """Resolve an absolute parquet root. Never depends on the process CWD."""
+    if explicit is not None and str(explicit).strip():
+        return Path(explicit).expanduser().resolve()
+    env = os.getenv("EDGE_PARQUET_DIR", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return DEFAULT_PARQUET_DIR
+
 
 class ParquetDailyWriter:
     """Buffers bars/ticks in memory and writes daily float32 parquet shards."""
 
-    def __init__(self, base_dir: str | Path = "data/parquet", batch_size: int = 1000, max_buffer_rows: int = 5000):
-        self.base_dir = Path(base_dir)
+    def __init__(
+        self,
+        base_dir: str | Path | None = None,
+        batch_size: int = 1000,
+        max_buffer_rows: int = 5000,
+    ):
+        self.base_dir = resolve_parquet_base_dir(base_dir)
+        self._last_warn_ts = 0.0
+        self._writes_disabled = False
         self.batch_size = batch_size
         self.max_buffer_rows = max(1, int(max_buffer_rows))
         self._buffers: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
@@ -58,6 +79,16 @@ class ParquetDailyWriter:
         dest_dir = self.base_dir / venue.lower() / symbol.upper() / tf / yyyy
         dest_dir.mkdir(parents=True, exist_ok=True)
         return dest_dir / f"{mmdd}.parquet"
+
+    def _warn_write_failure(self, exc: BaseException) -> None:
+        now = time.time()
+        if (now - self._last_warn_ts) >= _WARN_INTERVAL_S:
+            self._last_warn_ts = now
+            logger.warning(
+                "[PARQUET] Write failed under %s (%s). Ingest continues; parquet persistence is paused until the directory is writable.",
+                self.base_dir,
+                exc,
+            )
 
     def write_bar(
         self,
@@ -146,48 +177,21 @@ class ParquetDailyWriter:
 
             venue, symbol, tf, day_key = k
             dt = datetime.strptime(day_key, "%Y%m%d").replace(tzinfo=UTC)
-            shard_path = self._get_shard_path(venue, symbol, dt, timeframe=tf)
+            if self._writes_disabled:
+                continue
+            try:
+                shard_path = self._get_shard_path(venue, symbol, dt, timeframe=tf)
+            except OSError as exc:
+                self._writes_disabled = True
+                self._warn_write_failure(exc)
+                continue
 
-            if HAVE_PYARROW:
-                schema = pa.schema([
-                    ("ts", pa.int64()),
-                    ("timeframe", pa.string()),
-                    ("open", pa.float32()),
-                    ("high", pa.float32()),
-                    ("low", pa.float32()),
-                    ("close", pa.float32()),
-                    ("volume", pa.float32()),
-                    ("stale", pa.bool_()),
-                ])
-                table = pa.Table.from_pylist(rows, schema=schema)
-                # Write lightweight chunk file and close immediately so zstd buffers are not pinned in RAM
-                target_path = self._next_chunk_path(shard_path)
-                writer = pq.ParquetWriter(target_path, schema=schema, compression="zstd")
-                try:
-                    writer.write_table(table)
-                finally:
-                    writer.close()
-            elif HAVE_POLARS:
-                polars_mod = pl
-                if polars_mod is None:
-                    import polars as polars_mod
-                df = polars_mod.DataFrame(rows).with_columns([
-                    polars_mod.col("ts").cast(polars_mod.Int64),
-                    polars_mod.col("timeframe").cast(polars_mod.Utf8),
-                    polars_mod.col("open").cast(polars_mod.Float32),
-                    polars_mod.col("high").cast(polars_mod.Float32),
-                    polars_mod.col("low").cast(polars_mod.Float32),
-                    polars_mod.col("close").cast(polars_mod.Float32),
-                    polars_mod.col("volume").cast(polars_mod.Float32),
-                    polars_mod.col("stale").cast(polars_mod.Boolean),
-                ])
-                df.write_parquet(self._next_chunk_path(shard_path), compression="zstd")
-            else:
-                # Standalone fallback if neither is loaded: append JSONL representation
-                alt_path = shard_path.with_suffix(".jsonl")
-                with open(alt_path, "a", encoding="utf-8") as f:
-                    for r in rows:
-                        f.write(json.dumps(r, default=float) + "\n")
+            try:
+                self._write_rows(shard_path, rows)
+            except OSError as exc:
+                self._writes_disabled = True
+                self._warn_write_failure(exc)
+                continue
 
             today_key = datetime.now(UTC).strftime("%Y%m%d")
             if day_key != today_key:
@@ -195,6 +199,48 @@ class ParquetDailyWriter:
             else:
                 self._buffers[k] = []
             logger.debug(f"[PARQUET] Flushed {len(rows)} records to {shard_path}")
+
+    def _write_rows(self, shard_path: Path, rows: list[dict[str, Any]]) -> None:
+        """Write one buffered partition. Raises OSError to the fail-soft flush path."""
+        if HAVE_PYARROW:
+            schema = pa.schema([
+                ("ts", pa.int64()),
+                ("timeframe", pa.string()),
+                ("open", pa.float32()),
+                ("high", pa.float32()),
+                ("low", pa.float32()),
+                ("close", pa.float32()),
+                ("volume", pa.float32()),
+                ("stale", pa.bool_()),
+            ])
+            table = pa.Table.from_pylist(rows, schema=schema)
+            target_path = self._next_chunk_path(shard_path)
+            writer = pq.ParquetWriter(target_path, schema=schema, compression="zstd")
+            try:
+                writer.write_table(table)
+            finally:
+                writer.close()
+            return
+        if HAVE_POLARS:
+            polars_mod = pl
+            if polars_mod is None:
+                import polars as polars_mod
+            df = polars_mod.DataFrame(rows).with_columns([
+                polars_mod.col("ts").cast(polars_mod.Int64),
+                polars_mod.col("timeframe").cast(polars_mod.Utf8),
+                polars_mod.col("open").cast(polars_mod.Float32),
+                polars_mod.col("high").cast(polars_mod.Float32),
+                polars_mod.col("low").cast(polars_mod.Float32),
+                polars_mod.col("close").cast(polars_mod.Float32),
+                polars_mod.col("volume").cast(polars_mod.Float32),
+                polars_mod.col("stale").cast(polars_mod.Boolean),
+            ])
+            df.write_parquet(self._next_chunk_path(shard_path), compression="zstd")
+            return
+        alt_path = shard_path.with_suffix(".jsonl")
+        with open(alt_path, "a", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, default=float) + "\n")
 
     def flush_all(self) -> None:
         """Flush all pending partitions."""

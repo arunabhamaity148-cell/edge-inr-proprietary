@@ -209,6 +209,7 @@ class BudgetController:
         "_min_q",
         "_pair_dir_lock_until",
         "_pair_lock_s",
+        "_last_persist_warn_ts",
         "_persist_path",
         "_signals",
         "_sl_cooldown_mult",
@@ -245,6 +246,7 @@ class BudgetController:
         self._consec_sl_by_pair_dir: dict[tuple[str, str], int] = {}
         self._pair_dir_lock_until: dict[tuple[str, str], float] = {}
         self._persist_path: str | None = None
+        self._last_persist_warn_ts: float = 0.0
 
     # ---- Optional SQLite persistence (survives veto restarts) ----
     def enable_persistence(self, path: str) -> None:
@@ -278,7 +280,11 @@ class BudgetController:
             with sqlite_connection(self._persist_path, timeout=2.0) as c:
                 c.execute(sql, args)
         except Exception as exc:
-            logger.warning(f"[BUDGET] persist failed: {exc}")
+            now = time.time()
+            last = getattr(self, "_last_persist_warn_ts", 0.0)
+            if (now - last) >= 60.0:
+                self._last_persist_warn_ts = now
+                logger.warning("[BUDGET] persist failed path=%s: %s", self._persist_path, exc)
 
     @property
     def has_history(self) -> bool:

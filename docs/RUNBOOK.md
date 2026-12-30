@@ -107,6 +107,7 @@ journalctl -u edge-tg -u edge-veto -u edge-watchdog -n 80 --no-pager | grep -E "
 ## Host gotchas
 
 - After switching a unit from `trader` to `ubuntu` with a drop-in `override.conf`, run `sudo chown -R ubuntu:ubuntu /var/lib/edge` before restarting `edge-veto` or `edge-watchdog`. Otherwise SQLite returns `attempt to write a readonly database`.
+- One-time parquet/data ownership: `sudo mkdir -p /var/lib/edge/parquet && sudo chown -R ubuntu:ubuntu /var/lib/edge /opt/edge/data`. Ingest writes parquet under `/var/lib/edge/parquet` (override with `EDGE_PARQUET_DIR`). Root-owned `/opt/edge/data` leftovers from earlier root runs cause `PermissionError`.
 - If `/opt/edge` contains root-owned files, `git pull` as `ubuntu` fails. Use `sudo git` in `/opt/edge`.
 - Switch `User=` with a systemd drop-in. Do not copy `deploy/*.service` over a live `ubuntu` host.
 

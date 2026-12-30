@@ -25,16 +25,18 @@ async def main() -> None:
     await bus.connect()
 
     db = Database(cfg.db.path)
+    logger.info("[NEWS] SQLite persistence path=%s", db.db_path)
     try:
         await db.init_db()
     except Exception as e:
-        logger.debug(f"[NEWS] DB init note: {e}")
+        logger.warning("[NEWS] DB init failed path=%s: %s", db.db_path, e)
 
     breaker = MemoryBreaker(memory_max_mb=110, kill_ratio=0.80, proc_name="P6:news")
     last_news_event_ts = time.time()
+    last_persist_warn_ts = 0.0
 
     async def on_news_event(event: NewsEvent) -> None:
-        nonlocal last_news_event_ts
+        nonlocal last_news_event_ts, last_persist_warn_ts
         last_news_event_ts = time.time()
         # Persist news event into SQLite news_events table (P1-42 / R21)
         try:
@@ -48,11 +50,22 @@ async def main() -> None:
                 impact=event.impact,
                 action=getattr(event, "action", "HOLD"),
                 ttl_s=event.ttl_min * 60,
+                ttl_min=event.ttl_min,
+                vel_10m=event.vel_10m,
                 asset=event.asset,
                 summary=getattr(event, "title", ""),
+                raw=getattr(event, "raw", "") or getattr(event, "title", ""),
             )
         except Exception as err:
-            logger.debug(f"[NEWS] News persistence error: {err}")
+            now = time.time()
+            if (now - last_persist_warn_ts) >= 60.0:
+                last_persist_warn_ts = now
+                logger.warning(
+                    "[NEWS] News persistence failed path=%s event=%s: %s",
+                    db.db_path,
+                    event.id,
+                    err,
+                )
 
         try:
             logger.info(f"[NEWS] Event: {event.asset} impact={event.impact} pol={event.pol:.2f} src={event.src}")

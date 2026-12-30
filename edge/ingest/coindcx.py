@@ -41,6 +41,23 @@ def _parse_retry_after(header_val: Any, default: float = 15.0) -> float:
     return default
 
 
+def _futures_resolution(interval: str) -> str:
+    """Map EDGE intervals onto CoinDCX futures candlestick resolutions."""
+    mapping = {"1m": "1", "5m": "5", "1h": "60", "1d": "1D"}
+    return mapping.get(interval, "1")
+
+
+def _normalize_candle_payload(payload: Any) -> list[dict[str, Any]]:
+    """Accept both spot candle lists and futures `{s, data}` candlestick payloads."""
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, list):
+            return [row for row in data if isinstance(row, dict)]
+    return []
+
+
 def _parse_interval_ms(interval: str) -> int:
     """Parse interval string into milliseconds."""
     val = int("".join(c for c in interval if c.isdigit()) or "1")
@@ -265,10 +282,20 @@ class CoinDCXFeed:
             return
 
         session = await self._get_session()
-        base_url = self.FUTURES_REST_URL if pair.startswith("B-") else self.REST_URL
-        url = f"{base_url}/market_data/candles"
-        # Context7: CoinDCX Futures endpoint accepts pair='B-BTC_USDT'
-        params = {"pair": pair, "interval": interval, "limit": 5}
+        if pair.upper().startswith("B-"):
+            # Official futures candlesticks. Legacy /market_data/candles returns 422 for B-XAU_USDT.
+            now_s = int(time.time())
+            url = f"{self.FUTURES_REST_URL}/market_data/candlesticks"
+            params = {
+                "pair": pair.upper(),
+                "from": now_s - 15 * 60,
+                "to": now_s,
+                "resolution": _futures_resolution(interval),
+                "pcode": "f",
+            }
+        else:
+            url = f"{self.REST_URL}/market_data/candles"
+            params = {"pair": pair, "interval": interval, "limit": 5}
         async with session.get(url, params=params) as resp:
             if resp.status == 429:
                 retry_after = _parse_retry_after(resp.headers.get("Retry-After"), 15.0)
@@ -279,8 +306,8 @@ class CoinDCXFeed:
 
             if resp.status == 200:
                 self._rest_error_attempts = 0
-                candles = await resp.json()
-                if isinstance(candles, list):
+                candles = _normalize_candle_payload(await resp.json())
+                if candles:
                     now_ms = int(time.time() * 1000)
                     interval_ms = _parse_interval_ms(interval)
                     pair_norm = pair.upper()
@@ -392,9 +419,13 @@ class CoinDCXFeed:
         if time.time() < self._rate_limited_until:
             return
         session = await self._get_session()
-        base_url = self.FUTURES_REST_URL if pair.startswith("B-") else self.REST_URL
-        url = f"{base_url}/market_data/orderbook"
-        params = {"pair": pair}
+        if pair.upper().startswith("B-"):
+            # Official futures orderbook. Legacy /market_data/orderbook returns 422 for B-XAU_USDT.
+            url = f"{self.FUTURES_REST_URL}/market_data/v3/orderbook/{pair.upper()}-futures/50"
+            params = None
+        else:
+            url = f"{self.REST_URL}/market_data/orderbook"
+            params = {"pair": pair}
         try:
             async with session.get(url, params=params) as resp:
                 if resp.status == 429:
