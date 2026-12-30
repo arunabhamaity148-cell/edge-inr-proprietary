@@ -6,7 +6,7 @@ R33–R45, P0-12, P0-16, P0-17, P1-18…P1-22, P1-25, P2-05…P2-17, P2-26, P2-2
 - R35: Dimensionless Cascade Intensity with real ΔOI notional and ADV.
 - R36-R38: Quantitative honesty (zero fabricated constants in I7, I9, I11; fail-closed edge scoring).
 - R39: Liquidation distance with 0.5% maintenance margin.
-- R41: S1 warm-up guard, S2/S3 symmetric SHORT branches, S3 BB compression, S4 low-sweep reclaim.
+- R41: S1 warm-up guard, S3 symmetric SHORT branches, S3 BB compression.
 - R43: Pure NumPy PAVA isotonic regression calibration, ECE, Brier score, log-loss.
 - R42/R44/P2-33: Event-driven bar-replay backtester (conservative SL-before-TP, risk-fraction sizing,
   partial exits, funding accrual, Indian VDA tax & TDS receivable, Deflated Sharpe Ratio).
@@ -37,7 +37,6 @@ from edge.scoring.calibration import (
     isotonic_regression_pava,
 )
 from edge.strategies.s1_basis import BasisSnapScanner
-from edge.strategies.s2_sweep import SweepFailScanner
 from edge.strategies.s3_coil import CoilReleaseScanner
 from edge.veto.gates import GateContext, VetoEngine
 
@@ -174,52 +173,6 @@ def test_dimensionless_cascade_intensity():
 # =====================================================================
 # 4. R41 / P1-18…P1-22: Strategy Completion & Symmetry
 # =====================================================================
-
-def test_s2_sweep_bearish_branch():
-    """Verify S2 Sweep-Fail generates symmetric SHORT candidate under v1.1 Sweep_d + absorption + ADX < 34."""
-    # 35 candles: ATR15 ~ 600
-    highs = np.full(35, 95300.0)
-    lows = np.full(35, 94700.0)
-    opens = np.full(35, 95000.0)
-    closes = np.full(35, 95050.0)
-    volumes = np.full(35, 100.0)
-
-    # Prior H20 = 95500
-    highs[18] = 95500.0
-
-    # Candle [-1]: Sweep_d(-1) on bar t: high 96050 (overshoot +0.92*ATR15), close 95250 (< H20 - 0.05*ATR15),
-    # upper_wick / range = 650/950 = 0.68 >= 0.45, body_ratio = 150/950 = 0.16 <= 0.45
-    opens[-1] = 95400.0
-    closes[-1] = 95250.0
-    highs[-1] = 96050.0
-    lows[-1] = 95100.0
-    volumes[-1] = 300.0
-
-    regime = RegimeState("TREND_DOWN", "VOL_MED", 94500.0, 94500.0, -0.01, 0.5)
-
-    cand = SweepFailScanner.evaluate(
-        pair="B-BTC_USDT",
-        highs_15m=highs,
-        lows_15m=lows,
-        opens_15m=opens,
-        closes_15m=closes,
-        volumes_15m=volumes,
-        regime=regime,
-        funding_z=0.0,
-        absorption_ratio=2.40,
-        dr=-0.40,
-        z_cvd_div=1.80,
-        doi_15m=-0.0030,
-        oi_valid=True,
-        adx_1h=24.0,
-    )
-
-    assert cand is not None
-    assert cand.strat == "S2-SWEEP"
-    assert cand.dir == "SHORT"
-    assert cand.sl > cand.entry_hi
-    assert cand.tp[0] < cand.entry_lo
-
 
 def test_s3_coil_breakdown_and_compression_filter():
     """Verify S3 Coil-Release has symmetric SHORT breakdown and enforces BBW/KCW compression."""

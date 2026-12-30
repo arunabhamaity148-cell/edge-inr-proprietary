@@ -1,8 +1,12 @@
 # Strategies and edges
 
-Live scanner পাঁচটা: S1, S2, S3, S5, S6। S7, S8, S9, S10 কোডে আছে, কিন্তু চারটে flag-ই default `false`। Flag বন্ধ থাকলে পুরনো candidate, gate, আর card একই থাকে। S4 আর নেই। `edge/strategies/s4_positioning.py` মুছে দেওয়া হয়েছে। YAML থেকে `ab_s4_enabled` আর `ab_s4_symmetric_funding_z`ও সরানো হয়েছে। পুরনো JetStream payload এলে Telegram আর tracker এখনও S4 ফেলে দেয়, যাতে পুরনো message card না বানায়।
+Live scanner চারটে: S1, S3, S5, S6। S7 experiment হিসেবে চালু। S8, S9, S10 flag `false`। S2 আর S4 আর নেই। `edge/strategies/s2_sweep.py` আর `edge/strategies/s4_positioning.py` মুছে দেওয়া হয়েছে। YAML থেকে S2 sniper key আর `ab_s4_enabled`, `ab_s4_symmetric_funding_z` সরানো হয়েছে। পুরনো live `edge.yaml`-এ S2 key থাকলে config সেগুলো ignore করে WARNING লেখে, service crash-loop করে না।
 
-S4 সরানোর কারণ: positioning scanner live path-এ আর চালানো হয় না, আর পুরনো unused parameter রেখে লাভ ছিল না। Soft degrader নাম `S4` এখনও `gates.py`-তে আছে। সেটা calibration drift, scanner S4 না।
+S2 সরানোর কারণ: ২০২২–২০২৬-এর honest backtest, ১০টা Binance pair, ৫৯৮৪টা trade। গড় `−0.218R`। খরচের আগে `−0.060R`। 95% CI `[−0.245, −0.191]`। প্রতি বছর আর প্রতি pair-এ negative। দিনে ৩টা signal-এর budget-এ অন্য strategy-কে চাপা দিচ্ছিল। তাই owner পুরোপুরি সরাতে বলেছে।
+
+পুরনো DB row, যেমন `#S2-SHORT-BCHUSDT-...`, মুছিস না। `edge-tracker` সেগুলো close পর্যন্ত track করে। `/positions` আর `/pnl` সেগুলো দেখায়, history-তেও গোনে। নতুন S2 candidate আর আসে না।
+
+S4 সরানোর কারণ: positioning scanner live path-এ আর চালানো হয় না, আর পুরনো unused parameter রেখে লাভ ছিল না। Soft degrader নাম `S4` এখনও `gates.py`-তে আছে। সেটা calibration drift, scanner S4 না। Soft degrader নাম `S2`ও আছে। সেটা fragility, scanner S2 না।
 
 Hawkes, MLOFI, volume-profile এই repo-তে নেই। ওগুলোকে live edge বলে ধরিস না।
 
@@ -25,21 +29,6 @@ Skip `kill_funnel`-এ ওঠে:
 - `S1_SKIP_COOLDOWN_5400S`
 - `S1_SKIP_COINDCX_STALE_30S`
 - `S1_SKIP_MISSING_USDTINR`
-
-## S2 Sweep Fail
-
-15m sweep + reclaim। 1H `ADX_1h < 34`। ADX না পেলে বা সংখ্যা না হলে fail-closed, candidate হয় না।
-
-Sniper চালু থাকলে YAML থেকে:
-
-- `clv_min: 0.60`
-- `wick_ratio_min: 0.45`
-- `s2_rvol_tod_min: 1.35`
-- `s2_a_t_sniper_min: 0.35`
-- `s2_sweep_min_atr: 0.15`
-- `s2_sweep_max_atr: 0.90`
-
-Penetration ওই ATR সীমার মধ্যে হতে হবে, আর close আবার range-এর ভিতরে ফিরতে হবে।
 
 ## S3 Coil Release
 

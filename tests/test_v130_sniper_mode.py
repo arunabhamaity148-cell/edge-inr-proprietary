@@ -8,7 +8,6 @@ import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
-import numpy as np
 import pytest
 
 from edge.bus.schemas import Bar, Candidate, SubScores, VetoDecision
@@ -24,7 +23,6 @@ from edge.features.sniper_edges import (
 )
 from edge.scoring.calibration import CompositeScorer
 from edge.strategies.confluence import MultiStrategyConfluenceTracker
-from edge.strategies.s2_sweep import SweepFailScanner
 from edge.strategies.s3_coil import CoilReleaseScanner
 from edge.strategies.s5_vwap import S5VWAPScanner
 from edge.strategies.s6_orb import S6ORBScanner
@@ -275,62 +273,6 @@ def test_v13_s5_vwap_closed_bar_wick_clv_htf_shield_and_single_tp() -> None:
     assert cand.tp_pct == [1.0, 0.0, 0.0]
     sl_d = abs(cand.sl - 101.2)
     assert (101.2 - cand.tp[0]) == pytest.approx(1.2 * sl_d, rel=1e-4)
-
-
-def test_v13_s2_sweep_closed_bar_absorption_penetration_and_single_tp() -> None:
-    cfg = load_config("config/edge.yaml")
-    n = 25
-    opens = np.full(n, 100.0)
-    highs = np.full(n, 100.5)
-    lows = np.full(n, 99.5)
-    closes = np.full(n, 100.0)
-    vols = np.full(n, 100.0)
-    # Last bar: sweeps above H20=100.5 by 0.55*ATR (~0.55), upper wick >= 65%, closes back inside at 100.1
-    opens[-1] = 100.30
-    highs[-1] = 101.05
-    lows[-1] = 100.00
-    closes[-1] = 100.10
-    vols[-1] = 220.0
-
-    # Unclosed bar blocked
-    assert (
-        SweepFailScanner.evaluate(
-            pair="SOLUSDT",
-            highs_15m=highs,
-            lows_15m=lows,
-            opens_15m=opens,
-            closes_15m=closes,
-            volumes_15m=vols,
-            adx_1h=20.0,
-            absorption_ratio=1.5,
-            dr=-0.25,
-            rvol_tod=2.0,
-            is_closed=False,
-            risk_cfg=cfg.risk,
-            sniper_cfg=cfg.sniper_v13,
-        )
-        is None
-    )
-
-    cand = SweepFailScanner.evaluate(
-        pair="SOLUSDT",
-        highs_15m=highs,
-        lows_15m=lows,
-        opens_15m=opens,
-        closes_15m=closes,
-        volumes_15m=vols,
-        adx_1h=20.0,
-        absorption_ratio=1.5,
-        dr=-0.25,
-        rvol_tod=2.0,
-        is_closed=True,
-        risk_cfg=cfg.risk,
-        sniper_cfg=cfg.sniper_v13,
-    )
-    assert cand is not None and cand.dir == "SHORT"
-    assert cand.tp_pct == [1.0, 0.0, 0.0]
-    sl_d = abs(cand.sl - closes[-1])
-    assert (closes[-1] - cand.tp[0]) == pytest.approx(1.2 * sl_d, rel=1e-4)
 
 
 def test_v13_s3_coil_and_s6_orb_ker_chop_and_body_outside_orb() -> None:

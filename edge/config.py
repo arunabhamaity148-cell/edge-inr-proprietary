@@ -4,6 +4,7 @@ Strict dataclasses + YAML configuration with fail-closed validation.
 Zero heavy libraries (no pydantic), <400 LOC. Blueprint §0 A3, §1.3.
 """
 
+import logging
 import os
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -13,6 +14,15 @@ from typing import Any, TypeVar, Union, get_args, get_origin
 import yaml
 
 T = TypeVar("T")
+logger = logging.getLogger("edge.config")
+
+# Removed with S2-SWEEP. A stale production edge.yaml may still contain them.
+_REMOVED_S2_SNIPER_KEYS = (
+    "s2_a_t_sniper_min",
+    "s2_rvol_tod_min",
+    "s2_sweep_min_atr",
+    "s2_sweep_max_atr",
+)
 
 
 class ConfigError(Exception):
@@ -237,10 +247,6 @@ class SniperV13Config:
     s5_dr_min: float = 0.22
     s5_htf_ker_1h_block: float = 0.35
     s5_htf_adx_1h_block: float = 25.0
-    s2_a_t_sniper_min: float = 0.50
-    s2_rvol_tod_min: float = 1.75
-    s2_sweep_min_atr: float = 0.15
-    s2_sweep_max_atr: float = 0.90
     s3_ker_10_15m_min: float = 0.36
     s6_ker_10_15m_min: float = 0.38
     s6_body_outside_orb_min: float = 0.65
@@ -629,6 +635,22 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _drop_removed_s2_keys(data: dict[str, Any]) -> None:
+    """Ignore leftover S2 sniper keys so a stale production YAML cannot crash-loop."""
+    sniper = data.get("sniper_v13")
+    if not isinstance(sniper, dict):
+        return
+    dropped = [key for key in _REMOVED_S2_SNIPER_KEYS if key in sniper]
+    if not dropped:
+        return
+    for key in dropped:
+        sniper.pop(key, None)
+    logger.warning(
+        "Ignoring removed S2 config keys in sniper_v13: %s. S2-SWEEP is purged; these keys are unused.",
+        ", ".join(dropped),
+    )
+
+
 def load_config(path: str | Path | None = None) -> EdgeConfig:
     """Load, parse, override, and fail-closed validate EDGE configuration from YAML.
 
@@ -665,6 +687,7 @@ def load_config(path: str | Path | None = None) -> EdgeConfig:
         raise ConfigParseError(f"YAML configuration at {target_path} must be a mapping, got {type(data).__name__}")
 
     data_with_overrides = _apply_env_overrides(data)
+    _drop_removed_s2_keys(data_with_overrides)
     config = _populate_dataclass(EdgeConfig, data_with_overrides)
     validate_config(config)
     return config

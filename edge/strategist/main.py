@@ -2,7 +2,7 @@
 
 Blueprint §1.2, §2, §4.3 & Institutional Upgrade:
 - Subscribes to closed bar streams (v2.bar.>), features (v2.feature.>), funding (v2.funding.>), and mark (v2.mark.>).
-- Evaluates S1 (Basis-Snap), S2 (Sweep-Fail), S3 (Coil-Release), S5, and S6.
+- Evaluates S1 (Basis-Snap), S3 (Coil-Release), S5, S6, and experimental S7.
 - Orthogonalizes Crowding Edges (I1, I2, I4) through a single non-stacking cluster.
 - Connects RiskManager for dynamic sizing (enforcing 2% max equity risk, zero hardcoded notionals).
 - Evaluates net Expected Value (EV_net) via CostModeler against institutional hurdle floor.
@@ -98,11 +98,10 @@ from edge.strategies import (
     MacroSessionScanner,
     S5VWAPScanner,
     S6ORBScanner,
-    SweepFailScanner,
 )
 from edge.strategies.s9_inr_flow import InrFlowSnapshot, capitulation_tag, long_hurdle_multiplier, shield_alert
 from edge.strategies.s10_macro_session import session_blocks_breakout
-from edge.strategies.confluence import EWMAStandardizer, compute_adx_pure
+from edge.strategies.confluence import compute_adx_pure
 
 logger = setup_logger("edge.strategist")
 _S1_COOLDOWN_TS: dict[tuple[int, str], float] = {}
@@ -705,7 +704,7 @@ class StrategistService:
                 self._warmup_intraday_scanners(bar, norm)
             return
 
-        # Evaluate strategies on 1m (S1 OU basis), 15m (S2-S6), or 1h bar closures
+        # Evaluate strategies on 1m (S1 OU basis), 15m (S3-S6), or 1h bar closures
         if bar.timeframe in ("1m", "15m", "1h"):
             await self._evaluate_scanners(bar, norm)
 
@@ -878,16 +877,6 @@ class StrategistService:
         )
 
         funding_rate = self._latest_funding.get(norm_sym, 0.0)
-        funding_hist_list = list(self._funding_history.get(norm_sym, []))
-        if len(funding_hist_list) >= 5:
-            funding_z = EWMAStandardizer.zscore_latest(
-                funding_hist_list[-1440:],
-                funding_rate,
-                window=1440,
-                sigma_min=1e-5,
-            )
-        else:
-            funding_z = 0.0
 
         tail_15m = ring_15m.tail(ring_15m.n)
         tail_1h = ring_1h.tail(ring_1h.n)
@@ -983,7 +972,7 @@ class StrategistService:
                     _S1_COOLDOWN_TS[_cd_key] = time.time()
                     candidates.append(c1)
 
-        # ---------------- S2, S3, S5, S6 (15m primary triggers on canonical Binance stream + 1H/4H MTF context) ----------------
+        # ---------------- S3, S5, S6 (15m primary triggers on canonical Binance stream + 1H/4H MTF context) ----------------
         if bar.timeframe == "15m" and is_binance_bar:
             adx_1h = (
                 compute_adx_pure(tail_1h[:, 2].tolist(), tail_1h[:, 3].tolist(), tail_1h[:, 4].tolist(), 14)
@@ -1004,28 +993,6 @@ class StrategistService:
                 oi_ts=self._latest_oi_ts.get(norm_sym),
                 now_ts=bar.close_ts or time.time(),
             )
-            if has_valid_4h_regime and len(tail_15m) >= 30:
-                c2 = SweepFailScanner.evaluate(
-                    pair=bar.symbol,
-                    highs_15m=tail_15m[:, 2],
-                    lows_15m=tail_15m[:, 3],
-                    opens_15m=tail_15m[:, 1],
-                    closes_15m=tail_15m[:, 4],
-                    volumes_15m=tail_15m[:, 5],
-                    regime=regime,
-                    funding_z=funding_z,
-                    regime_1h=regime_1h,
-                    confluence_cfg=conf_cfg,
-                    micro_snapshot=micro_snap,
-                    adx_1h=adx_1h,
-                    risk_cfg=self.config.risk,
-                    now_ms=bar.close_ts if bar.close_ts > 0 else None,
-                    is_closed=getattr(bar, 'is_closed', True),
-                    sniper_cfg=getattr(self.config, 'sniper_v13', None),
-                )
-                if c2:
-                    candidates.append(c2)
-
             # S3: Coil Release on 15m close aligned with 1H/4H context
             if has_valid_4h_regime and len(tail_15m) >= 30:
                 c3 = CoilReleaseScanner.evaluate(
