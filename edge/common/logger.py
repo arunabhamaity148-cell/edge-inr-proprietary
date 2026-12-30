@@ -222,12 +222,66 @@ class MemoryBreaker:
                 sys.exit(42)
 
 
-def resolve_memory_max_mb(
+_CGROUP_UNLIMITED_BYTES = 1 << 60
+
+
+def read_cgroup_memory_max_mb(
+    cgroup_root: str = "/sys/fs/cgroup",
+    proc_cgroup_path: str = "/proc/self/cgroup",
+) -> int | None:
+    """Return this process cgroup memory cap in MB, or None when unlimited/unavailable."""
+    rel = ""
+    try:
+        with open(proc_cgroup_path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.strip().split(":")
+                if len(parts) == 3 and parts[0] == "0":
+                    rel = parts[2].lstrip("/")
+                    break
+                if len(parts) == 3 and "memory" in parts[1].split(","):
+                    rel = parts[2].lstrip("/")
+    except OSError:
+        rel = ""
+
+    candidates = [
+        Path(cgroup_root) / rel / "memory.max" if rel else Path(cgroup_root) / "memory.max",
+        Path(cgroup_root) / "memory.max",
+        Path(cgroup_root) / "memory" / rel / "memory.limit_in_bytes" if rel else Path(cgroup_root) / "memory" / "memory.limit_in_bytes",
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ]
+    for path in candidates:
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if not raw or raw == "max":
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        if value <= 0 or value >= _CGROUP_UNLIMITED_BYTES:
+            continue
+        return max(1, value // (1024 * 1024))
+    return None
+
+
+def resolve_memory_limit(
     config_max_mb: int | None = None,
     default_max_mb: int = 320,
     env_var: str | None = None,
-) -> int:
-    """Resolve MemoryBreaker limit (MB) with precedence: service env -> EDGE_MEMORY_MAX_MB -> config -> default."""
+    cgroup_max_mb: int | None = None,
+    read_cgroup: bool = True,
+) -> tuple[int, str]:
+    """Resolve MemoryBreaker limit.
+
+    Precedence: cgroup memory.max, service env, EDGE_MEMORY_MAX_MB, config, default.
+    """
+    if cgroup_max_mb is None and read_cgroup:
+        cgroup_max_mb = read_cgroup_memory_max_mb()
+    if cgroup_max_mb is not None and int(cgroup_max_mb) > 0:
+        return int(cgroup_max_mb), "cgroup"
+
     for var_name in (env_var, "EDGE_MEMORY_MAX_MB"):
         if not var_name:
             continue
@@ -236,12 +290,30 @@ def resolve_memory_max_mb(
             try:
                 parsed = int(raw)
                 if parsed > 0:
-                    return parsed
+                    return parsed, var_name
             except ValueError as exc:
                 logging.warning(f"[OOM_BREAKER] Ignoring invalid {var_name}='{raw}': {exc}")
     if config_max_mb is not None and int(config_max_mb) > 0:
-        return int(config_max_mb)
-    return int(default_max_mb)
+        return int(config_max_mb), "config"
+    return int(default_max_mb), "default"
+
+
+def resolve_memory_max_mb(
+    config_max_mb: int | None = None,
+    default_max_mb: int = 320,
+    env_var: str | None = None,
+    cgroup_max_mb: int | None = None,
+    read_cgroup: bool = True,
+) -> int:
+    """Resolve MemoryBreaker limit (MB). See resolve_memory_limit for precedence."""
+    limit_mb, _source = resolve_memory_limit(
+        config_max_mb=config_max_mb,
+        default_max_mb=default_max_mb,
+        env_var=env_var,
+        cgroup_max_mb=cgroup_max_mb,
+        read_cgroup=read_cgroup,
+    )
+    return limit_mb
 
 
 _RL_STATE: dict[str, list[float]] = {}  # key -> [last_emit_ts, suppressed_count]

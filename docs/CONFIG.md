@@ -12,6 +12,7 @@ Environment overrides live in `/opt/edge/.env`. The install template is `deploy/
 | `execution_mode` | `paper` | Manual journal only. |
 | `db.path` | `/var/lib/edge/edge.db` | SQLite file. |
 | `db.cache_size` | `-8000` | Source of truth. Every SQLite connection applies this PRAGMA. |
+| `resources.memory_max_mb` | `320` | Tracker MemoryBreaker fallback when no cgroup or env cap is present. |
 | `nats.url` | `nats://127.0.0.1:4222` | Loopback only. |
 
 ## Universe

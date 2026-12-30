@@ -281,9 +281,9 @@ def test_p0_5_vps_load_guards_and_ingest_closed_bar_filter():
     assert "v2.tick.>" not in health_main_text
 
     tracker_main_text = Path("edge/tracker/main.py").read_text(encoding="utf-8")
-    assert "default_max_mb=220" in tracker_main_text
+    assert "default_max_mb=320" in tracker_main_text
     tracker_svc_text = Path("deploy/edge-tracker.service").read_text(encoding="utf-8")
-    assert "MemoryMax=220M" in tracker_svc_text
+    assert "MemoryMax=320M" in tracker_svc_text
 
     ingest_main_text = Path("edge/ingest/main.py").read_text(encoding="utf-8")
     assert "if not bar.is_closed:" in ingest_main_text

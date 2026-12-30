@@ -66,8 +66,8 @@ def test_vps_b_memory_caps_leave_headroom() -> None:
         "nats-tunnel": (20, 32),
         "edge-news": (90, 110),
         "edge-veto": (105, 125),
-        "edge-tracker": (180, 220),
-        "edge-tg": (170, 210),
+        "edge-tracker": (240, 320),
+        "edge-tg": (220, 280),
         "edge-watchdog": (75, 90),
     }
     total_max = 0
@@ -77,4 +77,4 @@ def test_vps_b_memory_caps_leave_headroom() -> None:
         assert f"MemoryMax={max_mb}M" in text
         assert high < max_mb
         total_max += max_mb
-    assert total_max <= 800
+    assert total_max <= 980

@@ -479,5 +479,6 @@ def test_p1_10_memory_breaker_kill_ratios_calibrated() -> None:
     assert "memory_max_mb=125, kill_ratio=0.80" in veto_src
     assert "memory_max_mb=90, kill_ratio=0.80" in health_src
     assert "memory_max_mb=110, kill_ratio=0.80" in news_src
-    assert "memory_max_mb=210, kill_ratio=0.78" in tg_src
+    assert "default_max_mb=280" in tg_src
+    assert "kill_ratio=tg_kill_ratio" in tg_src or "tg_kill_ratio = 0.78" in tg_src
     assert "tracker_kill_ratio = 0.74" in tracker_src

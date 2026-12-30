@@ -22,13 +22,13 @@ Sum of MemoryMax: 644M.
 | `nats-tunnel` | AutoSSH `-L 4222:127.0.0.1:4222` | 20M | 32M |
 | `edge-news` | `python -m edge.news.main` | 90M | 110M |
 | `edge-veto` | `python -m edge.veto.main` | 105M | 125M |
-| `edge-tracker` | `python -m edge.tracker.main` | 180M | 220M |
-| `edge-tg` | `python -m edge.tg.main` | 170M | 210M |
+| `edge-tracker` | `python -m edge.tracker.main` | 240M | 320M |
+| `edge-tg` | `python -m edge.tg.main` | 220M | 280M |
 | `edge-watchdog` | `python -m edge.health.main` | 75M | 90M |
 
-Sum of MemoryMax: 787M. Owner-reported VPS-B RAM is about 451–479 MB. The previous 927M cap sum could exceed a 1 GB node if processes grew together.
+Sum of MemoryMax: 957M. Owner-reported VPS-B RAM is about 451–479 MB. Tracker RSS is about 190 MB and Telegram RSS is about 189 MB. Those baselines need breaker thresholds above 190 MB.
 
-Python units set `MALLOC_ARENA_MAX=2`, `WorkingDirectory=/opt/edge`, and `EnvironmentFile=/opt/edge/.env`. Each Python service also runs `MemoryBreaker`, which exits with code 42 above 85% of its configured max so systemd can restart it.
+Python units set `MALLOC_ARENA_MAX=2`, `WorkingDirectory=/opt/edge`, and `EnvironmentFile=/opt/edge/.env`. `MemoryBreaker` resolves its limit from the live cgroup cap first, then service env, `EDGE_MEMORY_MAX_MB`, config, then a default. It exits 42 only above that threshold. Repo units say `User=trader`; live hosts may run as `ubuntu`.
 
 ## Data path
 
