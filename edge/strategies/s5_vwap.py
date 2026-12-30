@@ -8,7 +8,6 @@ from array import array
 from collections import deque
 from datetime import UTC, datetime
 
-from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.bus.schemas import Bar, Candidate, SubScores
 from edge.execution.cost_model import evaluate_b0_cost_gate, get_tier_sl_floor_dist
 from edge.features.indicators import compute_ker, compute_wick_and_clv
@@ -19,7 +18,9 @@ from edge.features.sniper_edges import (
     compute_sniper_absorption,
     compute_structural_sl_corridor,
 )
+from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.strategies.confluence import CoreAnchoredConfluence, clip_z
+from edge.strategies.skip import SkipCb, note_skip
 
 
 class _VWAPSymbolState:
@@ -111,9 +112,11 @@ class S5VWAPScanner:
         ker_1h: float | None = None,
         adx_1h_prev: float | None = None,
         sniper_cfg: object = None,
+        skip_cb: SkipCb = None,
     ) -> Candidate | None:
         """Update O(1) VWAP state on closed 15m bar and return Candidate under v1.1/v1.3 triggers."""
         if not getattr(bar, "is_closed", True):
+            note_skip(skip_cb, "S5_SKIP_UNCLOSED")
             return None
         if (
             not (
@@ -128,6 +131,7 @@ class S5VWAPScanner:
             or bar.high < bar.low
             or bar.volume < 0.0
         ):
+            note_skip(skip_cb, "S5_SKIP_BAD_BAR")
             return None
 
         close_ts_s = (bar.close_ts / 1000.0) if bar.close_ts > 1_000_000_000_000 else float(bar.close_ts or time.time())
@@ -145,6 +149,7 @@ class S5VWAPScanner:
 
         bar_ts = int(bar.close_ts or bar.open_ts or 0)
         if bar_ts > 0 and bar_ts <= st.last_bar_ts:
+            note_skip(skip_cb, "S5_SKIP_DUPLICATE_BAR")
             return None
         if bar_ts > 0:
             st.last_bar_ts = bar_ts
@@ -189,12 +194,14 @@ class S5VWAPScanner:
         st.bar_count += 1
 
         if st.v_sum <= 0.0 or eff_atr <= 0.0:
+            note_skip(skip_cb, "S5_SKIP_NO_VOLUME_OR_ATR")
             return None
 
         vwap = st.pv_sum / st.v_sum
         var_vwap = max(1e-12, (st.p2v_sum / st.v_sum) - (vwap * vwap))
         sigma_vwap = math.sqrt(var_vwap)
         if sigma_vwap <= 1e-9:
+            note_skip(skip_cb, "S5_SKIP_ZERO_SIGMA")
             return None
 
         z_vwap_t = (bar.close - vwap) / sigma_vwap
@@ -204,6 +211,7 @@ class S5VWAPScanner:
 
         # Suppress bars 1-12 after 00:00 UTC reset (00:00-03:00 UTC)
         if open_dt.hour < 3 or st.bar_count <= 12 or len(st.vwap_hist) < 9:
+            note_skip(skip_cb, "S5_SKIP_UTC_OPEN_WINDOW")
             return None
 
         eff_er16 = (
@@ -226,15 +234,18 @@ class S5VWAPScanner:
             else (micro_snapshot.dr if micro_snapshot is not None else snap_fallback.dr)
         )
         if not all(math.isfinite(x) for x in (eff_er16, eff_at, eff_dr)):
+            note_skip(skip_cb, "S5_SKIP_NONFINITE_MICRO")
             return None
 
         # Rotational gate: ER_16 <= 0.35 and abs(VWAP_t - VWAP_{t-8}) / ATR15 <= 0.45
         vwap_drift = abs(vwap - st.vwap_hist[-9]) / max(eff_atr, 1e-9)
         if eff_er16 > 0.35 or vwap_drift > 0.45:
+            note_skip(skip_cb, "S5_SKIP_NOT_ROTATIONAL")
             return None
 
         # Trigger: |z_vwap_{t-1}| >= 2.20 AND reclaim |z_vwap_t| < 2.00 AND (A_t >= 0.80 or d*dr >= 0.12)
         if abs(prev_z_vwap) < 2.20 or abs(z_vwap_t) >= 2.00:
+            note_skip(skip_cb, "S5_SKIP_NO_RECLAIM")
             return None
 
         d = -1 if prev_z_vwap > 0.0 else 1
@@ -258,14 +269,18 @@ class S5VWAPScanner:
             clv_dir = wc["clv_short"] if d == -1 else wc["clv_long"]
             wick_dir = wc["upper_wick_ratio"] if d == -1 else wc["lower_wick_ratio"]
             if clv_dir < clv_min or wick_dir < wick_min:
+                note_skip(skip_cb, "S5_SKIP_SNIPER_CLV_WICK")
                 return None
             a_t_sniper = compute_sniper_absorption(eff_rvol, wc["body_eff"], wick_dir)
             if a_t_sniper < float(getattr(sniper_cfg, "s5_a_t_sniper_min", 0.45) or 0.45):
+                note_skip(skip_cb, "S5_SKIP_SNIPER_ABSORPTION")
                 return None
             if eff_rvol < float(getattr(sniper_cfg, "s5_rvol_tod_min", 1.50) or 1.50):
+                note_skip(skip_cb, "S5_SKIP_SNIPER_RVOL")
                 return None
             min_dr = float(getattr(sniper_cfg, "s5_dr_min", 0.22) or 0.22)
             if not ((d * eff_dr) >= min_dr or (-d * eff_z_div) >= 1.35):
+                note_skip(skip_cb, "S5_SKIP_SNIPER_DELTA")
                 return None
 
             # 1H HTF Shield: block counter-trend fade when 1H is in strong expansion
@@ -287,11 +302,14 @@ class S5VWAPScanner:
             )
             htf_expanding = (eff_ker_1h >= ker_block) or adx_rising
             if htf_expanding and (htf_trend == -d or (htf_trend == 0 and adx_rising)):
+                note_skip(skip_cb, "S5_SKIP_HTF_SHIELD")
                 return None
         else:
             if (d * eff_dr) < 0.0:
+                note_skip(skip_cb, "S5_SKIP_DELTA_SIGN")
                 return None
             if not (eff_at >= 0.80 or (d * eff_dr) >= 0.12):
+                note_skip(skip_cb, "S5_SKIP_ABSORPTION_OR_DELTA")
                 return None
 
         entry_px = bar.close
@@ -311,6 +329,7 @@ class S5VWAPScanner:
                 sl_bounds_pct=getattr(sniper_cfg, "sl_bounds_pct", None),
             )
             if not sl_res.passed:
+                note_skip(skip_cb, "S5_SKIP_SL_CORRIDOR")
                 return None
             sl_dist = max(tier_floor_dist, entry_px * sl_res.sl_pct)
             sl = entry_px - (d * sl_dist)
@@ -338,12 +357,14 @@ class S5VWAPScanner:
 
             # Require TP1 >= 0.75R and TP2 >= 1.50R (beyond TP1 in trade direction)
             if reward_tp1 < (0.75 * sl_dist) or reward_tp2 < (1.50 * sl_dist) or reward_tp2 <= reward_tp1:
+                note_skip(skip_cb, "S5_SKIP_TP_R_MULTIPLE")
                 return None
             tp_pct_out = [0.50, 0.50, 0.0]
 
         # Hard Cost Gate B0
         b0 = evaluate_b0_cost_gate(pair, entry_px, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
         if not b0.passed:
+            note_skip(skip_cb, "S5_SKIP_B0_COST")
             return None
 
         z_core = abs(prev_z_vwap) / 1.8
@@ -354,6 +375,7 @@ class S5VWAPScanner:
             weighted_features=[(0.45, clip_z(abs(prev_z_vwap))), (0.35, z_abs), (0.20, z_rot)],
         )
         if not passed:
+            note_skip(skip_cb, "S5_SKIP_CONFLUENCE")
             return None
 
         now_ms = int(bar.close_ts) if bar.close_ts > 0 else int(time.time() * 1000)
@@ -366,6 +388,7 @@ class S5VWAPScanner:
         _ci_val = compute_chase_index(ext_atr=0.4, vwap_stretch_atr=0.5, rc_adr=0.3, age_5m_bars=1.0, is_xau=_is_xau)
         _ac_val = compute_anti_chase_and_limit(side=_d_num, c=_px_ref, vwap=_px_ref, vwap_std=0.5*_atr_ref, sess_open=_px_ref, adr14=4.0*_atr_ref, atr15=_atr_ref, origin_px=_px_ref, range_edge=_px_ref, fvg_mid=0.0, fvg_distal=0.0, disp_50=_px_ref, best_bid=0.0, best_ask=0.0, tick=0.0, min_sl_bps=25.0 if _is_xau else 45.0, is_xau=_is_xau)
         if _ci_val >= 0.70 or bool(_ac_val["veto_chase"]):
+            note_skip(skip_cb, "S5_SKIP_CHASE")
             return None
         if "max_chase" in locals():
             max_chase = float(_ac_val["runaway_cancel"])

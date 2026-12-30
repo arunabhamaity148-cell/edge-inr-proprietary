@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -207,6 +208,180 @@ CREATE TABLE IF NOT EXISTS signal_execution_audit (
 
 _KILLSWITCH_OFF = {"0", "false", "False", "OFF", "off", "normal", "NORMAL"}
 
+# Columns the current writers expect. Legacy DBs created with CREATE TABLE IF NOT EXISTS
+# never gained later columns, so startup must ADD COLUMN when PRAGMA table_info lacks them.
+# Every ADD COLUMN uses a DEFAULT or is nullable so existing rows stay valid.
+TABLE_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "signals": (
+        ("ts_utc", "INTEGER DEFAULT 0"),
+        ("venue", "TEXT DEFAULT ''"),
+        ("pair", "TEXT DEFAULT ''"),
+        ("dir", "TEXT DEFAULT ''"),
+        ("strat_id", "TEXT DEFAULT ''"),
+        ("entry_lo", "REAL DEFAULT 0.0"),
+        ("entry_hi", "REAL DEFAULT 0.0"),
+        ("sl", "REAL DEFAULT 0.0"),
+        ("initial_sl", "REAL"),
+        ("entry_price", "REAL"),
+        ("tp1", "REAL"),
+        ("tp2", "REAL"),
+        ("tp3", "REAL"),
+        ("tp_pct", "TEXT DEFAULT ''"),
+        ("r_multiple", "REAL DEFAULT 0.0"),
+        ("size_pct", "REAL"),
+        ("approved_notional", "REAL"),
+        ("approved_risk_pct", "REAL"),
+        ("conf_raw", "REAL"),
+        ("conf_cal", "REAL"),
+        ("conf_final", "REAL"),
+        ("sub_scores", "TEXT"),
+        ("veto_hash", "TEXT"),
+        ("news_clearance_id", "TEXT"),
+        ("ttl_s", "INTEGER"),
+        ("state", "TEXT DEFAULT 'PENDING'"),
+        ("cohort", "TEXT DEFAULT ''"),
+        ("created_at", "INTEGER"),
+    ),
+    "fills": (
+        ("sig_id", "TEXT DEFAULT ''"),
+        ("side", "TEXT DEFAULT ''"),
+        ("px", "REAL DEFAULT 0.0"),
+        ("qty", "REAL DEFAULT 0.0"),
+        ("fee", "REAL DEFAULT 0.0"),
+        ("slip_bps", "REAL DEFAULT 0.0"),
+        ("ts", "INTEGER DEFAULT 0"),
+    ),
+    "veto_log": (
+        ("ts", "INTEGER DEFAULT 0"),
+        ("rule_id", "TEXT DEFAULT ''"),
+        ("severity", "TEXT DEFAULT ''"),
+        ("detail", "TEXT DEFAULT ''"),
+        ("blocked_sig", "TEXT DEFAULT ''"),
+        ("conf_final", "REAL"),
+        ("veto_hash", "TEXT"),
+        ("cohort", "TEXT DEFAULT ''"),
+    ),
+    "news_events": (
+        ("ts", "INTEGER DEFAULT 0"),
+        ("src", "TEXT DEFAULT ''"),
+        ("domain", "TEXT DEFAULT ''"),
+        ("tier", "TEXT DEFAULT ''"),
+        ("impact", "TEXT DEFAULT ''"),
+        ("action", "TEXT DEFAULT 'HOLD'"),
+        ("pol", "REAL DEFAULT 0.0"),
+        ("vel_10m", "INTEGER DEFAULT 0"),
+        ("asset", "TEXT DEFAULT 'GLOBAL'"),
+        ("ttl_min", "INTEGER DEFAULT 15"),
+        ("ttl_s", "INTEGER DEFAULT 900"),
+        ("summary", "TEXT DEFAULT ''"),
+        ("raw", "TEXT DEFAULT ''"),
+    ),
+    "metrics": (
+        ("rss_kb", "INTEGER"),
+        ("lag_ms", "INTEGER"),
+        ("feed_state", "TEXT"),
+        ("n_cand", "INTEGER"),
+        ("n_fired", "INTEGER"),
+        ("conf_hist", "TEXT"),
+        ("tick_rate", "REAL DEFAULT 0.0"),
+    ),
+    "kill_funnel": (
+        ("date_utc", "TEXT DEFAULT ''"),
+        ("strategy", "TEXT DEFAULT ''"),
+        ("gate_or_stage", "TEXT DEFAULT ''"),
+        ("count", "INTEGER DEFAULT 0"),
+        ("updated_at", "INTEGER DEFAULT 0"),
+    ),
+    "signal_execution_audit": (
+        ("symbol", "TEXT DEFAULT ''"),
+        ("strategy", "TEXT DEFAULT ''"),
+        ("t_close", "INTEGER DEFAULT 0"),
+        ("t_tg", "INTEGER DEFAULT 0"),
+        ("t_ack", "INTEGER DEFAULT 0"),
+        ("t_fill", "INTEGER DEFAULT 0"),
+        ("p_signal", "REAL DEFAULT 0.0"),
+        ("p_fill", "REAL DEFAULT 0.0"),
+        ("is_bps", "REAL DEFAULT 0.0"),
+        ("status", "TEXT DEFAULT 'PENDING'"),
+    ),
+    "budget_signals": (
+        ("ts", "REAL DEFAULT 0.0"),
+        ("base", "TEXT DEFAULT ''"),
+        ("strat", "TEXT DEFAULT ''"),
+        ("dir", "TEXT DEFAULT ''"),
+    ),
+    "budget_sl": (
+        ("consec", "INTEGER DEFAULT 0"),
+        ("lock_until", "REAL DEFAULT 0.0"),
+        ("last_sl_ts", "REAL DEFAULT 0.0"),
+    ),
+}
+
+
+def _is_duplicate_column_error(exc: BaseException) -> bool:
+    return "duplicate column name" in str(exc).lower()
+
+
+def migrate_missing_columns_sync(
+    conn: sqlite3.Connection,
+    tables: tuple[str, ...] | None = None,
+) -> list[str]:
+    """Add missing writer columns using PRAGMA table_info. Safe to call repeatedly."""
+    added: list[str] = []
+    wanted = tables if tables is not None else tuple(TABLE_COLUMN_MIGRATIONS)
+    for table in wanted:
+        columns = TABLE_COLUMN_MIGRATIONS.get(table)
+        if not columns:
+            continue
+        rows = conn.execute(f"PRAGMA table_info({table});").fetchall()
+        if not rows:
+            continue
+        existing = {str(row[1]) for row in rows}
+        for name, decl in columns:
+            if name in existing:
+                continue
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl};")
+                added.append(f"{table}.{name}")
+                existing.add(name)
+            except sqlite3.OperationalError as exc:
+                if _is_duplicate_column_error(exc):
+                    existing.add(name)
+                    continue
+                raise
+    return added
+
+
+async def migrate_missing_columns(
+    db: aiosqlite.Connection,
+    tables: tuple[str, ...] | None = None,
+) -> list[str]:
+    """Async counterpart of migrate_missing_columns_sync. WAL-safe and idempotent."""
+    added: list[str] = []
+    wanted = tables if tables is not None else tuple(TABLE_COLUMN_MIGRATIONS)
+    for table in wanted:
+        columns = TABLE_COLUMN_MIGRATIONS.get(table)
+        if not columns:
+            continue
+        async with db.execute(f"PRAGMA table_info({table});") as cur:
+            rows = await cur.fetchall()
+        if not rows:
+            continue
+        existing = {str(row[1]) for row in rows}
+        for name, decl in columns:
+            if name in existing:
+                continue
+            try:
+                await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl};")
+                added.append(f"{table}.{name}")
+                existing.add(name)
+            except Exception as exc:
+                if _is_duplicate_column_error(exc):
+                    existing.add(name)
+                    continue
+                raise
+    return added
+
 
 async def stale_halt_superseded(db_path: str | Path, kill_ts_ms: int) -> bool:
     """True when SQLite already cleared killswitch at or after this halt timestamp.
@@ -272,28 +447,10 @@ class Database:
         async with self.connect() as db:
             await db.executescript(SCHEMA_SQL)
             await db.execute(f"PRAGMA cache_size={sqlite_cache_size()};")
-            # Automatic schema migration for existing databases
-            migrations = [
-                "ALTER TABLE metrics ADD COLUMN tick_rate REAL DEFAULT 0.0;",
-                "ALTER TABLE signals ADD COLUMN initial_sl REAL;",
-                "ALTER TABLE signals ADD COLUMN entry_price REAL;",
-                "ALTER TABLE signals ADD COLUMN approved_notional REAL;",
-                "ALTER TABLE signals ADD COLUMN approved_risk_pct REAL;",
-                "ALTER TABLE signals ADD COLUMN cohort TEXT DEFAULT '';",
-                "ALTER TABLE signals ADD COLUMN tp_pct TEXT DEFAULT '';",
-                "ALTER TABLE veto_log ADD COLUMN cohort TEXT DEFAULT '';",
-            ]
-            for mig in migrations:
-                try:
-                    await db.execute(mig)
-                except Exception as exc:
-                    # SQLite does not have IF NOT EXISTS for ADD COLUMN; ignore only duplicate column errors
-                    if "duplicate column name" in str(exc).lower():
-                        logger.debug(f"[DB] Migration notice: {exc}")
-                    else:
-                        logger.error(f"[DB] Schema migration failed: {exc}")
-                        raise
+            added = await migrate_missing_columns(db)
             await db.commit()
+            if added:
+                logger.info("[DB] Schema migration added columns: %s", ", ".join(added))
             logger.info(f"[DB] Initialized schema at {self.db_path}")
 
     async def init_db(self) -> None:

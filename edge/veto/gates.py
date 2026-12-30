@@ -7,7 +7,7 @@ Hard Gates (Instant REJECT):
 - G03: EV hurdle (EV_net < h_min after fees + slippage + carry)
 - G04: OI collapse (ΔOI_15m < -2σ liquidity withdrawal)
 - G05: OI squeeze extreme (z(ΔOI) > 3 and counter-trend at extreme)
-- G06: Cascade in progress (Cascade Intensity CI > 3.0, 3-bar cooldown)
+- G06: removed (cascade intensity was never produced; ingest hardcoded 0.0)
 - G07: Liquidation geometry (distance to liquidation < 8 * d_sl)
 - G08: Effective leverage (L_eff > 3.0 or margin util > 25%)
 - G09: Basis dislocation (|z(basis_ann)| > 3.0 or fiat premium z > 3.0)
@@ -17,7 +17,7 @@ Hard Gates (Instant REJECT):
 - G13: Fee/tier (taker*2 + carry > gross edge)
 - G14: Session/liquidity (venue thin-hours dead-zone 23:00 - 04:00 IST)
 - G15: Event veto (macro blackout +/-20m, venue maintenance)
-- G16: ADL/queue (opponent queue in top band adding exposure)
+- G16: removed (ADL top-band flag was never populated)
 - G17: Cluster cap (correlated aggregate risk > 1.0% equity)
 - G18: Loss limits (daily -1.5%, weekly -4.0%, monthly -8.0%)
 - G19: Data staleness (feed age > 60s or feed_stale=True)
@@ -256,6 +256,11 @@ class BudgetController:
                 c.execute("PRAGMA journal_mode=WAL")
                 c.execute("CREATE TABLE IF NOT EXISTS budget_signals(ts REAL, base TEXT, strat TEXT, dir TEXT)")
                 c.execute("CREATE TABLE IF NOT EXISTS budget_sl(base TEXT, dir TEXT, consec INTEGER, lock_until REAL, last_sl_ts REAL, PRIMARY KEY(base, dir))")
+                from edge.store.db import migrate_missing_columns_sync
+
+                added = migrate_missing_columns_sync(c, tables=("budget_signals", "budget_sl"))
+                if added:
+                    logger.info("[BUDGET] Schema migration added columns: %s", ", ".join(added))
                 now = time.time()
                 c.execute("DELETE FROM budget_signals WHERE ts < ?", (now - 86400.0,))
                 for ts, b, st, d in c.execute("SELECT ts, base, strat, dir FROM budget_signals ORDER BY ts"):
@@ -506,9 +511,6 @@ class VetoEngine:
         if ctx.oi_delta_15m_z is None or not math.isfinite(ctx.oi_delta_15m_z):
             penalties["FAIL_CLOSED_OI"] = 1.0
             reasons.append("VETO_MISSING_DATA_OI")
-        if ctx.cascade_intensity is None or not math.isfinite(ctx.cascade_intensity):
-            penalties["FAIL_CLOSED_CASCADE"] = 1.0
-            reasons.append("VETO_MISSING_DATA_CASCADE")
         if candidate.is_futures and (ctx.liq_distance_sl_mult is None or not math.isfinite(ctx.liq_distance_sl_mult)):
             penalties["FAIL_CLOSED_LIQ_DIST"] = 1.0
             reasons.append("VETO_MISSING_DATA_LIQUIDATION_DISTANCE")
@@ -627,17 +629,8 @@ class VetoEngine:
                 m_extra *= 0.75
                 reasons.append(f"G05_VOL_SPIKE_SOFT_0.75X_RVOL_{ctx.rvol_pctl or 0.0:.2f}_OIZ_{oi_z:.2f}")
 
-        # G06: Cascade in Progress
-        ci = ctx.cascade_intensity if ctx.cascade_intensity is not None else 0.0
-        if ci > 2.0:
-            if ci <= 3.0:
-                p_g06 = round(0.25 * (ci - 2.0), 3)
-            elif ci < 4.0:
-                p_g06 = round(0.25 + 0.75 * (ci - 3.0), 3)
-            else:
-                p_g06 = 1.0
-            penalties["G06_CASCADE_IN_PROGRESS"] = p_g06
-            reasons.append(f"G06_CASCADE_IN_PROGRESS_CI_{ci:.2f}")
+        # G06 removed: cascade_intensity was never produced by ingest (always 0.0).
+        # Remaining gate numbers stay unchanged.
 
         # G07: Liquidation Geometry
         liq_dist = (
@@ -814,10 +807,8 @@ class VetoEngine:
                 m_extra *= max(0.0, min(1.0, float(ctx.macro_size_mult)))
                 reasons.append(f"G15M_MACRO_{ctx.macro_phase}_{ctx.macro_event}_x{ctx.macro_size_mult:.2f}")
 
-        # G16: ADL Queue Top Band
-        if ctx.adl_top_band_active:
-            penalties["G16_ADL_TOP_BAND"] = 1.0
-            reasons.append("G16_ADL_QUEUE_TOP_BAND")
+        # G16 removed: adl_top_band_active was never set by a live feed.
+        # Remaining gate numbers stay unchanged.
 
         # G17: Legacy Cluster Cap fallback when open_position_risks is absent
         clust_risk = ctx.cluster_aggregate_risk_pct if ctx.cluster_aggregate_risk_pct is not None else 0.0

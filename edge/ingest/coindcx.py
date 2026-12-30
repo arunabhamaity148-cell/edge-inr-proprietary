@@ -113,6 +113,9 @@ class CoinDCXFeed:
         self._last_ws_depth_ts: dict[str, float] = {}
         self._last_emitted_open_ts: dict[tuple[str, str], int] = {}
         self._last_warn_log_ts: dict[str, float] = {}
+        self._pair_fail_attempts: dict[str, int] = {}
+        self._pair_backoff_until: dict[str, float] = {}
+        self._pair_fail_log_ts: dict[str, float] = {}
         self._session: aiohttp.ClientSession | None = None
 
     def _log_rate_limited_warning(self, key: str, msg: str, interval_s: float = 10.0) -> None:
@@ -121,6 +124,42 @@ class CoinDCXFeed:
         if now - self._last_warn_log_ts.get(key, 0.0) >= interval_s:
             logger.warning(msg)
             self._last_warn_log_ts[key] = now
+
+    @staticmethod
+    def _is_futures_pair(pair: str) -> bool:
+        return pair.upper().startswith("B-")
+
+    def _futures_orderbook_url(self, pair: str) -> str:
+        return f"{self.FUTURES_REST_URL}/market_data/v3/orderbook/{pair.upper()}-futures/50"
+
+    def _pair_in_backoff(self, pair: str) -> bool:
+        return time.time() < self._pair_backoff_until.get(pair.upper(), 0.0)
+
+    def _note_pair_rest_success(self, pair: str) -> None:
+        key = pair.upper()
+        self._pair_fail_attempts.pop(key, None)
+        self._pair_backoff_until.pop(key, None)
+
+    def _note_pair_rest_failure(self, pair: str, kind: str, status: int, url: str) -> None:
+        """Isolate a failing symbol: exponential backoff, one WARNING per symbol per hour, no fake data."""
+        key = pair.upper()
+        attempts = self._pair_fail_attempts.get(key, 0) + 1
+        self._pair_fail_attempts[key] = attempts
+        delay = min(3600.0, 15.0 * (2 ** min(8, attempts - 1)))
+        self._pair_backoff_until[key] = time.time() + delay
+        self._rest_error_attempts += 1
+        now = time.time()
+        if now - self._pair_fail_log_ts.get(key, 0.0) >= 3600.0:
+            self._pair_fail_log_ts[key] = now
+            logger.warning(
+                "[COINDCX_FEED] REST %s non-200 status %s for %s url=%s; backoff %.0fs. "
+                "No synthetic book or candles.",
+                kind,
+                status,
+                key,
+                url,
+                delay,
+            )
 
     @property
     def is_stale(self) -> bool:
@@ -278,11 +317,11 @@ class CoinDCXFeed:
     @fail_closed(default_return=None)
     async def poll_rest_candles(self, pair: str, interval: str = "1m") -> None:
         """REST fallback to retrieve futures candles with rate-limiting and stale tracking."""
-        if time.time() < self._rate_limited_until:
+        if time.time() < self._rate_limited_until or self._pair_in_backoff(pair):
             return
 
         session = await self._get_session()
-        if pair.upper().startswith("B-"):
+        if self._is_futures_pair(pair):
             # Official futures candlesticks. Legacy /market_data/candles returns 422 for B-XAU_USDT.
             now_s = int(time.time())
             url = f"{self.FUTURES_REST_URL}/market_data/candlesticks"
@@ -306,6 +345,7 @@ class CoinDCXFeed:
 
             if resp.status == 200:
                 self._rest_error_attempts = 0
+                self._note_pair_rest_success(pair)
                 candles = _normalize_candle_payload(await resp.json())
                 if candles:
                     now_ms = int(time.time() * 1000)
@@ -345,11 +385,7 @@ class CoinDCXFeed:
                             if self.on_bar_cb:
                                 await self.on_bar_cb(bar)
             else:
-                self._rest_error_attempts += 1
-                self._log_rate_limited_warning(
-                    f"candles_status_{resp.status}",
-                    f"[COINDCX_FEED] REST candles non-200 status {resp.status} for {pair}",
-                )
+                self._note_pair_rest_failure(pair, "candles", int(resp.status), url)
 
     @fail_closed(default_return=None)
     async def process_orderbook(self, pair: str, data: dict[str, Any]) -> None:
@@ -416,12 +452,12 @@ class CoinDCXFeed:
     @fail_closed(default_return=None)
     async def poll_rest_orderbook(self, pair: str) -> None:
         """Poll orderbook snapshot from CoinDCX REST API."""
-        if time.time() < self._rate_limited_until:
+        if time.time() < self._rate_limited_until or self._pair_in_backoff(pair):
             return
         session = await self._get_session()
-        if pair.upper().startswith("B-"):
+        if self._is_futures_pair(pair):
             # Official futures orderbook. Legacy /market_data/orderbook returns 422 for B-XAU_USDT.
-            url = f"{self.FUTURES_REST_URL}/market_data/v3/orderbook/{pair.upper()}-futures/50"
+            url = self._futures_orderbook_url(pair)
             params = None
         else:
             url = f"{self.REST_URL}/market_data/orderbook"
@@ -436,15 +472,12 @@ class CoinDCXFeed:
                     return
                 if resp.status == 200:
                     self._rest_error_attempts = 0
+                    self._note_pair_rest_success(pair)
                     data = await resp.json()
                     if isinstance(data, dict):
                         await self.process_orderbook(pair, data)
                 else:
-                    self._rest_error_attempts += 1
-                    self._log_rate_limited_warning(
-                        f"orderbook_status_{resp.status}",
-                        f"[COINDCX_FEED] REST orderbook non-200 status {resp.status} for {pair}",
-                    )
+                    self._note_pair_rest_failure(pair, "orderbook", int(resp.status), url)
         except Exception as exc:
             self._rest_error_attempts += 1
             self._log_rate_limited_warning(
@@ -489,6 +522,12 @@ class CoinDCXFeed:
     async def run(self) -> None:
         """Main WebSocket loop with automatic deterministic REST polling fallback and backoff."""
         self._running = True
+        logger.info(
+            "[COINDCX_FEED] Futures REST orderbook %s/market_data/v3/orderbook/<PAIR>-futures/50 "
+            "candlesticks %s/market_data/candlesticks",
+            self.FUTURES_REST_URL,
+            self.FUTURES_REST_URL,
+        )
 
         if self.mock_mode:
             logger.info("[COINDCX_FEED] Running in mock simulation mode.")

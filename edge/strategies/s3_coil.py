@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections.abc import Sequence
 from typing import Any
 
-import logging
-
 import numpy as np
 
-from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.bus.schemas import Candidate, SubScores
 from edge.execution.cost_model import (
     evaluate_b0_cost_gate,
@@ -21,7 +19,9 @@ from edge.execution.cost_model import (
 from edge.features.indicators import atr, compute_ker, ema
 from edge.features.regime import RegimeState
 from edge.features.sniper_edges import MicrostructureSnapshot, compute_bar_delta, compute_structural_sl_corridor
+from edge.strategies.alpha_kernel import compute_anti_chase_and_limit, compute_chase_index
 from edge.strategies.confluence import CoreAnchoredConfluence, clip_z, compute_candle_geometry
+from edge.strategies.skip import SkipCb, note_skip
 
 
 def compute_bbw_kcw_ratios(
@@ -116,6 +116,7 @@ class CoilReleaseScanner:
         risk_cfg: Any = None,
         now_ms: int | None = None,
         sniper_cfg: Any = None,
+        skip_cb: SkipCb = None,
     ) -> Candidate | None:
         """Scan 15m bars for >=4-bar BBW/KCW coil squeeze breakout under v1.1 microstructure gates."""
         highs = highs_15m if highs_15m is not None else highs_1h
@@ -124,10 +125,12 @@ class CoilReleaseScanner:
         closes = closes_15m if closes_15m is not None else closes_1h
         volumes = volumes_15m if volumes_15m is not None else volumes_1h
         if highs is None or lows is None or opens is None or closes is None or volumes is None:
+            note_skip(skip_cb, "S3_SKIP_MISSING_BARS")
             return None
 
         n = min(len(highs), len(lows), len(opens), len(closes), len(volumes))
         if n < 30:
+            note_skip(skip_cb, "S3_SKIP_SHORT_HISTORY")
             return None
 
         h_arr = np.asarray(highs, dtype=np.float64)
@@ -136,12 +139,15 @@ class CoilReleaseScanner:
         atr_series = atr(h_arr, l_arr, c_arr, 14)
         atr15 = float(atr_series[-1]) if len(atr_series) > 0 else 0.0
         if not math.isfinite(atr15) or atr15 <= 0.0:
+            note_skip(skip_cb, "S3_SKIP_BAD_ATR")
             return None
 
         ratios, bb_upper, bb_lower = compute_bbw_kcw_ratios(h_arr, l_arr, c_arr)
         if len(ratios) < 4 or not all(r < 1.0 for r in ratios[-4:]):
+            note_skip(skip_cb, "S3_SKIP_NO_COIL")
             return None
         if bb_upper <= 0.0 or bb_lower <= 0.0:
+            note_skip(skip_cb, "S3_SKIP_BAD_BB")
             return None
 
         # 12-bar coil edge prior to breakout bar
@@ -155,6 +161,7 @@ class CoilReleaseScanner:
         c_t = float(closes[-1])
         v_t = float(volumes[-1])
         if not all(math.isfinite(x) for x in (o_t, h_t, l_t, c_t, v_t)) or c_t <= 0.0:
+            note_skip(skip_cb, "S3_SKIP_BAD_OHLCV")
             return None
 
         _, body_ratio, upper_wick_ratio, lower_wick_ratio = compute_candle_geometry(o_t, h_t, l_t, c_t)
@@ -169,6 +176,7 @@ class CoilReleaseScanner:
             direction = "SHORT"
             opp_wick_ratio = upper_wick_ratio
         else:
+            note_skip(skip_cb, "S3_SKIP_NO_BREAKOUT")
             return None
 
         # Resolve RVOL_tod, dr, OI
@@ -188,28 +196,35 @@ class CoilReleaseScanner:
         elif taker_buy_vols_15m is not None and len(taker_buy_vols_15m) == n:
             _, eff_dr = compute_bar_delta(float(taker_buy_vols_15m[-1]), v_t)
         else:
+            note_skip(skip_cb, "S3_SKIP_MISSING_DR")
             return None
 
         eff_doi_15m = float(doi_15m) if doi_15m is not None else (micro_snapshot.doi_15m if micro_snapshot else 0.0)
         eff_oi_valid = bool(oi_valid) if oi_valid is not None else (micro_snapshot.oi_valid if micro_snapshot else False)
 
         if not all(math.isfinite(x) for x in (eff_rvol, eff_dr, eff_doi_15m)):
+            note_skip(skip_cb, "S3_SKIP_NONFINITE_MICRO")
             return None
 
         min_rvol = 1.50
         if eff_rvol < min_rvol:
+            note_skip(skip_cb, "S3_SKIP_RVOL")
             return None
         if (d * eff_dr) < 0.15:
+            note_skip(skip_cb, "S3_SKIP_DELTA")
             return None
         if body_ratio < 0.55 or opp_wick_ratio > 0.25:
+            note_skip(skip_cb, "S3_SKIP_CANDLE_GEOMETRY")
             return None
         if eff_oi_valid and eff_doi_15m < 0.0:
+            note_skip(skip_cb, "S3_SKIP_OI_DECLINE")
             return None
 
         sniper_on = bool(getattr(sniper_cfg, "enabled", False)) if sniper_cfg is not None else False
         if sniper_on:
             ker_10 = compute_ker(c_arr, n=10)
             if ker_10 < float(getattr(sniper_cfg, "s3_ker_10_15m_min", 0.36) or 0.36):
+                note_skip(skip_cb, "S3_SKIP_KER")
                 return None
 
         # Wick-Zone SL (v1.3 10x structural corridor when Sniper Mode enabled)
@@ -229,6 +244,7 @@ class CoilReleaseScanner:
                 sl_bounds_pct=getattr(sniper_cfg, "sl_bounds_pct", None),
             )
             if not sl_res.passed:
+                note_skip(skip_cb, "S3_SKIP_SL_CORRIDOR")
                 return None
             sl_dist = max(tier_floor_dist, c_t * sl_res.sl_pct)
         else:
@@ -252,11 +268,13 @@ class CoilReleaseScanner:
                 max_atr_1h_mult=float(getattr(sniper_cfg, "s3s6_tp2_atr1h_mult", 3.5) or 3.5),
             )
             if not feas.passed:
+                note_skip(skip_cb, "S3_SKIP_TP2_FEASIBILITY")
                 return None
 
         # Hard Cost Gate B0
         b0 = evaluate_b0_cost_gate(pair, c_t, sl, max_cost_ratio=max_cr, rt_cost_bps_map=rt_map)
         if not b0.passed:
+            note_skip(skip_cb, "S3_SKIP_B0_COST")
             return None
 
         brk_tp1_r = float(getattr(sniper_cfg, "brk_tp1_r", 1.5) or 1.5) if sniper_on else 1.5
@@ -285,6 +303,7 @@ class CoilReleaseScanner:
             weighted_features=[(0.35, clip_z(eff_rvol - 0.8)), (0.30, z_flow), (0.20, z_comp), (0.15, z_mtf)],
         )
         if not passed:
+            note_skip(skip_cb, "S3_SKIP_CONFLUENCE")
             return None
 
         ts_now = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -301,6 +320,7 @@ class CoilReleaseScanner:
         _ci_val = compute_chase_index(ext_atr=0.4, vwap_stretch_atr=0.5, rc_adr=0.3, age_5m_bars=1.0, is_xau=_is_xau)
         _ac_val = compute_anti_chase_and_limit(side=_d_num, c=_px_ref, vwap=_px_ref, vwap_std=0.5*_atr_ref, sess_open=_px_ref, adr14=4.0*_atr_ref, atr15=_atr_ref, origin_px=_px_ref, range_edge=_px_ref, fvg_mid=0.0, fvg_distal=0.0, disp_50=_px_ref, best_bid=0.0, best_ask=0.0, tick=0.0, min_sl_bps=25.0 if _is_xau else 45.0, is_xau=_is_xau)
         if _ci_val >= 0.70 or bool(_ac_val["veto_chase"]):
+            note_skip(skip_cb, "S3_SKIP_CHASE")
             return None
         if "max_chase" in locals():
             max_chase = float(_ac_val["runaway_cancel"])

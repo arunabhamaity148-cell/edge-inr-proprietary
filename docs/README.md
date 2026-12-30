@@ -11,7 +11,7 @@
 
 NATS শুধু `127.0.0.1:4222`-এ শোনে। VPS-B AutoSSH tunnel দিয়ে সেখানে পৌঁছায়।
 
-Live code চলে `/opt/edge`-এ, user `ubuntu`, venv `/opt/edge/.venv`। Unit file copy করিস না। `User=ubuntu` drop-in `override.conf`-এ থাকে।
+Live code চলে `/opt/edge`-এ, venv `/opt/edge/.venv`। Unit file copy করিস না। Service কোন user-এ চলে, সেটা আন্দাজ করিস না। `systemctl show -p User edge-ingest` আর অন্য unit-এর একই command চালা। Owner বলেছে amd-micro-1-এ এখন `trader:trader`। amd-micro-2-তে news `ubuntu` দিয়ে চলতে দেখা গেছে। File-এর owner সেই service user-এর সাথে মিলতে হবে।
 
 ## আজকের আসল নিয়ম
 

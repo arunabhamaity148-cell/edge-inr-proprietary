@@ -282,7 +282,7 @@ def test_gate_context_fail_closed_defaults():
 # ==============================================================================
 
 def test_hard_veto_gates_restored():
-    """Verify G14_DEAD_ZONE, G16_ADL_TOP_BAND, G20_OPPOSITE_POSITION trigger 1.0 hard veto."""
+    """Verify G14_DEAD_ZONE and G20_OPPOSITE_POSITION still trigger 1.0 hard veto after G16 removal."""
     engine = VetoEngine(EdgeConfig())
     cand = Candidate(
         sig_id="CAND-HARD-GATES-001",
@@ -322,11 +322,11 @@ def test_hard_veto_gates_restored():
     assert dec_wknd.passed is False
     assert dec_wknd.penalties["G14_DEAD_ZONE"] == 1.0
 
-    # 2. G16 ADL Top Band (1.0 hard veto)
+    # 2. G16 removed: ADL flag is never populated, so it must not change a passing context.
     ctx_adl = GateContext.create_valid(adl_top_band_active=True)
     dec_adl = engine.evaluate(cand, ctx_adl)
-    assert dec_adl.passed is False
-    assert dec_adl.penalties["G16_ADL_TOP_BAND"] == 1.0
+    assert "G16_ADL_TOP_BAND" not in dec_adl.penalties
+    assert dec_adl.passed is True
 
     # 3. G20 Opposite Position (1.0 hard veto)
     ctx_pos = GateContext.create_valid(opposite_position_exists=True)
