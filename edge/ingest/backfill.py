@@ -200,6 +200,7 @@ async def bootstrap_klines(
     force_fetch: bool = False,
     session: aiohttp.ClientSession | None = None,
     now_ms: int | None = None,
+    limit_overrides: dict[str, int] | None = None,
 ) -> dict[tuple[str, str], list[Bar]]:
     """Fetch 5-TF historical klines for configured trading symbols.
 
@@ -236,6 +237,8 @@ async def bootstrap_klines(
 
         for tf in ordered_tfs:
             limit = TIMEFRAME_LIMITS.get(tf, 100)
+            if limit_overrides and tf in limit_overrides:
+                limit = int(limit_overrides[tf])
             for clean_sym in clean_syms:
                 tasks.append(
                     fetch_klines_for_symbol_tf(

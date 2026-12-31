@@ -17,7 +17,7 @@ VPS-A:
 
 1. `edge-ingest` Binance WebSocket আর CoinDCX public REST/WS থেকে bar, tick, depth, funding, OI, mark নেয়।
 2. `edge-features` closed bar থেকে ATR, RVOL, RSI, EMA, regime বানায়। ২১টা bar না হলে `is_ready=false`।
-3. `edge-strategist` S1, S3, S5, S6 চালায় 1m/15m/1h bar-এ। S7 চালু থাকলে closed Binance 5m bar-এ চলে। Candidate `edge.signal.candidate` আর `v2.signal`-এ যায়।
+3. `edge-strategist` S1, S3, S5, S6 চালায় 1m/15m/1h bar-এ। S7 চালু থাকলে closed Binance 5m bar-এ চলে। Swing flag চালু থাকলে 1h bar থেকে 6h আর 1d বানায়। Candidate `edge.signal.candidate` আর `v2.signal`-এ যায়।
 
 VPS-B:
 

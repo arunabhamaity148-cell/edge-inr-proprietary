@@ -298,6 +298,34 @@ class Edges2027Config:
 
 
 @dataclass(frozen=True)
+class EdgesSwing2027Config:
+    """Paper swing edges. Every flag defaults false. Thresholds are UNCALIBRATED."""
+
+    e1_donchian_6h_enabled: bool = False
+    e1_use_x2_partial_be: bool = False
+    e2_ctrend_1d_enabled: bool = False
+
+
+@dataclass(frozen=True)
+class VetoesSwing2027Config:
+    """Optional swing vetoes. Every flag defaults false."""
+
+    v1_venue_basis_shadow: bool = False
+    v1_venue_basis_enforce: bool = False
+    v2_swing_min_sl_floor: bool = False
+    v4_weekend_gate_enabled: bool = False
+    v5_swing_max_open_enabled: bool = False
+    v7_funding_carry_gate: bool = False
+
+
+@dataclass(frozen=True)
+class ExecutionCard2027Config:
+    """Optional Telegram execution hint. Defaults false."""
+
+    x4_order_type_hint_enabled: bool = False
+
+
+@dataclass(frozen=True)
 class EdgeConfig:
     env: str = "paper"  # "production" | "paper" | "test" | "backtest"
     execution_mode: str = "paper"  # "paper" | "live"
@@ -313,6 +341,9 @@ class EdgeConfig:
     resources: SystemResourceConfig = field(default_factory=SystemResourceConfig)
     sniper_v13: SniperV13Config = field(default_factory=SniperV13Config)
     edges_2027: Edges2027Config = field(default_factory=Edges2027Config)
+    edges_swing_2027: EdgesSwing2027Config = field(default_factory=EdgesSwing2027Config)
+    vetoes_swing_2027: VetoesSwing2027Config = field(default_factory=VetoesSwing2027Config)
+    execution_card_2027: ExecutionCard2027Config = field(default_factory=ExecutionCard2027Config)
     default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
 
 

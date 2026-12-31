@@ -188,6 +188,33 @@ TTL শেষ:
 Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
 ```
 
+## Swing package, সব flag বন্ধ
+
+এগুলো paper only। Real CoinDCX fill ৩০টার আগে real money দিস না। Owner নিজে না বললে কোনো flag চালু করিস না।
+
+`edges_swing_2027`, `vetoes_swing_2027`, `execution_card_2027`। Production YAML-এ এই section না থাকলে সব flag `false` ধরা হয়।
+
+- `e1_donchian_6h_enabled`: 6h close, 06/12/18 UTC। 00 UTC বাদ, কারণ IST dead zone। Long: close ২০ দিনের high-এর ওপরে, SMA200_6h-এর ওপরে, BTC SMA50d-এর ওপরে। Short: ৩০ দিনের low-এর নিচে, BTC SMA50d-এর নিচে, funding `>= -1bp`। SL `clip(2.5*ATR14_6h, 3%, 8%)`। Exit: 6h close-এ 3 ATR trail, SL অন্তত `0.25R` ভালো হলে তবেই Telegram। ৪০% max hold-এ r `< 0.5` আর mfe `< 1` হলে SL `-0.50R`। Max hold long ৩৩৬ ঘণ্টা, short ২৪০ ঘণ্টা।
+- `e1_use_x2_partial_be`: ঐচ্ছিক। ৪০% TP1 `+2.0R`, আর 4h close `>= +1.25R` হলে SL `+0.15R`।
+- `e2_ctrend_1d_enabled`: রোজ 08:00 UTC, 13:30 IST। CTREND দিয়ে rank। Rank 1-2 long, যদি CTREND `> 0.50` আর BTC SMA50d-এর ওপরে। শুধু long। SL `clip(2.2*ATR14_1d, 4%, 9%)`। ৪০% TP1 `+2R`, trail `2.5*ATR`, top 5 থেকে নামলে exit, max hold ১৪ দিন, অথবা BTC পরপর ২টা daily close SMA50d-এর নিচে।
+- `v1_venue_basis_shadow`: সব strategy-তে CoinDCX basis log করে। Card আটকায় না।
+- `v1_venue_basis_enforce`: adverse basis `> 10 bps` হলে আটকায়। Data পুরনো হলে skip লেখে।
+- `v2_swing_min_sl_floor`: শুধু E1/E2। SL `2.75%`-এর নিচে হলে আটকায়। S1/S3/S5/S6/S7-এ লাগে না।
+- `v4_weekend_gate_enabled`: E1/E2 নতুন entry শুক্রবার 21:00 UTC থেকে রবিবার 20:00 UTC বন্ধ।
+- `v5_swing_max_open_enabled`: E1 সর্বোচ্চ ৩টা open, E2 সর্বোচ্চ ২টা।
+- `v7_funding_carry_gate`: settlement-এর ১৫ মিনিট আগে থেকে ১০ মিনিট পরে, `|funding| > 0.0002` হলে আটকায়। Adverse annualised funding `> 30%` হলেও আটকায়।
+- `x4_order_type_hint_enabled`: card-এ ±10 bps limit আর post-only TP1 লাইন। Order পাঠায় না।
+
+6h আর 1d bar strategist নিজে 1h bar জোড়া দিয়ে বানায়। নতুন websocket নেই।
+
+Backtest, `backtest_summary.json`:
+- E2, V5 ছাড়া: net `+0.144R`, PF `1.34`, CI `[+0.009, +0.291]`, 2025–26 শুধু `+0.041R`
+- E1 with X1: net `+0.134R`, PF `1.23`, CI `[-0.035, +0.332]`
+
+CI-এর নিচের দিক E1-এ শূন্যের নিচে। এটা edge প্রমাণ করে না।
+
+চালু করতে YAML-এ শুধু দরকারি flag `true` কর, তারপর amd-micro-1-এ `edge-strategist` restart কর। Tracker বা card বদলালে amd-micro-2-এ `edge-tracker` আর `edge-tg` restart কর। Unit file copy করিস না। Flag চালু করা owner-এর সিদ্ধান্ত।
+
 ## S7 চালু, বাকি তিনটে বন্ধ
 
 S7 এখন experiment হিসেবে চালু। Backtest হয়নি, কারণ ফ্রি historical liquidation data নেই। তাই এটা unproven। Card, `/positions`, আর paper update-এ `🧪 UNPROVEN · no backtest` দেখাবে।

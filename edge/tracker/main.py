@@ -82,6 +82,14 @@ class TrackerService:
         self._processed_sig_ids: deque[str] = deque(maxlen=500)
         self._processed_sig_set: set[str] = set()
 
+    async def on_swing_manage_msg(self, raw_bytes: bytes) -> None:
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(payload, dict):
+                await self.tracker.apply_swing_manage(payload)
+        except Exception as exc:
+            logger.error(f"[TRACKER] Swing manage decode error: {exc}")
+
     async def on_veto_decision_msg(self, raw_bytes: bytes) -> None:
         """Register newly approved candidate signals in PENDING state awaiting fill (P0-08, R10)."""
         self._last_event_ts = time.time()
@@ -496,6 +504,7 @@ async def main() -> None:
 
     # Subscribe to positions queries for Telegram Bridge
     await bus.subscribe("edge.tracker.positions", svc.on_positions_request)
+    await bus.subscribe("edge.swing.manage", svc.on_swing_manage_msg)
 
     logger.info("[TRACKER] Subscribed to veto decisions, execution fills, journal acks, killswitch, and positions queries.")
 

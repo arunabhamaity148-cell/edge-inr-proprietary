@@ -102,6 +102,7 @@ from edge.strategies import (
 from edge.strategies.s9_inr_flow import InrFlowSnapshot, capitulation_tag, long_hurdle_multiplier, shield_alert
 from edge.strategies.s10_macro_session import session_blocks_breakout
 from edge.strategies.confluence import compute_adx_pure
+from edge.strategist.swing_runtime import SwingRuntime, apply_v1_venue_gate, swing_flags_on
 
 logger = setup_logger("edge.strategist")
 _S1_COOLDOWN_TS: dict[tuple[int, str], float] = {}
@@ -194,6 +195,9 @@ class StrategistService:
         self._last_liq_ts: float = 0.0
         self.micro_tracker = MicrostructureTracker()
         self.kill_funnel = KillFunnelTracker()
+        self._swing = SwingRuntime(self)
+        self._e2_top5: set[str] = set()
+        self._latest_depth_5bps: dict[str, float] = {}
 
         self._last_event_ts = time.time()
 
@@ -688,6 +692,7 @@ class StrategistService:
                 logger.warning(f"[MFE_MAE] update_price failed for {_pair}: {_exc}")
         if not ring.push_bar(bar):
             return
+        self._swing.record_1h(bar, norm)
         edges = getattr(self.config, "edges_2027", None)
         if (
             edges is not None
@@ -708,7 +713,9 @@ class StrategistService:
         # 5m bars stay off this path so S1/S3/S5/S6 cadence does not change.
         if bar.timeframe in ("1m", "15m", "1h"):
             await self._evaluate_scanners(bar, norm)
-        elif (
+        if bar.timeframe == "1h":
+            await self._swing.on_live_1h(bar, norm)
+        if (
             bar.timeframe == "5m"
             and (bar.venue or "").strip().lower() == "binance"
             and edges is not None
@@ -779,12 +786,17 @@ class StrategistService:
         """Fetch 5-TF REST klines, silently warm up rings, and drain seam buffer."""
         self._bootstrapping = True
         try:
+            swing_on = bool(
+                getattr(getattr(self.config, "edges_swing_2027", None), "e1_donchian_6h_enabled", False)
+                or getattr(getattr(self.config, "edges_swing_2027", None), "e2_ctrend_1d_enabled", False)
+            )
             backfilled = await bootstrap_klines(
                 symbols=symbols,
                 timeframes=timeframes,
                 base_url=base_url,
                 env=env,
                 force_fetch=force_fetch,
+                limit_overrides={"1h": 1300} if swing_on else None,
             )
 
             # Replay 4h -> 1h -> 15m -> 5m -> 1m chronologically in strict silent mode
@@ -1306,6 +1318,8 @@ class StrategistService:
     ) -> None:
         """Apply 14 Quantitative Edges, Crowding Orthogonalization, Dynamic Sizing, and EV Hurdle before emitting."""
         self.kill_funnel.record(raw_cand.strat, "CANDIDATE_RAW")
+        if not await apply_v1_venue_gate(self, raw_cand, norm_sym):
+            return
         # _mfe_record_hook
         try:
             _trk = self._get_mfe_tracker()
@@ -1934,6 +1948,8 @@ async def main() -> None:
         await bus.subscribe("v2.liq.>", svc.on_liq_msg)
     if edges is not None and bool(getattr(edges, "s9_inr_flow_enabled", False)):
         await bus.subscribe("v2.inrflow", svc.on_inr_flow_msg)
+    if swing_flags_on(cfg):
+        logger.info("[STRATEGIST] Swing flags are on. 1h history rings stay bounded at 1400 bars.")
     await bus.subscribe(SUBJECT_CMD_KILLSWITCH, svc.on_killswitch_msg, deliver_policy="last")
     await bus.subscribe(SUBJECT_CMD_RISK_OVERRIDE, svc.on_risk_override_msg, deliver_policy="last")
 

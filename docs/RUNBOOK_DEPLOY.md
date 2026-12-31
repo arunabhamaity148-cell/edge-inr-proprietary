@@ -86,6 +86,42 @@ journalctl -u edge-veto -n 80 --no-pager | grep -E "10012|10104|creating store|c
 
 `error creating store for consumer` আর না থাকলে, আর `Falling back to core subscribe` না উঠলে, store ঠিক আছে।
 
+## PR #17 মার্জের পর
+
+Swing package যোগ হয়েছে। সব নতুন flag `false`। তাই চালু strategy-র আচরণ বদলায় না। নতুন code load হয়।
+
+Tag একবারই কর, pull-এর আগে। Pull হয়ে গেলে `sudo git tag -f pre-pr17` আর চালাস না।
+
+amd-micro-1:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr17 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-strategist
+journalctl -u edge-strategist -n 80 --no-pager | grep -E "Swing flags|S7|Bootstrap"
+```
+
+Flag বন্ধ থাকলে `Swing flags are on` দেখা উচিত না। S7 আগের মতো চলবে।
+
+amd-micro-2:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr17 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-tracker
+sudo systemctl restart edge-tg
+journalctl -u edge-tracker -n 40 --no-pager | grep -E "TRACKER|Swing"
+```
+
+Rollback:
+
+```bash
+sudo git checkout pre-pr17
+sudo systemctl restart edge-strategist
+sudo systemctl restart edge-tracker
+sudo systemctl restart edge-tg
+```
+
+Unit file copy করিস না।
+
 ## PR #16 মার্জের পর
 
 S7 এখন closed Binance 5m bar-এ চলে। আগে flag চালু থাকলেও scanner চলত না। S1, S3, S5, S6-এর cadence বদলায়নি। Gate, budget, Q-floor, `max_daily_signals` বদলায়নি। S8, S9, S10 বন্ধ।

@@ -52,6 +52,19 @@ class EvalCurator:
     def __init__(self, config: EdgeConfig) -> None:
         self.config = config
 
+    def _x4_hint(self, candidate: Candidate) -> str:
+        flag = getattr(getattr(self.config, "execution_card_2027", None), "x4_order_type_hint_enabled", False)
+        if not flag:
+            return ""
+        mid = 0.5 * (float(candidate.entry_lo) + float(candidate.entry_hi))
+        cap_lo = mid * (1.0 - 0.0010)
+        cap_hi = mid * (1.0 + 0.0010)
+        return (
+            f"X4 hint: collared marketable limit within ±10 bps "
+            f"({format_price(cap_lo)}–{format_price(cap_hi)}). Do not chase. "
+            f"TP1 as post-only maker.\n"
+        )
+
     def validate_candidate(self, candidate: Candidate) -> tuple[bool, str]:
         """Verify mathematical integrity and price sanity of a Candidate."""
         if candidate.entry_lo <= 0 or candidate.entry_hi <= 0:
@@ -196,6 +209,10 @@ class EvalCurator:
             strat_badge = "🎯 S6-ORB"
         elif "S7" in strat_upper:
             strat_badge = "🎯 S7-CASCADE"
+        elif strat_upper.startswith("E1"):
+            strat_badge = "🎯 E1-DONCHIAN"
+        elif strat_upper.startswith("E2"):
+            strat_badge = "🎯 E2-CTREND"
         elif "S8" in strat_upper:
             strat_badge = "🎯 S8-FUNDING-OI"
         elif "S10" in strat_upper:
@@ -399,6 +416,8 @@ class EvalCurator:
             f" · {regime_badge} · TTL <code>{c.ttl_s}s</code>\n"
             f"{skip_line}"
             f"{'🧪 UNPROVEN · no backtest' + chr(10) if 'S7' in c.strat.upper() else ''}"
+            f"{'🧪 PAPER · swing' + chr(10) if c.strat.upper().startswith(('E1', 'E2')) else ''}"
+            f"{self._x4_hint(c)}"
             f"Paper track at card prices. Not your live fill.\n"
             f"Manual CoinDCX / Delta India only. No auto-order."
         )
