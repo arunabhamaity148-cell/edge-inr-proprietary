@@ -86,6 +86,38 @@ journalctl -u edge-veto -n 80 --no-pager | grep -E "10012|10104|creating store|c
 
 `error creating store for consumer` আর না থাকলে, আর `Falling back to core subscribe` না উঠলে, store ঠিক আছে।
 
+## PR #16 মার্জের পর
+
+S7 এখন closed Binance 5m bar-এ চলে। আগে flag চালু থাকলেও scanner চলত না। S1, S3, S5, S6-এর cadence বদলায়নি। Gate, budget, Q-floor, `max_daily_signals` বদলায়নি। S8, S9, S10 বন্ধ।
+
+Tag একবারই কর, pull-এর আগে। Pull হয়ে গেলে `sudo git tag -f pre-pr16` আর চালাস না। তাহলে tag নতুন HEAD-এ চলে যায়, rollback পুরনো code-এ ফেরে না। আগে `pre-pr15` এভাবেই সরে গিয়েছিল।
+
+amd-micro-1:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr16 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-strategist
+```
+
+প্রায় ১০ মিনিট পর, দুটো 5m bar বন্ধ হওয়ার সময়:
+
+```bash
+journalctl -u edge-strategist --since "15 min ago" --no-pager | grep -E "S7|cascade|liq|LIQ_STREAM|fail-closed"
+```
+
+`S7 fail-closed` বা `S7_SKIP_LIQ_STREAM_STALE` দেখা উচিত, যদি `forceOrder` ১৫ মিনিট চুপ থাকে। Stream চালু থাকলে অন্য `S7_SKIP_` কারণ উঠতে পারে। কোনো S7 লাইন না থাকলে scanner এখনও চলছে না।
+
+`edge-ingest`, `edge-features`, আর amd-micro-2 এই PR-এ restart লাগে না।
+
+Rollback:
+
+```bash
+sudo git checkout pre-pr16
+sudo systemctl restart edge-strategist
+```
+
+Unit file copy করিস না।
+
 ## PR #15 মার্জের পর
 
 S2-SWEEP পুরোপুরি সরানো। S1, S3, S5, S6 চলে। S7 চালু। S8, S9, S10 বন্ধ। Gate, budget, Q-floor, `max_daily_signals` বদলায়নি। পুরনো S2 paper row DB-তে থাকে, tracker close পর্যন্ত চালায়। পুরনো YAML-এর S2 key ignore হয়, WARNING ওঠে।

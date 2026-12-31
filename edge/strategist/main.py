@@ -704,9 +704,20 @@ class StrategistService:
                 self._warmup_intraday_scanners(bar, norm)
             return
 
-        # Evaluate strategies on 1m (S1 OU basis), 15m (S3-S6), or 1h bar closures
+        # Evaluate strategies on 1m (S1 OU basis), 15m (S3-S6), or 1h bar closures.
+        # 5m bars stay off this path so S1/S3/S5/S6 cadence does not change.
         if bar.timeframe in ("1m", "15m", "1h"):
             await self._evaluate_scanners(bar, norm)
+        elif (
+            bar.timeframe == "5m"
+            and (bar.venue or "").strip().lower() == "binance"
+            and edges is not None
+            and (
+                bool(getattr(edges, "s7_cascade_enabled", False))
+                or bool(getattr(edges, "s10_macro_session_enabled", False))
+            )
+        ):
+            await self._evaluate_5m_edges(bar, norm)
 
     def _get_mfe_tracker(self) -> MfeMaeTracker | None:
         t = getattr(self, "_mfe_tracker", None)
@@ -1063,7 +1074,66 @@ class StrategistService:
                     candidates.append(c6)
 
         edges = getattr(self.config, "edges_2027", None)
-        if edges is not None and bool(getattr(edges, "s7_cascade_enabled", False)) and is_binance_bar and bar.timeframe == "5m":
+        if edges is not None and bool(getattr(edges, "s8_funding_oi_enabled", False)) and is_binance_bar and bar.timeframe in ("15m", "1h"):
+            tail_1h_s8 = ring_1h.tail(ring_1h.n)
+            feat_1h_s8 = feat_1h
+            atr_1h_s8 = feat_1h_s8.atr_14 if (feat_1h_s8 and feat_1h_s8.atr_14 > 0) else 0.0
+            c8 = self.s8_scanner.evaluate(
+                pair=bar.symbol,
+                highs_1h=tail_1h_s8[:, 2] if len(tail_1h_s8) else np.array([]),
+                lows_1h=tail_1h_s8[:, 3] if len(tail_1h_s8) else np.array([]),
+                closes_1h=tail_1h_s8[:, 4] if len(tail_1h_s8) else np.array([]),
+                binance_funding=self._fresh_funding("binance", norm_sym),
+                coindcx_funding=self._fresh_funding("coindcx", norm_sym),
+                delta_funding=self._fresh_funding("delta", norm_sym),
+                oi_hist=list(self._oi_history.get(norm_sym, [])),
+                atr_1h=atr_1h_s8,
+                atr_15=feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0,
+                now_ms=bar.close_ts or int(time.time() * 1000),
+                risk_cfg=self.config.risk,
+                skip_cb=lambda reason: self.kill_funnel.record("S8-FUNDING-OI", reason),
+            )
+            if c8:
+                candidates.append(c8)
+
+        await self._publish_scanner_candidates(
+            candidates,
+            bar,
+            norm_sym,
+            tail_15m,
+            tail_1h,
+            regime,
+            micro_snap,
+            edges,
+        )
+
+    async def _evaluate_5m_edges(self, bar: Bar, norm_sym: str) -> None:
+        """Run S7/S10 on a closed Binance 5m bar. Does not run S1/S3/S5/S6."""
+        edges = getattr(self.config, "edges_2027", None)
+        if edges is None:
+            return
+        ring_15m = self._get_bar_ring(f"{bar.venue}:{norm_sym}:15m")
+        ring_1h = self._get_bar_ring(f"{bar.venue}:{norm_sym}:1h")
+        tail_15m = ring_15m.tail(ring_15m.n)
+        tail_1h = ring_1h.tail(ring_1h.n)
+        feat_4h = self.get_features(norm_sym, timeframe="4h", venue=bar.venue)
+        feat_1h = self.get_features(norm_sym, timeframe="1h", venue=bar.venue)
+        trend = feat_4h.trend_state if feat_4h else (feat_1h.trend_state if feat_1h else "CHOP")
+        vol = feat_4h.vol_state if feat_4h else (feat_1h.vol_state if feat_1h else "VOL_MED")
+        ema50 = feat_4h.ema_50 if feat_4h else (feat_1h.ema_50 if feat_1h else bar.close)
+        ema200 = feat_4h.ema_200 if feat_4h else (feat_1h.ema_200 if feat_1h else bar.close)
+        slope_4h = ((ema50 - ema200) / ema200) if ema200 > 0 else 0.0
+        regime = RegimeState(
+            trend=trend,
+            vol=vol,
+            ema50=ema50,
+            ema200=ema200,
+            slope=slope_4h,
+            rvol_percentile=0.5,
+        )
+        candidates: list[Candidate] = []
+
+        if bool(getattr(edges, "s7_cascade_enabled", False)):
             # UNCALIBRATED: forceOrder is event-driven, but a silent stream for 15 minutes is treated as dropped.
             if self._last_liq_ts <= 0.0 or (time.time() - self._last_liq_ts) > 900.0:
                 self.kill_funnel.record("S7-CASCADE", "S7_SKIP_LIQ_STREAM_STALE")
@@ -1096,29 +1166,7 @@ class StrategistService:
                 else:
                     self.kill_funnel.record("S7-CASCADE", "S7_SKIP_MISSING_BARS")
 
-        if edges is not None and bool(getattr(edges, "s8_funding_oi_enabled", False)) and is_binance_bar and bar.timeframe in ("15m", "1h"):
-            tail_1h_s8 = ring_1h.tail(ring_1h.n)
-            feat_1h_s8 = feat_1h
-            atr_1h_s8 = feat_1h_s8.atr_14 if (feat_1h_s8 and feat_1h_s8.atr_14 > 0) else 0.0
-            c8 = self.s8_scanner.evaluate(
-                pair=bar.symbol,
-                highs_1h=tail_1h_s8[:, 2] if len(tail_1h_s8) else np.array([]),
-                lows_1h=tail_1h_s8[:, 3] if len(tail_1h_s8) else np.array([]),
-                closes_1h=tail_1h_s8[:, 4] if len(tail_1h_s8) else np.array([]),
-                binance_funding=self._fresh_funding("binance", norm_sym),
-                coindcx_funding=self._fresh_funding("coindcx", norm_sym),
-                delta_funding=self._fresh_funding("delta", norm_sym),
-                oi_hist=list(self._oi_history.get(norm_sym, [])),
-                atr_1h=atr_1h_s8,
-                atr_15=feat_bar.atr_14 if (feat_bar and feat_bar.atr_14 > 0) else 0.0,
-                now_ms=bar.close_ts or int(time.time() * 1000),
-                risk_cfg=self.config.risk,
-                skip_cb=lambda reason: self.kill_funnel.record("S8-FUNDING-OI", reason),
-            )
-            if c8:
-                candidates.append(c8)
-
-        if edges is not None and bool(getattr(edges, "s10_macro_session_enabled", False)) and is_binance_bar and bar.timeframe == "5m":
+        if bool(getattr(edges, "s10_macro_session_enabled", False)):
             ring_5m = self._get_bar_ring(f"{bar.venue}:{norm_sym}:5m")
             tail_5m = ring_5m.tail(ring_5m.n)
             atr_1h_s10 = feat_1h.atr_14 if (feat_1h and feat_1h.atr_14 > 0) else 0.0
@@ -1140,6 +1188,29 @@ class StrategistService:
             else:
                 self.kill_funnel.record("S10-MACRO-SESSION", "S10_SKIP_MISSING_BARS")
 
+        await self._publish_scanner_candidates(
+            candidates,
+            bar,
+            norm_sym,
+            tail_15m,
+            tail_1h,
+            regime,
+            None,
+            edges,
+        )
+
+    async def _publish_scanner_candidates(
+        self,
+        candidates: list[Candidate],
+        bar: Bar,
+        norm_sym: str,
+        tail_15m: np.ndarray,
+        tail_1h: np.ndarray,
+        regime: RegimeState,
+        micro_snap: MicrostructureSnapshot | None,
+        edges: Any,
+    ) -> None:
+        """Send scanner candidates through the shared veto, budget, B0, and publish path."""
         for raw_cand in candidates:
             if (
                 edges is not None
@@ -1776,7 +1847,7 @@ class StrategistService:
 
 
 async def main() -> None:
-    logger.info("[STRATEGIST] Starting S1-S3/S5-S6 Strategy Scanner Engine...")
+    logger.info("[STRATEGIST] Starting S1/S3/S5/S6 strategy scanner engine (S7 on closed 5m bars when enabled)...")
     gc.set_threshold(1000, 12, 12)
 
     cfg = load_config()

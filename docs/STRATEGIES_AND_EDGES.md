@@ -192,6 +192,8 @@ Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
 
 S7 এখন experiment হিসেবে চালু। Backtest হয়নি, কারণ ফ্রি historical liquidation data নেই। তাই এটা unproven। Card, `/positions`, আর paper update-এ `🧪 UNPROVEN · no backtest` দেখাবে।
 
+S7 শুধু Binance-এর closed 5m bar-এ চলে। PR #14-এর পর থেকে এই পথ বন্ধ ছিল: `_process_bar` 5m bar-কে `_evaluate_scanners`-এ পাঠাত না, আর S7 ব্লক 5m চাইত। তাই journal-এ S7 skipও ওঠেনি। এখন 5m bar আলাদা পথে S7 চালায়। S1, S3, S5, S6-এর 1m/15m/1h cadence বদলায়নি। Candidate এলে পুরনো veto, budget, B0, confluence, calibration দিয়েই যায়।
+
 ```yaml
 edges_2027:
   s7_cascade_enabled: true
