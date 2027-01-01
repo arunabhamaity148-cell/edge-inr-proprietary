@@ -113,6 +113,18 @@ def _norm_sym(sym: str, venue: str | None = None) -> str:
     return InstrumentRegistry.to_canonical(sym, venue=venue).lower()
 
 
+async def _warm_get(session: Any, url: str, params: dict[str, Any]) -> Any:
+    """GET JSON for warm-start. A failed response returns None and does not raise."""
+    try:
+        timeout = __import__("aiohttp").ClientTimeout(total=8.0)
+        async with session.get(url, params=params, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return await resp.json()
+    except Exception:
+        return None
+
+
 def calculate_14_edges_weighted_score(
     e_i1: float = 0.0,
     e_i2: float = 0.0,
@@ -162,6 +174,7 @@ class StrategistService:
         self._latest_features: dict[tuple[str, str, str], tuple[float, FeatureEvent]] = {}
         self._latest_features_by_sym: dict[str, tuple[float, FeatureEvent]] = {}
         self._latest_funding: dict[str, float] = {}
+        self._next_funding_ts: dict[str, float] = {}
         self._funding_history: dict[str, deque[float]] = {}
         self._last_funding_sample_ts: dict[str, float] = {}
         self._latest_mark: dict[str, MarkPriceEvent] = {}
@@ -804,13 +817,20 @@ class StrategistService:
                 getattr(getattr(self.config, "edges_swing_2027", None), "e1_donchian_6h_enabled", False)
                 or getattr(getattr(self.config, "edges_swing_2027", None), "e2_ctrend_1d_enabled", False)
             )
+            limit_overrides: dict[str, int] = {}
+            if swing_on:
+                limit_overrides["1h"] = 1300
+            if bool(getattr(self.config, "warmstart_enabled", True)):
+                from edge.strategist.warmstart import TAKER_5M_LIMIT
+
+                limit_overrides["5m"] = TAKER_5M_LIMIT
             backfilled = await bootstrap_klines(
                 symbols=symbols,
                 timeframes=timeframes,
                 base_url=base_url,
                 env=env,
                 force_fetch=force_fetch,
-                limit_overrides={"1h": 1300} if swing_on else None,
+                limit_overrides=limit_overrides or None,
             )
 
             # Replay 4h -> 1h -> 15m -> 5m -> 1m chronologically in strict silent mode
@@ -848,9 +868,154 @@ class StrategistService:
                 f"[STRATEGIST] Seam buffer drained: {drained_count} bars processed, "
                 f"{len(self._pending_live_bars) - drained_count} stale/duplicate bars dropped."
             )
+            if bool(getattr(self.config, "warmstart_enabled", True)):
+                await self.warmstart_after_bootstrap(backfilled, symbols, base_url, env, force_fetch)
         finally:
             self._pending_live_bars.clear()
             self._bootstrapping = False
+
+    def persist_s7_state(self) -> None:
+        """Write S7 buckets. A write failure is logged and never raises."""
+        if not bool(getattr(self.config, "warmstart_enabled", True)):
+            return
+        try:
+            from edge.strategist.warmstart import S7_STATE_PATH, save_s7_state
+
+            save_s7_state(S7_STATE_PATH, self.s7_scanner._buckets, self._last_liq_ts)
+        except Exception as exc:
+            logger.warning("[WARMSTART] S7 state write failed: %s", exc)
+
+    def restore_s7_state(self) -> tuple[int, int]:
+        """Load fresh S7 buckets. Corrupt or stale files start cold."""
+        from edge.strategist.warmstart import S7_BUCKET_MAXLEN, S7_STATE_PATH, load_s7_state
+
+        buckets, last_liq, gap_s, status = load_s7_state(S7_STATE_PATH)
+        if status == "restored":
+            restored = 0
+            for key, values in buckets.items():
+                self.s7_scanner._buckets[key] = deque(values, maxlen=S7_BUCKET_MAXLEN)
+                restored += len(values)
+            if last_liq > 0.0:
+                self._last_liq_ts = last_liq
+            logger.info("[WARMSTART] S7 buckets restored=%s gap=%ss", restored, gap_s)
+            return restored, gap_s
+        if status in ("stale", "corrupt"):
+            logger.warning("[WARMSTART] S7 state %s; starting buckets cold (gap=%ss)", status, gap_s)
+        return 0, gap_s
+
+    async def warmstart_after_bootstrap(
+        self,
+        backfilled: dict[tuple[str, str], list[Bar]],
+        symbols: list[str],
+        base_url: str,
+        env: str,
+        force_fetch: bool,
+    ) -> None:
+        """Warm taker, funding, OI, S7 buckets, and Binance basis after kline replay."""
+        import sys
+
+        import aiohttp
+
+        from edge.ingest.backfill import _clean_binance_symbol
+        from edge.strategist.warmstart import (
+            BASIS_1M_LIMIT,
+            FUNDING_LIMIT,
+            OI_HIST_LIMIT,
+            basis_from_mark_index,
+            parse_funding_rates,
+            parse_oi_hist,
+            parse_premium_index,
+            rebuild_taker_5m,
+            warmstart_request_weight,
+        )
+
+        taker_n = 0
+        for (sym, tf), bars in backfilled.items():
+            if tf != "5m":
+                continue
+            norm = _norm_sym(sym, venue="binance")
+            self._taker_5m[norm] = rebuild_taker_5m(bars)
+            taker_n += len(self._taker_5m[norm])
+
+        s7_n, gap_s = self.restore_s7_state()
+        funding_n = 0
+        oi_n = 0
+        basis_n = 0
+        basis_note = "cold"
+        skip_rest = env in ("test", "backtest") or ("pytest" in sys.modules and not force_fetch)
+        if not skip_rest:
+            clean = [_clean_binance_symbol(sym) for sym in symbols]
+            timeout = aiohttp.ClientTimeout(total=20.0)
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    premium = parse_premium_index(
+                        await _warm_get(session, f"{base_url.rstrip('/')}/fapi/v1/premiumIndex", {})
+                    )
+                    now = time.time()
+                    for sym, row in premium.items():
+                        norm = _norm_sym(sym, venue="binance")
+                        self._latest_funding[norm] = row["funding_rate"]
+                        self._venue_funding[("binance", norm)] = (row["funding_rate"], now)
+                        self._next_funding_ts[norm] = row["next_funding_ts"]
+                    for sym in clean:
+                        rates = parse_funding_rates(
+                            await _warm_get(
+                                session,
+                                f"{base_url.rstrip('/')}/fapi/v1/fundingRate",
+                                {"symbol": sym, "limit": FUNDING_LIMIT},
+                            )
+                        )
+                        if rates:
+                            norm = _norm_sym(sym, venue="binance")
+                            self._funding_history[norm] = deque(rates, maxlen=1440)
+                            funding_n += len(rates)
+                        oi_rows = parse_oi_hist(
+                            await _warm_get(
+                                session,
+                                f"{base_url.rstrip('/')}/futures/data/openInterestHist",
+                                {"symbol": sym, "period": "5m", "limit": OI_HIST_LIMIT},
+                            )
+                        )
+                        if oi_rows:
+                            norm = _norm_sym(sym, venue="binance")
+                            self._oi_history[norm] = deque(oi_rows[-300:], maxlen=300)
+                            self._latest_oi[norm] = oi_rows[-1][1]
+                            self._latest_oi_ts[norm] = oi_rows[-1][0]
+                            oi_n += len(self._oi_history[norm])
+                        mark_rows = await _warm_get(
+                            session,
+                            f"{base_url.rstrip('/')}/fapi/v1/markPriceKlines",
+                            {"symbol": sym, "interval": "1m", "limit": BASIS_1M_LIMIT},
+                        )
+                        index_rows = await _warm_get(
+                            session,
+                            f"{base_url.rstrip('/')}/fapi/v1/indexPriceKlines",
+                            {"pair": sym, "interval": "1m", "limit": BASIS_1M_LIMIT},
+                        )
+                        basis = basis_from_mark_index(mark_rows, index_rows)
+                        if basis:
+                            norm = _norm_sym(sym, venue="binance")
+                            self._basis_history[norm] = deque(basis[-500:], maxlen=500)
+                            basis_n += len(self._basis_history[norm])
+                    if basis_n:
+                        basis_note = str(basis_n)
+            except Exception as exc:
+                logger.warning("[WARMSTART] REST warm-start failed: %s", exc)
+        swing_on = bool(
+            getattr(getattr(self.config, "edges_swing_2027", None), "e1_donchian_6h_enabled", False)
+            or getattr(getattr(self.config, "edges_swing_2027", None), "e2_ctrend_1d_enabled", False)
+        )
+        weight = warmstart_request_weight(len(symbols), swing_1h=swing_on)
+        logger.info(
+            "[WARMSTART] taker=%s funding=%s oi=%s s7_buckets=%s (gap=%ss) basis=%s weight=%s coindcx_basis=cold",
+            taker_n,
+            funding_n,
+            oi_n,
+            s7_n,
+            gap_s,
+            basis_note,
+            weight,
+        )
 
     async def _evaluate_scanners(self, bar: Bar, norm_sym: str) -> None:
         ring_15m = self._get_bar_ring(f"{bar.venue}:{norm_sym}:15m")
@@ -2006,19 +2171,49 @@ async def main() -> None:
                 logger.warning(f"[STRATEGIST] Kill-funnel loop error: {f_err}")
 
     funnel_task = asyncio.create_task(_funnel_flush_loop())
+
+    async def _s7_persist_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(300.0)
+                svc.persist_s7_state()
+            except asyncio.CancelledError:
+                break
+            except Exception as persist_err:
+                logger.warning("[WARMSTART] S7 persist loop error: %s", persist_err)
+
+    persist_task = asyncio.create_task(_s7_persist_loop())
     stop_event = asyncio.Event()
+
+    def _on_shutdown_signal(sig_name: str) -> None:
+        logger.info("[STRATEGIST] Received %s. Saving S7 state.", sig_name)
+        svc.persist_s7_state()
+        stop_event.set()
+
+    loop = asyncio.get_running_loop()
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(__import__("signal"), sig_name, None)
+        if sig is not None:
+            try:
+                loop.add_signal_handler(sig, lambda s=sig_name: _on_shutdown_signal(s))
+            except (NotImplementedError, RuntimeError):
+                pass
 
     try:
         await stop_event.wait()
     except asyncio.CancelledError:
         logger.info("[STRATEGIST] Service shutdown requested.")
+        svc.persist_s7_state()
     finally:
+        if persist_task and not persist_task.done():
+            persist_task.cancel()
         if funnel_task and not funnel_task.done():
             funnel_task.cancel()
             try:
                 await asyncio.wait_for(funnel_task, timeout=1.0)
             except (TimeoutError, asyncio.CancelledError) as exc:
                 _ = exc
+        svc.persist_s7_state()
         await svc.flush_kill_funnel()
         if fx_task and not fx_task.done():
             fx_task.cancel()

@@ -86,6 +86,31 @@ journalctl -u edge-veto -n 80 --no-pager | grep -E "10012|10104|creating store|c
 
 `error creating store for consumer` আর না থাকলে, আর `Falling back to core subscribe` না উঠলে, store ঠিক আছে।
 
+## PR #20 মার্জের পর
+
+Strategist restart-এর পর warm-start চালু। Flag, gate, budget, risk বদলায়নি।
+
+Tag একবারই কর, pull-এর আগে। Pull হয়ে গেলে `sudo git tag -f pre-pr20` আর চালাস না।
+
+amd-micro-1:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr20 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-strategist
+journalctl -u edge-strategist --since "10 min ago" --no-pager | grep -E "WARMSTART|S7 state|Bootstrap"
+```
+
+`[WARMSTART]` লাইন দেখা উচিত। `/var/lib/edge/state` না থাকলে strategist নিজে বানায়। User `trader`, directory `ubuntu:trader` mode `775`। Unit file copy করিস না।
+
+amd-micro-2 restart লাগে না।
+
+Rollback:
+
+```bash
+sudo git checkout pre-pr20
+sudo systemctl restart edge-strategist
+```
+
 ## PR #18 মার্জের পর
 
 Paper swing flag চালু। Enforce, V5, আর E1 X2 বন্ধ। Gate, budget, risk বদলায়নি।

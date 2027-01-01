@@ -253,3 +253,7 @@ vetoes_swing_2027:
 
 execution_card_2027:
   x4_order_type_hint_enabled: true
+
+# After a strategist restart, rebuild taker, funding, OI, S7 buckets, and Binance basis.
+# Does not change gates, budget, or risk. Set false to start those buffers cold.
+warmstart_enabled: true

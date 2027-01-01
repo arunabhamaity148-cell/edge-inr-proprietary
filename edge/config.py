@@ -344,6 +344,7 @@ class EdgeConfig:
     edges_swing_2027: EdgesSwing2027Config = field(default_factory=EdgesSwing2027Config)
     vetoes_swing_2027: VetoesSwing2027Config = field(default_factory=VetoesSwing2027Config)
     execution_card_2027: ExecutionCard2027Config = field(default_factory=ExecutionCard2027Config)
+    warmstart_enabled: bool = True  # Rebuild cold scanner state after a strategist restart
     default_usdt_inr: float = 90.0  # Live fallback USDT/INR FX rate (P1-13)
 
 
