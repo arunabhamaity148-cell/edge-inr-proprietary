@@ -303,21 +303,34 @@ S2 আর S4-এর scanner file আর নেই।
 | ID | নাম | Timeframe | Status | Flag | Backtest |
 |---|---|---|---|---|---|
 | S1 | Basis Snap | 1m basis | LIVE paper signal | আলাদা off flag নেই, scanner চালু | Live CoinDCX mid লাগে, তাই পুরনো candle দিয়ে honest backtest হয় না |
-| S2 | Sweep | 15m | REMOVED PR #15 | scanner file নেই | ৫৯৮৪ trade, net `−0.218R`, খরচের আগে `−0.060R`, 95% CI `[−0.245, −0.191]` |
-| S3 | Coil Release | 15m | LIVE paper signal | আলাদা off flag নেই | docs-এ net R নেই। Verdict INCONCLUSIVE |
+| S2 | Sweep | 15m | REMOVED PR #15 | scanner file নেই | uncapped: ৫৯৮৪ trade, net `−0.218R`, CI `[−0.245, −0.191]`। 3/day + G01/G14: ২৮০৫ trade, `−564R` |
+| S3 | Coil Release | 15m | LIVE paper signal | আলাদা off flag নেই | ১৭৪ trade, WR `43.7%`, net `−0.078R`, PF `0.88`, CI `[−0.265, +0.115]` → INCONCLUSIVE |
 | S4 | Positioning | — | REMOVED | `edge/strategies/s4_positioning.py` নেই | scanner সরানো। Soft degrader নাম `S4` আলাদা জিনিস |
-| S5 | VWAP Reclaim | 15m | LIVE paper signal | আলাদা off flag নেই | docs-এ net R নেই। Verdict INCONCLUSIVE |
-| S6 | ORB | 15m session | LIVE paper signal | আলাদা off flag নেই | docs-এ net R নেই। Verdict INCONCLUSIVE |
+| S5 | VWAP Reclaim | 15m | LIVE paper signal | আলাদা off flag নেই | ৫২ trade, WR `48.1%`, net `−0.113R`, PF `0.80`, CI `[−0.394, +0.171]` → INCONCLUSIVE |
+| S6 | ORB | 15m session | LIVE paper signal | আলাদা off flag নেই | ৫১ trade, WR `45.1%`, net `−0.027R`, PF `0.95`, CI `[−0.311, +0.264]` → INCONCLUSIVE |
 | S7 | Cascade | 5m | UNPROVEN experiment, চালু | `edges_2027.s7_cascade_enabled: true` | ফ্রি historical liquidation নেই, backtest হয়নি |
-| S8 | Funding OI | settlement window | OFF | `s8_funding_oi_enabled: false` | চালু না |
+| S8 | Funding OI | settlement window | OFF | `s8_funding_oi_enabled: false` | ৩২ trade, net `+0.158R`, CI `[−0.127, +0.450]` → INCONCLUSIVE। লাভের ৮৮% ২০২২-এ |
 | S9 | INR Flow | poll | OFF | `s9_inr_flow_enabled: false` | signal বানায় না, filter |
-| S10 | Macro Session | event | OFF | `s10_macro_session_enabled: false` | চালু না |
+| S10 | Macro Session | event | OFF | `s10_macro_session_enabled: false` | ৫৭১ trade, net `−0.080R`, PF `0.87` → NO-GO |
 | E1 | Donchian 6h | 6h, 1h থেকে জোড়া | PAPER swing, চালু | `e1_donchian_6h_enabled: true` | X1: net `+0.134R`, PF `1.23`, CI `[-0.035, +0.332]`। CI শূন্যের নিচে নামায় edge প্রমাণ হয় না |
 | E2 | CTREND 1d | 1d, 08:00 UTC | PAPER swing, চালু | `e2_ctrend_1d_enabled: true` | V5 ছাড়া: net `+0.144R`, PF `1.34`, CI `[+0.009, +0.291]`, 2025–26 শুধু `+0.041R` |
-| E3 | — | — | rejected, বানানো হয়নি | repo-তে file নেই | বানানো হয়নি |
-| E5 | — | — | rejected, বানানো হয়নি | repo-তে file নেই | বানানো হয়নি |
+| E3 | Carry-unwind short | — | rejected, বানানো হয়নি | repo-তে file নেই | ৪৪ trade, net `−0.225R`, CI `[−0.508, +0.077]`, ২০২৫–২৬-এ ০ trade |
+| E5 | BTC-dominance alt lag | — | rejected, বানানো হয়নি | repo-তে file নেই | ৫৩ trade, net `+0.223R`, CI `[−0.218, +0.655]`। ৫৩টার মধ্যে ১৬টায় alt BTC hold-কে হারায় |
 
-S3/S5/S6 এখন paper signal দেয়। এই repo-র docs-এ ওদের net R, trade count, বা CI লেখা নেই। তাই এখানে কোনো সংখ্যা বানানো হয়নি।
+### Backtest summary
+
+নিচের সংখ্যা offline backtest। Binance Futures data, `2022-01` থেকে `2026-11`, ১০টা pair, round-trip খরচ `0.22%`, production scanner code আর threshold, কোনো tuning না, একই bar-এ SL আগে, avg net R-এর 95% bootstrap CI। এগুলো CoinDCX fill না। লাভের গ্যারান্টি না।
+
+- S3-COIL: ১৭৪ trade, WR `43.7%`, net avg `−0.078R` (খরচের আগে `+0.072R`), total `−13.57R`, PF `0.88`, CI `[−0.265, +0.115]` → INCONCLUSIVE।
+- S5-VWAP: ৫২ trade, WR `48.1%`, net avg `−0.113R` (gross `+0.036R`), total `−5.89R`, PF `0.80`, CI `[−0.394, +0.171]` → INCONCLUSIVE।
+- S6-ORB: ৫১ trade, WR `45.1%`, net avg `−0.027R` (gross `+0.098R`), total `−1.39R`, PF `0.95`, CI `[−0.311, +0.264]` → INCONCLUSIVE।
+- S2, 3/day budget আর G01/G14 সহ: ২৮০৫ trade, total `−564R`। এটা historical, scanner আগেই সরানো। আগের uncapped হিসাব আলাদা: ৫৯৮৪ trade, net `−0.218R`।
+- S10: ৫৭১ trade, net `−0.080R`, PF `0.87` → NO-GO।
+- S8: ৩২ trade, net `+0.158R`, CI `[−0.127, +0.450]` → INCONCLUSIVE। লাভের ৮৮% শুধু ২০২২-এ।
+- E3 carry-unwind short, rejected: ৪৪ trade, net `−0.225R` (gross `−0.209R`), CI `[−0.508, +0.077]`, ২০২৫–২৬-এ ০ trade।
+- E5 BTC-dominance alt lag, rejected: ৫৩ trade, net `+0.223R`, CI `[−0.218, +0.655]`। Alt শুধু BTC ধরে রাখার চেয়ে ভালো ছিল ৫৩টার মধ্যে ১৬টা window-এ। ২০২৫–২৬ OOS `+0.032R`।
+
+CI-এর নিচের দিক শূন্যের ওপরে না উঠলে strategy live-এ যায় না।
 
 ## ৪. `config/edge.yaml` flag
 

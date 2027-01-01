@@ -4,6 +4,8 @@ Live scanner চারটে: S1, S3, S5, S6। S7 experiment হিসেবে
 
 S2 সরানোর কারণ: ২০২২–২০২৬-এর honest backtest, ১০টা Binance pair, ৫৯৮৪টা trade। গড় `−0.218R`। খরচের আগে `−0.060R`। 95% CI `[−0.245, −0.191]`। প্রতি বছর আর প্রতি pair-এ negative। দিনে ৩টা signal-এর budget-এ অন্য strategy-কে চাপা দিচ্ছিল। তাই owner পুরোপুরি সরাতে বলেছে।
 
+একই offline পদ্ধতিতে, 3/day budget আর G01/G14 সহ S2: ২৮০৫ trade, total `−564R`। এটা historical। Scanner আগেই সরানো।
+
 পুরনো DB row, যেমন `#S2-SHORT-BCHUSDT-...`, মুছিস না। `edge-tracker` সেগুলো close পর্যন্ত track করে। `/positions` আর `/pnl` সেগুলো দেখায়, history-তেও গোনে। নতুন S2 candidate আর আসে না।
 
 S4 সরানোর কারণ: positioning scanner live path-এ আর চালানো হয় না, আর পুরনো unused parameter রেখে লাভ ছিল না। Soft degrader নাম `S4` এখনও `gates.py`-তে আছে। সেটা calibration drift, scanner S4 না। Soft degrader নাম `S2`ও আছে। সেটা fragility, scanner S2 না।
@@ -80,6 +82,18 @@ Session UTC:
 - Sniper চালু থাকলে `s6_ker_10_15m_min: 0.38` আর `s6_body_outside_orb_min: 0.65`
 
 Skip উদাহরণ: `S6_SKIP_OR_WIDTH`, `S6_SKIP_RVOL`, `S6_SKIP_NO_BREAKOUT`, `S6_SKIP_B0_COST`।
+
+## Backtest summary
+
+এগুলো offline backtest। Binance Futures data, `2022-01` থেকে `2026-11`, ১০টা pair, round-trip খরচ `0.22%`, production scanner code আর threshold, tuning না, একই bar-এ SL আগে, avg net R-এর 95% bootstrap CI। CoinDCX fill না। লাভের গ্যারান্টি না।
+
+- S3-COIL: ১৭৪ trade, WR `43.7%`, net avg `−0.078R` (খরচের আগে `+0.072R`), total `−13.57R`, PF `0.88`, CI `[−0.265, +0.115]` → INCONCLUSIVE।
+- S5-VWAP: ৫২ trade, WR `48.1%`, net avg `−0.113R` (gross `+0.036R`), total `−5.89R`, PF `0.80`, CI `[−0.394, +0.171]` → INCONCLUSIVE।
+- S6-ORB: ৫১ trade, WR `45.1%`, net avg `−0.027R` (gross `+0.098R`), total `−1.39R`, PF `0.95`, CI `[−0.311, +0.264]` → INCONCLUSIVE।
+- S8: ৩২ trade, net `+0.158R`, CI `[−0.127, +0.450]` → INCONCLUSIVE। লাভের ৮৮% ২০২২-এ। Flag `false`।
+- S10: ৫৭১ trade, net `−0.080R`, PF `0.87` → NO-GO। Flag `false`।
+- E3 carry-unwind short, rejected, বানানো হয়নি: ৪৪ trade, net `−0.225R` (gross `−0.209R`), CI `[−0.508, +0.077]`, ২০২৫–২৬-এ ০ trade।
+- E5 BTC-dominance alt lag, rejected, বানানো হয়নি: ৫৩ trade, net `+0.223R`, CI `[−0.218, +0.655]`। Alt, BTC hold-কে হারায় ৫৩টার মধ্যে ১৬টা window-এ। ২০২৫–২৬ OOS `+0.032R`।
 
 ## Skip counter কীভাবে `kill_funnel`-এ যায়
 
@@ -197,6 +211,8 @@ Flag: `s8_funding_oi_enabled`। চালু হলে ingest Delta India আ�
 
 India funding না থাকলে `S8_SKIP_MISSING_INDIA_FUNDING`।
 
+Offline backtest: ৩২ trade, net `+0.158R`, CI `[−0.127, +0.450]`, INCONCLUSIVE। লাভের ৮৮% ২০২২-এ। Flag বন্ধ।
+
 ### S9-INR-FLOW
 
 Flag: `s9_inr_flow_enabled`। এটা signal বানায় না। Directional ব্যবহার UNPROVEN।
@@ -219,6 +235,8 @@ Mode A শুধু calendar-এর CPI, FOMC, NFP:
 - TP1 `+1.5R`, TP2 `+3.0R`, time-stop ৬ ঘণ্টা
 
 Mode B: flag চালু থাকলে weekend আর IST `13:30–17:30` চপে S3/S6 candidate আটকায়। Flag বন্ধ থাকলে এই বাধা নেই।
+
+Offline backtest: ৫৭১ trade, net `−0.080R`, PF `0.87`, NO-GO। Flag বন্ধ।
 
 ### Backtest
 
