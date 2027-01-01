@@ -86,6 +86,43 @@ journalctl -u edge-veto -n 80 --no-pager | grep -E "10012|10104|creating store|c
 
 `error creating store for consumer` আর না থাকলে, আর `Falling back to core subscribe` না উঠলে, store ঠিক আছে।
 
+## PR #18 মার্জের পর
+
+Paper swing flag চালু। Enforce, V5, আর E1 X2 বন্ধ। Gate, budget, risk বদলায়নি।
+
+Tag একবারই কর, pull-এর আগে। Pull হয়ে গেলে `sudo git tag -f pre-pr18` আর চালাস না।
+
+amd-micro-1:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr18 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-strategist
+journalctl -u edge-strategist -n 120 --no-pager | grep -E "Swing flags are on|Bootstrap|E1|E2|V1|V4|V7"
+```
+
+`Swing flags are on` আর bootstrap শেষ হওয়া দেখা উচিত। E1 skip ৬ ঘণ্টার close-এর পর, প্রায় ১ ঘণ্টার মধ্যে। E2 পরের 08:00 UTC-তে। V1 shadow log `[V1]` দিয়ে আসে, card আটকায় না।
+
+তাড়াতাড়ি বন্ধ করতে দুটো edge flag `false` কর, তারপর শুধু `edge-strategist` restart কর।
+
+amd-micro-2:
+
+```bash
+cd /opt/edge && sudo git tag -f pre-pr18 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-tg
+```
+
+`edge-tg` X4 লাইন পড়ে, তাই restart লাগে। `edge-tracker` এই PR-এর flag পড়ে না। PR #17-এর tracker code আগে থেকে চালু থাকলে tracker restart লাগে না।
+
+Rollback:
+
+```bash
+sudo git checkout pre-pr18
+sudo systemctl restart edge-strategist
+sudo systemctl restart edge-tg
+```
+
+Unit file copy করিস না।
+
 ## PR #17 মার্জের পর
 
 Swing package যোগ হয়েছে। সব নতুন flag `false`। তাই চালু strategy-র আচরণ বদলায় না। নতুন code load হয়।

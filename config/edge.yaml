@@ -235,20 +235,21 @@ edges_2027:
   s9_inr_flow_enabled: false
   s10_macro_session_enabled: false
 
-# Paper swing package. Every flag stays false until the owner decides.
+# Paper swing package. Owner approved these paper flags.
+# v1 enforce, v5 max-open, and E1 X2 stay false: those gaps would block signals or change R.
 # Thresholds are UNCALIBRATED. Enabling a flag does not loosen the 17 hard gates.
 edges_swing_2027:
-  e1_donchian_6h_enabled: false
+  e1_donchian_6h_enabled: true
   e1_use_x2_partial_be: false
-  e2_ctrend_1d_enabled: false
+  e2_ctrend_1d_enabled: true
 
 vetoes_swing_2027:
-  v1_venue_basis_shadow: false
+  v1_venue_basis_shadow: true
   v1_venue_basis_enforce: false
-  v2_swing_min_sl_floor: false
-  v4_weekend_gate_enabled: false
+  v2_swing_min_sl_floor: true
+  v4_weekend_gate_enabled: true
   v5_swing_max_open_enabled: false
-  v7_funding_carry_gate: false
+  v7_funding_carry_gate: true
 
 execution_card_2027:
-  x4_order_type_hint_enabled: false
+  x4_order_type_hint_enabled: true

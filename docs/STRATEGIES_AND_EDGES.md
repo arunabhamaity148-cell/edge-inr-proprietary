@@ -188,9 +188,13 @@ TTL শেষ:
 Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
 ```
 
-## Swing package, সব flag বন্ধ
+## Swing package, paper চালু
 
-এগুলো paper only। Real CoinDCX fill ৩০টার আগে real money দিস না। Owner নিজে না বললে কোনো flag চালু করিস না।
+এগুলো paper only। Real CoinDCX fill ৩০টার আগে real money দিস না। Owner paper চালু করতে বলেছে।
+
+চালু: `e1_donchian_6h_enabled`, `e2_ctrend_1d_enabled`, `v1_venue_basis_shadow`, `v2_swing_min_sl_floor`, `v4_weekend_gate_enabled`, `v7_funding_carry_gate`, `x4_order_type_hint_enabled`।
+
+বন্ধ রাখা: `e1_use_x2_partial_be`, `v1_venue_basis_enforce`, `v5_swing_max_open_enabled`। Enforce আর V5 চালু করলে এখনকার gap-এ swing signal আটকে যেতে পারে।
 
 `edges_swing_2027`, `vetoes_swing_2027`, `execution_card_2027`। Production YAML-এ এই section না থাকলে সব flag `false` ধরা হয়।
 

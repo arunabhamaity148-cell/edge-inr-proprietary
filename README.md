@@ -43,7 +43,7 @@ amd-micro-1-এ `edge-strategist` (`User=trader`) `/var/lib/edge/edge.db`-এ �
 ## আজকের আসল নিয়ম
 
 - ১৫টা pair, `config/edge.yaml`-এ।
-- Live scanner: S1, S3, S5, S6। S7 experiment চালু। S2 আর S4 পুরোপুরি উঠে গেছে। Swing E1/E2 কোডে আছে, flag বন্ধ।
+- Live scanner: S1, S3, S5, S6। S7 experiment চালু। S2 আর S4 পুরোপুরি উঠে গেছে। Swing E1/E2 paper-এ চালু। Real money না।
 - `send_t2_to_telegram: false`। `FIRE_T2` journal হয়, Telegram-এ যায় না।
 - অন্য `ab_*` flag `false` আছে।
 - Signal card এলে tracker নিজে paper-track করে। ACK বা `/fill` লাগে না।
