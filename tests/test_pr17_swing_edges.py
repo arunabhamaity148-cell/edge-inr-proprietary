@@ -107,8 +107,12 @@ def test_missing_swing_sections_default_false(tmp_path: Path) -> None:
 
 def _svc(**swing) -> StrategistService:
     cfg = load_config("config/edge.yaml")
-    if swing:
-        cfg = replace(cfg, edges_swing_2027=replace(cfg.edges_swing_2027, **swing))
+    off = {
+        "e1_donchian_6h_enabled": False,
+        "e2_ctrend_1d_enabled": False,
+    }
+    off.update(swing)
+    cfg = replace(cfg, edges_swing_2027=replace(cfg.edges_swing_2027, **off))
     svc = StrategistService(AsyncMock(), cfg)
     svc.paused = False
     svc._bootstrapping = False

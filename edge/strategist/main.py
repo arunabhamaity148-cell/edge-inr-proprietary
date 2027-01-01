@@ -327,14 +327,28 @@ class StrategistService:
             logger.debug(f"[STRATEGIST] Could not read killswitch from DB: {e}")
 
     def log_skip_telemetry(self) -> None:
-        """Emit one compact S3/S5/S6 skip line from the in-memory kill-funnel snapshot."""
+        """Emit compact skip lines for live scanners, S7, and swing stages.
+
+        The first line covers S1/S3/S5/S6/S7 skip prefixes. Swing scanner and
+        veto stages go on a second line so the journal stays short.
+        """
         snap = self.kill_funnel.snapshot()
-        parts: list[str] = []
-        for (_day, strat, stage), count in sorted(snap.items()):
-            if strat in ("S3-COIL", "S5-VWAP", "S6-ORB") and str(stage).startswith(("S3_SKIP_", "S5_SKIP_", "S6_SKIP_")):
-                parts.append(f"{stage}={count}")
-        if parts:
+        core: dict[str, int] = {}
+        swing: dict[str, int] = {}
+        core_prefixes = ("S1_SKIP_", "S3_SKIP_", "S5_SKIP_", "S6_SKIP_", "S7_SKIP_")
+        swing_prefixes = ("E1_", "E2_", "E_SKIP_", "V1_", "V2_", "V4_", "V5_", "V7_")
+        for (_day, _strat, stage), count in snap.items():
+            stage_s = str(stage)
+            if stage_s.startswith(core_prefixes):
+                core[stage_s] = core.get(stage_s, 0) + int(count)
+            elif stage_s.startswith(swing_prefixes):
+                swing[stage_s] = swing.get(stage_s, 0) + int(count)
+        if core:
+            parts = [f"{stage}={core[stage]}" for stage in sorted(core)]
             logger.info("[STRATEGIST] skip telemetry %s", " ".join(parts[:40]))
+        if swing:
+            parts = [f"{stage}={swing[stage]}" for stage in sorted(swing)]
+            logger.info("[STRATEGIST] swing/edges telemetry %s", " ".join(parts[:40]))
 
     async def flush_kill_funnel(self) -> int:
         """Flush strategist kill-funnel counters via NATS to Gate node (VPS-B), or local SQLite in single-node/test mode."""

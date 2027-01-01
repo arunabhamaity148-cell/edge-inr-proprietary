@@ -506,7 +506,8 @@ async def test_skip_and_close_commands_state_updates(tmp_path):
     msg.reply.reset_mock()
     await cmd_close(msg, cmd_obj)
     assert msg.reply.called
-    assert "Emergency Close Executed" in msg.reply.call_args[0][0]
+    assert "marked CLOSED" in msg.reply.call_args[0][0]
+    assert "Executed" not in msg.reply.call_args[0][0]
     sig_row_closed = await db.get_signal("SIG-ACT-001")
     assert sig_row_closed is not None
     assert sig_row_closed["state"] == "CLOSED"

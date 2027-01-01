@@ -14,7 +14,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from edge.bus.schemas import Candidate, VetoDecision
 from edge.config import EdgeConfig
-from edge.execution.coindcx_feasibility import evaluate_coindcx_feasibility, format_feasibility_block
+from edge.execution.coindcx_feasibility import evaluate_coindcx_feasibility
 
 
 @dataclass(frozen=True)
@@ -46,6 +46,29 @@ def format_qty(qty: float) -> str:
     return f"{qty:.4f}"
 
 
+MESSAGE_SEPARATOR = "───────────────"
+MESSAGE_FOOTER = (
+    f"{MESSAGE_SEPARATOR}\n"
+    "Arun — Crypto Researcher\n"
+    "Signal only · Not financial advice"
+)
+
+
+def format_r_multiple(r_mult: float) -> str:
+    """Format an R-multiple to two decimals, with an explicit sign."""
+    return f"{float(r_mult):+.2f}R"
+
+
+def tp_r_from_entry_mid(direction: str, entry_mid: float, sl: float, tp: float) -> float:
+    """Exact TP R-multiple from the entry-zone mid and the initial stop."""
+    risk = abs(float(entry_mid) - float(sl))
+    if risk <= 0.0 or float(tp) <= 0.0 or float(entry_mid) <= 0.0:
+        return 0.0
+    if str(direction).upper() == "LONG":
+        return (float(tp) - float(entry_mid)) / risk
+    return (float(entry_mid) - float(tp)) / risk
+
+
 class EvalCurator:
     """Agent A9: Signal Evaluator & Premium Notification Curator."""
 
@@ -64,6 +87,43 @@ class EvalCurator:
             f"({format_price(cap_lo)}–{format_price(cap_hi)}). Do not chase. "
             f"TP1 as post-only maker.\n"
         )
+
+    def _why_bullets(self, candidate: Candidate, decision: VetoDecision) -> list[str]:
+        """Build 2-4 WHY bullets from fields the candidate and veto decision already carry."""
+        bullets: list[str] = []
+        reason = str(candidate.reason or "").strip()
+        if reason:
+            bullets.append(f"• {html.escape(reason)}")
+        regime = str(getattr(candidate, "regime_state", "") or "").strip()
+        if regime:
+            bullets.append(f"• Regime <code>{html.escape(regime)}</code>")
+        subs = decision.sub_scores or candidate.sub_scores
+        if subs is not None and len(bullets) < 4:
+            bullets.append(
+                "• Score "
+                f"setup <code>{float(subs.setup):.2f}</code> · "
+                f"align <code>{float(subs.align):.2f}</code> · "
+                f"regime <code>{float(subs.regime):.2f}</code> · "
+                f"rail <code>{float(subs.rail):.2f}</code>"
+            )
+        rvol = float(getattr(candidate, "rvol_tod", 0.0) or 0.0)
+        bar_dr = float(getattr(candidate, "bar_dr", 0.0) or 0.0)
+        ev_net = float(getattr(candidate, "ev_net", 0.0) or 0.0)
+        if len(bullets) < 4 and (rvol > 0.0 or bar_dr != 0.0 or ev_net != 0.0):
+            bits: list[str] = []
+            if rvol > 0.0:
+                bits.append(f"RVOL <code>{rvol:.2f}</code>")
+            if bar_dr != 0.0:
+                bits.append(f"delta <code>{bar_dr:+.2f}</code>")
+            if ev_net != 0.0:
+                bits.append(f"EV <code>{ev_net:.1f}</code> bps")
+            bullets.append("• " + " · ".join(bits))
+        if decision.passed and len(bullets) < 4:
+            action = html.escape(str(decision.action or "PASS"))
+            bullets.append(f"• Veto <code>{action}</code> · hard gates cleared")
+        if not bullets:
+            bullets.append("• Candidate carried no reason text")
+        return bullets[:4]
 
     def validate_candidate(self, candidate: Candidate) -> tuple[bool, str]:
         """Verify mathematical integrity and price sanity of a Candidate."""
@@ -166,7 +226,10 @@ class EvalCurator:
                 is_valid=False,
                 validation_error="VetoDecision missing candidate",
                 decision=decision,
-                formatted_text=f"🚨 Veto Decision: {html.escape(decision.sig_id)} | Action: {html.escape(decision.action)}",
+                formatted_text=(
+                    f"🚨 Veto Decision: {html.escape(decision.sig_id)} | Action: {html.escape(decision.action)}\n"
+                    f"{MESSAGE_FOOTER}"
+                ),
             )
 
         valid, err = self.validate_candidate(c)
@@ -175,23 +238,14 @@ class EvalCurator:
                 is_valid=False,
                 validation_error=err,
                 decision=decision,
-                formatted_text=f"❌ Signal #{html.escape(c.sig_id)} REJECTED BY A9 (Eval Curator): {html.escape(err)}",
+                formatted_text=(
+                    f"❌ Signal #{html.escape(c.sig_id)} REJECTED BY A9 (Eval Curator): {html.escape(err)}\n"
+                    f"{MESSAGE_FOOTER}"
+                ),
             )
 
         is_long = c.dir.upper() == "LONG"
         dir_emoji = "🟢 LONG" if is_long else "🔴 SHORT"
-
-        # Tier detection
-        is_t1 = getattr(c, "tier", "T2").upper() == "T1" or decision.action in ("FIRE_T1", "FIRE_FULL")
-        if decision.action in ("FIRE_T1", "FIRE_FULL") or is_t1:
-            tier_badge = "🏆 TIER-1 | FIRE T1 (100% Size)"
-        elif decision.action == "FIRE_T3":
-            tier_badge = "🛡️ TIER-3 | FIRE T3 (50% Defensive Size)"
-        elif decision.action == "FIRE_T2":
-            t2_pct = round(decision.size_multiplier * 100) if decision.size_multiplier > 0 else 65
-            tier_badge = f"⚡ TIER-2 | FIRE T2 ({t2_pct}% Size)"
-        else:
-            tier_badge = "⚡ TIER-2"
 
         # Strategy badge
         strat_upper = c.strat.upper()
@@ -220,18 +274,8 @@ class EvalCurator:
         else:
             strat_badge = f"🎯 {html.escape(c.strat)}"
 
-        is_futures = getattr(c, "is_futures", True)
-        contract_type = getattr(c, "contract_type", "perpetual") if is_futures else "spot"
-        if "coindcx" in c.venue.lower():
-            venue_str = f"CoinDCX {contract_type}"
-        elif "binance" in c.venue.lower():
-            venue_str = f"Binance {contract_type}"
-        else:
-            venue_str = f"{html.escape(c.venue.capitalize())} {contract_type}"
-
         # Mid and level calculations
         entry_mid = (c.entry_lo + c.entry_hi) / 2.0
-        risk_dist = abs(entry_mid - c.sl)
 
         tp1 = c.tp[0]
         tp2 = c.tp[1]
@@ -239,26 +283,14 @@ class EvalCurator:
 
         if is_long:
             sl_pct = ((c.sl - entry_mid) / entry_mid) * 100.0 if entry_mid > 0 else 0.0
-            tp1_gain = tp1 - entry_mid
-            tp2_gain = tp2 - entry_mid
-            tp3_gain = tp3 - entry_mid if tp3 > 0 else 0.0
         else:
             sl_pct = ((entry_mid - c.sl) / entry_mid) * 100.0 if entry_mid > 0 else 0.0
-            # Ensure negative display for SL
             sl_pct = -abs(sl_pct)
-            tp1_gain = entry_mid - tp1
-            tp2_gain = entry_mid - tp2
-            tp3_gain = entry_mid - tp3 if tp3 > 0 else 0.0
 
-        tp1_r = (tp1_gain / risk_dist) if risk_dist > 0 else 1.0
-        tp2_r = (tp2_gain / risk_dist) if risk_dist > 0 else 2.0
-        tp3_r = (tp3_gain / risk_dist) if (risk_dist > 0 and tp3 > 0) else 3.0
+        tp1_r = tp_r_from_entry_mid(c.dir, entry_mid, c.sl, tp1)
+        tp2_r = tp_r_from_entry_mid(c.dir, entry_mid, c.sl, tp2)
+        tp3_r = tp_r_from_entry_mid(c.dir, entry_mid, c.sl, tp3) if tp3 > 0.0 else 0.0
 
-        tp1_pct_gain = (tp1_gain / entry_mid) * 100.0 if entry_mid > 0 else 0.0
-        tp2_pct_gain = (tp2_gain / entry_mid) * 100.0 if entry_mid > 0 else 0.0
-        tp3_pct_gain = (tp3_gain / entry_mid) * 100.0 if entry_mid > 0 else 0.0
-
-        # Tranches allocation (P2-4)
         if c.tp_pct and len(c.tp_pct) >= 2:
             tp1_pct = round(c.tp_pct[0] * 100)
             tp2_pct = round(c.tp_pct[1] * 100)
@@ -267,34 +299,6 @@ class EvalCurator:
             tp1_pct = 70 if "S1" in strat_upper else 50
             tp2_pct = 30
             tp3_pct = 0 if "S1" in strat_upper else 20
-
-        # Sizing and Live FX (P1-13)
-        fx_rate = float(getattr(self.config.risk, "default_usdt_inr", 90.0) or 90.0)
-        app_risk_pct = (
-            decision.approved_risk_pct
-            if getattr(decision, "approved_risk_pct", 0.0) > 0.0
-            else (c.risk_pct * decision.size_multiplier)
-        )
-        app_notional = (
-            decision.approved_notional
-            if getattr(decision, "approved_notional", 0.0) > 0.0
-            else (c.notional_inr * decision.size_multiplier)
-        )
-        notional_usd = app_notional if app_notional > 0 else (c.notional_inr if c.notional_inr > 0 else 1000.0)
-        notional_inr = notional_usd * fx_rate
-
-        equity_inr = float(getattr(self.config.risk, "equity_inr", 0.0) or 0.0)
-        if equity_inr > 0.0 and fx_rate > 0.0:
-            equity_usd = round(equity_inr / fx_rate, 2)
-        else:
-            equity_usd = float(getattr(self.config.risk, "equity_usd", 5555.56) or 5555.56)
-        risk_usd = equity_usd * app_risk_pct
-        risk_inr = risk_usd * fx_rate
-
-        base_qty = (notional_usd / entry_mid) if entry_mid > 0 else 0.0
-        qty_str = format_qty(base_qty)
-
-        eff_lev = round(notional_usd / equity_usd, 1) if equity_usd > 0 else (c.leverage if c.leverage > 0 else 1.0)
 
         # Telemetry & Regime
         regime_combined = (
@@ -315,21 +319,8 @@ class EvalCurator:
         else:
             regime_badge = "↔️ RANGE"
 
-        ttl_min = max(1, round(c.ttl_s / 60.0))
-
-        # HTML formatting with dynamic sub-$1 precision
         safe_sig_id = html.escape(str(c.sig_id))
         safe_pair = html.escape(str(c.pair))
-        safe_reason = html.escape(str(c.reason))
-
-        subs = decision.sub_scores
-        score_val = round((decision.conf_raw or 0.84) * 100)
-        inval_raw = getattr(c, "inval", None) or getattr(c, "invalidation", None) or "Adverse break of SL / regime shift"
-        if isinstance(inval_raw, (list, tuple)):
-            inval_str = ", ".join(str(x) for x in inval_raw)
-        else:
-            inval_str = str(inval_raw)
-        safe_inval = html.escape(inval_str)
 
         entry_lo_str = format_price(c.entry_lo)
         entry_hi_str = format_price(c.entry_hi)
@@ -341,50 +332,10 @@ class EvalCurator:
                 max_chase_val = (entry_mid + 0.25 * atr_15_val) if is_long else max(1e-8, entry_mid - 0.25 * atr_15_val)
             else:
                 max_chase_val = (c.entry_hi * 1.0025) if is_long else max(1e-8, c.entry_lo * 0.9975)
-        max_chase_str = format_price(max_chase_val)
         sl_str = format_price(c.sl)
         tp1_str = format_price(tp1)
         tp2_str = format_price(tp2)
-        entry_mid_plain = format_price(entry_mid, include_commas=False)
 
-        # TP levels block (v1.3: single 100% TP1 for Mean-Reversion; omit 0% tranches)
-        tp_lines = [
-            f"🎯 <b>TP1 ({tp1_pct}%):</b> <code>${tp1_str}</code> (<code>+{tp1_pct_gain:.2f}% / +{tp1_r:.1f}R</code>)",
-        ]
-        if tp2 > 0.0 and tp2_pct > 0:
-            tp_lines.append(
-                f"🚀 <b>TP2 ({tp2_pct}%):</b> <code>${tp2_str}</code> (<code>+{tp2_pct_gain:.2f}% / +{tp2_r:.1f}R</code>)"
-            )
-        if tp3 > 0.0 and tp3_pct > 0 and len(c.tp) >= 3:
-            tp3_str = format_price(tp3)
-            tp_lines.append(
-                f"🏁 <b>TP3 ({tp3_pct}%):</b> <code>${tp3_str}</code> (<code>+{tp3_pct_gain:.2f}% / +{tp3_r:.1f}R</code>)"
-            )
-        tp_block = "\n".join(tp_lines)
-
-        pos_inr_str = f"approx. ₹{notional_inr:,.0f}"
-        risk_inr_str = f"approx. ₹{risk_inr:,.0f}"
-
-        # CoinDCX Mobile 10x small-margin cheat-sheet
-        manual_margin_inr = int(getattr(self.config.telegram, "manual_margin_inr", 2000) or 2000)
-        manual_lev = int(getattr(self.config.telegram, "manual_leverage", 10) or 10)
-        half_margin_inr = max(1, manual_margin_inr // 2)
-        liq_dist_frac = max(0.005, (1.0 / max(1, manual_lev)) - 0.005)
-        est_liq_px = (entry_mid * (1.0 - liq_dist_frac)) if is_long else (entry_mid * (1.0 + liq_dist_frac))
-        sl_dist_frac = (risk_dist / entry_mid) if entry_mid > 0 else 0.0
-        lev_warn = " | ⚠️ <b>Reduce Lev to 5x</b>" if sl_dist_frac >= (liq_dist_frac * 0.70) else ""
-        coindcx_line = (
-            f"• <b>CoinDCX {manual_lev}x:</b> Margin <code>₹{manual_margin_inr:,}</code> @ <code>{manual_lev}x</code> "
-            f"| Est. Liq: <code>${format_price(est_liq_px)}</code>{lev_warn}\n"
-            + (
-                f"• 📱 <b>CoinDCX Tip:</b> Single TP1 100% @ +{tp1_r:.1f}R (no split needed on CoinDCX mobile)\n"
-                if tp2_pct <= 0
-                else f"• 📱 <b>CoinDCX Tip:</b> Full target TP1 (+{tp1_r:.1f}R) or 2 split ₹{half_margin_inr:,} orders (Order-1 TP1, Order-2 TP2)\n"
-            )
-        )
-
-        tp3_str = format_price(tp3) if tp3 > 0.0 else "—"
-        rr_txt = f"{tp1_r:.1f}"
         feas = evaluate_coindcx_feasibility(
             pair=c.pair,
             direction=c.dir,
@@ -404,23 +355,64 @@ class EvalCurator:
             if feas.skip_reasons
             else ""
         )
+        tp_lines = [
+            f"TP1 <code>{html.escape(tp1_str)}</code> · <code>{format_r_multiple(tp1_r)}</code>"
+            + (f" · {tp1_pct}%" if tp1_pct > 0 else ""),
+        ]
+        if tp2 > 0.0:
+            tp_lines.append(
+                f"TP2 <code>{html.escape(tp2_str)}</code> · <code>{format_r_multiple(tp2_r)}</code>"
+                + (f" · {tp2_pct}%" if tp2_pct > 0 else "")
+            )
+        if tp3 > 0.0:
+            tp3_str = format_price(tp3)
+            tp_lines.append(
+                f"TP3 <code>{html.escape(tp3_str)}</code> · <code>{format_r_multiple(tp3_r)}</code>"
+                + (f" · {tp3_pct}%" if tp3_pct > 0 else "")
+            )
+        why = self._why_bullets(c, decision)
+        ttl_min = max(1, round(float(c.ttl_s or 0) / 60.0))
+        hold_h = int(c.max_hold_h or 0)
+        if hold_h >= 48 and hold_h % 24 == 0:
+            hold_txt = f"up to {hold_h // 24} days"
+        elif hold_h > 0:
+            hold_txt = f"Max hold {hold_h} h"
+        else:
+            hold_txt = "Max hold n/a"
+        badge = ""
+        if "S7" in strat_upper:
+            badge = "🧪 UNPROVEN · no backtest\n"
+        elif strat_upper.startswith(("E1", "E2")):
+            badge = "🧪 PAPER · swing\n"
+        risk_pct = (
+            float(decision.approved_risk_pct)
+            if float(getattr(decision, "approved_risk_pct", 0.0) or 0.0) > 0.0
+            else float(c.risk_pct or 0.0) * float(decision.size_multiplier or 1.0)
+        )
         card = (
-            f"📡 <b>SIGNAL · AUTO-TRACK</b>\n"
-            f"{dir_emoji} · <b>{safe_pair}</b> · <code>{strat_badge}</code>\n"
+            f"📡 <b>NEW SIGNAL · AUTO-TRACK</b>\n"
+            f"{dir_emoji} · <b>{safe_pair}</b>\n"
+            f"<code>{strat_badge}</code> · {regime_badge}\n"
+            f"{badge}"
             f"#{safe_sig_id}\n"
             f"Entry <code>{html.escape(entry_lo_str)}</code>–<code>{html.escape(entry_hi_str)}</code>"
             f" · mid <code>{html.escape(entry_mid_str)}</code>\n"
-            f"SL <code>{html.escape(sl_str)}</code> · TP1 <code>{html.escape(tp1_str)}</code>"
-            f" · TP2 <code>{html.escape(tp2_str)}</code> · TP3 <code>{html.escape(tp3_str)}</code>\n"
-            f"RR <code>{rr_txt}</code> · Conf <code>{decision.conf_final:.2f}</code>"
-            f" · {regime_badge} · TTL <code>{c.ttl_s}s</code>\n"
+            f"SL <code>{html.escape(sl_str)}</code> · <code>{sl_pct:+.2f}%</code>\n"
+            + "\n".join(tp_lines)
+            + "\n"
+            f"Score <code>{decision.conf_final:.2f}</code> · risk <code>{risk_pct * 100:.2f}%</code>\n"
+            f"<b>WHY IT FIRED</b>\n"
+            + "\n".join(why)
+            + "\n"
+            f"TTL · Valid for {ttl_min} min · {hold_txt}\n"
             f"{skip_line}"
-            f"{'🧪 UNPROVEN · no backtest' + chr(10) if 'S7' in c.strat.upper() else ''}"
-            f"{'🧪 PAPER · swing' + chr(10) if c.strat.upper().startswith(('E1', 'E2')) else ''}"
             f"{self._x4_hint(c)}"
             f"Paper track at card prices. Not your live fill.\n"
-            f"Manual CoinDCX / Delta India only. No auto-order."
+            f"Manual CoinDCX / Delta India only. No auto-order.\n"
+            f"{MESSAGE_FOOTER}"
         )
+        if len(card) > 4096:
+            card = card[:4000] + "\n" + MESSAGE_FOOTER
         return CuratedSignal(
             is_valid=True,
             validation_error="",
