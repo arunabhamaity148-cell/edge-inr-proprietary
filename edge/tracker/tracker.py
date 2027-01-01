@@ -325,6 +325,35 @@ class TradeTracker:
             expiry_ts = pending.get("expiry_ts", 0)
             entered = await self._try_paper_enter(sig_id, pending, now_ms)
             if entered:
+                active = self._active_trades.get(sig_id)
+                if active is not None:
+                    entry_px = float(active.get("entry_price") or 0.0)
+                    entry_evt = TrackerEvent(
+                        sig_id=sig_id,
+                        state="ENTRY_TRIGGERED",
+                        symbol=str(active.get("pair") or active.get("symbol") or ""),
+                        dir=str(active.get("dir") or "LONG"),
+                        current_price=entry_px,
+                        entry_price=entry_px,
+                        current_sl=float(active.get("current_sl") or active.get("sl") or 0.0),
+                        tp1=float(active.get("tp1") or 0.0),
+                        tp2=float(active.get("tp2") or 0.0),
+                        r_multiple=0.0,
+                        message="PENDING to ACTIVE. Paper entry tracked at the card price. Not a live fill.",
+                        ts=now_ms,
+                        filled_ts=int(active.get("filled_ts_ms") or now_ms),
+                    )
+                    events.append(entry_evt)
+                    if self.nats is not None:
+                        try:
+                            await self.nats.publish(SUBJECT_TRACKER_EVENT, entry_evt)
+                        except Exception as nats_err:
+                            logger.warning("failed_to_publish_entry_event", error=str(nats_err))
+                    if self.alert_callback is not None:
+                        try:
+                            await self.alert_callback(entry_evt)
+                        except Exception as cb_err:
+                            logger.error("entry_alert_callback_failed", error=str(cb_err))
                 continue
             if now_ms >= expiry_ts:
                 self._pending_trades.pop(sig_id, None)
@@ -344,6 +373,7 @@ class TradeTracker:
                     r_multiple=0.0,
                     message="TTL expired before price traded through the card entry zone. Paper signal not filled.",
                     ts=now_ms,
+                    filled_ts=0,
                 )
                 events.append(stale_evt)
                 if self.nats is not None:
@@ -540,6 +570,7 @@ class TradeTracker:
                         r_multiple=res.r_multiple,
                         message=alert_msg,
                         ts=now_ms,
+                        filled_ts=int(trade.get("filled_ts_ms") or 0),
                     )
                     events.append(evt)
 
@@ -639,6 +670,7 @@ class TradeTracker:
                         r_multiple=cur_r,
                         message="Swing max-hold reached. Paper trade closed at card prices.",
                         ts=now_ms,
+                        filled_ts=int(trade.get("filled_ts_ms") or 0),
                     )
                     events.append(time_evt)
                     if self.nats is not None:
@@ -691,6 +723,7 @@ class TradeTracker:
                             r_multiple=cur_r,
                             message=ts_msg,
                             ts=now_ms,
+                            filled_ts=int(trade.get("filled_ts_ms") or 0),
                         )
                         events.append(ts_evt)
                         if self.nats is not None:
@@ -734,7 +767,7 @@ class TradeTracker:
             await self.db.update_signal_state(sig_id, str(trade.get("state") or "ACTIVE"), sl=new_sl)
             evt = TrackerEvent(
                 sig_id=sig_id,
-                state=str(trade.get("state") or "ACTIVE"),
+                state="TRAIL_SL",
                 symbol=str(trade.get("pair") or trade.get("symbol") or ""),
                 dir=direction,
                 current_price=float(trade.get("entry_price") or 0.0),
@@ -745,6 +778,7 @@ class TradeTracker:
                 r_multiple=0.0,
                 message=f"Swing SL updated ({payload.get('reason') or 'SL'}).",
                 ts=now_ms,
+                filled_ts=int(trade.get("filled_ts_ms") or 0),
             )
             if self.alert_callback is not None:
                 await self.alert_callback(evt)
@@ -767,6 +801,7 @@ class TradeTracker:
                 r_multiple=0.0,
                 message=f"Swing exit ({payload.get('reason') or 'CLOSE'}).",
                 ts=now_ms,
+                filled_ts=int(trade.get("filled_ts_ms") or 0),
             )
             if self.alert_callback is not None:
                 await self.alert_callback(evt)

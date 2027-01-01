@@ -45,7 +45,7 @@ from edge.common.instruments import InstrumentRegistry
 from edge.config import EdgeConfig
 from edge.health.watchdog import CANONICAL_PROCESSES, normalize_proc_name
 from edge.store.db import Database, get_db_connection
-from edge.tg.eval_curator import EvalCurator, format_price
+from edge.tg.eval_curator import MESSAGE_FOOTER, EvalCurator, format_price, format_r_multiple
 from edge.veto.ledger import VetoLedger
 
 logger = logging.getLogger("edge.tg.bot")
@@ -143,11 +143,27 @@ def format_signal_message(decision: VetoDecision) -> str:
     return md_text + json_block
 
 
-def format_tracker_alert(event: TrackerEvent) -> str:
-    """Format high-priority trade state transitions for Telegram delivery (HTML formatted).
+def _time_in_trade(event: TrackerEvent) -> str:
+    """Render elapsed paper time from filled_ts to the event timestamp."""
+    filled = int(getattr(event, "filled_ts", 0) or 0)
+    ts = int(getattr(event, "ts", 0) or 0)
+    if filled <= 0 or ts < filled:
+        return "Time in trade: n/a"
+    total_s = max(0, (ts - filled) // 1000)
+    days, rem = divmod(total_s, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _seconds = divmod(rem, 60)
+    if days:
+        span = f"{days}d {hours}h"
+    elif hours:
+        span = f"{hours}h {minutes}m"
+    else:
+        span = f"{minutes}m"
+    return f"Time in trade: {span}"
 
-    Upgraded to premium mobile UX with Arun — The Crypto Researcher personal branding and dynamic sub-$1 pricing.
-    """
+
+def format_tracker_alert(event: TrackerEvent) -> str:
+    """Format paper-tracker state transitions for Telegram delivery (HTML)."""
     safe_sig = html.escape(str(event.sig_id))
     safe_sym = html.escape(str(event.symbol))
     direction = event.dir.upper()
@@ -161,9 +177,7 @@ def format_tracker_alert(event: TrackerEvent) -> str:
     curr_px_str = format_price(event.current_price)
     entry_px_str = format_price(event.entry_price)
     sl_str = format_price(event.current_sl)
-    tp1_str = format_price(event.tp1) if event.tp1 > 0 else "N/A"
 
-    # Compute realized PnL% from entry
     if event.entry_price > 0:
         if direction == "LONG":
             pnl_pct = ((event.current_price - event.entry_price) / event.entry_price) * 100.0
@@ -173,23 +187,35 @@ def format_tracker_alert(event: TrackerEvent) -> str:
         pnl_pct = 0.0
 
     st = event.state.upper()
-    if st == "TP1_HIT":
+    elapsed = _time_in_trade(event)
+    r_txt = format_r_multiple(event.r_multiple)
+    if st == "ENTRY_TRIGGERED":
         body = (
-            f"🎯 <b>TP1 HIT (+{event.r_multiple:.1f}R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
-            f"Px <code>{curr_px_str}</code> · entry <code>{entry_px_str}</code> · SL <code>{sl_str}</code>"
+            "▶️ <b>ENTRY TRIGGERED</b> · paper PENDING → ACTIVE\n"
+            f"Tracked at card price <code>{entry_px_str}</code>\n"
+            f"SL <code>{sl_str}</code>\n"
+            "This is a paper mark. No exchange order was sent."
+        )
+    elif st == "TP1_HIT":
+        body = (
+            f"🎯 <b>TP1 HIT ({r_txt})</b> · <code>{pnl_pct:+.2f}%</code>\n"
+            f"Px <code>{curr_px_str}</code> · entry <code>{entry_px_str}</code>\n"
+            f"Plan: paper SL moved to BE <code>{sl_str}</code>. Remainder stays tracked toward TP2.\n"
+            f"{elapsed}"
         )
     elif st == "TIME_STOP_ADVISORY":
         body = (
-            f"⏱️ <b>4H DEAD-TRADE TIME-STOP</b> · <code>{pnl_pct:+.2f}%</code> ({event.r_multiple:+.2f}R)\n"
-            f"• <b>Current Price:</b> <code>{curr_px_str}</code>\n"
-            f"• <b>Advisory:</b> {html.escape(event.message or 'Trade stalled >4h. Consider closing at market.')}"
+            f"⏱️ <b>4H DEAD-TRADE TIME-STOP</b> · <code>{pnl_pct:+.2f}%</code> ({r_txt})\n"
+            f"Px <code>{curr_px_str}</code>\n"
+            f"{html.escape(event.message or 'Paper trade stalled. Review the tracked mark.')}\n"
+            f"{elapsed}"
         )
     elif st == "TP2_HIT":
         body = (
-            f"🚀 <b>TP2 HIT (+{event.r_multiple:.1f}R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
-            f"• <b>Execution:</b> Book remaining <b>50%</b> — Position 100% closed.\n"
-            f"• <b>Current Price:</b> <code>{curr_px_str}</code>\n"
-            f"• <b>Outcome:</b> Full target captured. Trade completely closed in green."
+            f"🚀 <b>TP2 HIT ({r_txt})</b> · <code>{pnl_pct:+.2f}%</code>\n"
+            f"Px <code>{curr_px_str}</code>\n"
+            "Plan: paper track of the remaining size ends at TP2.\n"
+            f"{elapsed}"
         )
     elif st in ("BE_HIT", "BREAKEVEN_HIT", "BE_MOVED", "BREAKEVEN_MOVED"):
         msg_lower = (event.message or "").lower()
@@ -209,52 +235,65 @@ def format_tracker_alert(event: TrackerEvent) -> str:
         )
         if is_trailed_profit:
             body = (
-                f"🔒 <b>TRAILING SL HIT (Profit Locked)</b> · <code>{event.r_multiple:+.2f}R</code> · <code>{pnl_pct:+.2f}%</code>\n"
-                f"• <b>Execution:</b> Remaining position closed at trailed SL in profit.\n"
-                f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
-                f"• <b>Outcome:</b> Profit locked! Post-TP gains secured in green."
+                f"🔒 <b>TRAILING SL HIT (Profit Locked)</b> · <code>{r_txt}</code> · <code>{pnl_pct:+.2f}%</code>\n"
+                f"Paper mark <code>{curr_px_str}</code>\n"
+                "Plan: remaining paper size is marked out at the trailed SL.\n"
+                f"{elapsed}"
             )
         else:
             body = (
-                "🔒 <b>SL MOVED TO BREAKEVEN! (0.0R)</b>\n"
-                "• <b>Execution:</b> Remaining position closed at Breakeven entry.\n"
-                f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
-                "• <b>Outcome:</b> Capital protected! TP1 profits secured in green."
+                "🔒 <b>SL MOVED TO BREAKEVEN (0.00R)</b>\n"
+                f"Paper mark <code>{curr_px_str}</code>\n"
+                "Plan: remaining paper size is marked out at the breakeven SL.\n"
+                f"{elapsed}"
             )
     elif st in ("SL_HIT", "STOP_HIT", "STOP_LOSS_HIT"):
         body = (
-            f"🛑 <b>STOP LOSS HIT (-1.0R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
-            f"• <b>Execution:</b> Position closed on risk stop.\n"
-            f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
-            f"• <b>Risk Control:</b> Strict risk cap preserved. Account protected.\n"
-            f"• <b>Next Step:</b> Wait for next validated edge setup."
+            f"🛑 <b>SL HIT ({r_txt})</b> · <code>{pnl_pct:+.2f}%</code>\n"
+            f"Paper mark <code>{curr_px_str}</code> · entry <code>{entry_px_str}</code>\n"
+            "The tracked paper stop was reached. Review the next setup on its own merits.\n"
+            f"{elapsed}"
         )
     elif st == "CLOSED":
         body = (
-            f"✅ <b>TRADE CLOSED ({event.r_multiple:+.1f}R)!</b> · <code>{pnl_pct:+.2f}%</code>\n"
-            f"• <b>Exit Price:</b> <code>{curr_px_str}</code>\n"
-            f"• <b>Summary:</b> {html.escape(event.message)}"
+            f"✅ <b>PAPER TRACK CLOSED ({r_txt})</b> · <code>{pnl_pct:+.2f}%</code>\n"
+            f"Mark <code>{curr_px_str}</code>\n"
+            f"{html.escape(event.message)}\n"
+            f"{elapsed}"
         )
     elif st in ("EXPIRED", "STALE"):
         body = (
-            "⏱️ <b>SIGNAL EXPIRED (0.0R)</b>\n"
-            "• <b>Status:</b> Entry limit zone not filled within TTL window.\n"
-            "• <b>Action:</b> Signal expired / cancelled. No capital deployed."
+            "⏱️ <b>SIGNAL EXPIRED (0.00R)</b>\n"
+            "Price did not trade through the card entry zone before TTL.\n"
+            "Paper signal was not filled. No capital was deployed."
+        )
+    elif st.startswith("TRAIL_SL") or "swing sl updated" in (event.message or "").lower():
+        body = (
+            "📐 <b>TRAILING SL UPDATED</b>\n"
+            f"Paper SL <code>{sl_str}</code> · entry <code>{entry_px_str}</code>\n"
+            f"{html.escape(event.message)}\n"
+            f"{elapsed}"
         )
     else:
         body = (
             f"ℹ️ <b>Status: {html.escape(event.state)}</b>\n"
-            f"• <b>Price:</b> <code>{curr_px_str}</code> | <b>SL:</b> <code>{sl_str}</code>\n"
-            f"• <b>Note:</b> {html.escape(event.message)}"
+            f"Px <code>{curr_px_str}</code> · SL <code>{sl_str}</code>\n"
+            f"{html.escape(event.message)}"
         )
 
-    footer = "\nPaper PnL at card prices. Approx fee/slippage haircut. Not a live fill."
     unproven = ""
     if str(event.sig_id).upper().startswith("S7"):
         unproven = "\n🧪 UNPROVEN · no backtest"
     elif str(event.sig_id).upper().startswith(("E1", "E2")):
         unproven = "\n🧪 PAPER · swing"
-    return f"{header}\n{body}{unproven}{footer}"
+    text = (
+        f"{header}\n{body}{unproven}\n"
+        "Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.\n"
+        f"{MESSAGE_FOOTER}"
+    )
+    if len(text) > 4096:
+        text = text[:4000] + "\n" + MESSAGE_FOOTER
+    return text
 
 
 def format_relative_age(ts_ms: int | float, now_ms: int | float | None = None) -> str:
@@ -1245,7 +1284,10 @@ class TelegramBridge:
                     except Exception as bus_err:
                         logger.warning(f"[TG_BRIDGE] Failed to publish sl ack: {bus_err}")
 
-                await message.reply(f"🛑 Stop-Loss hit recorded at <code>{_fmt_px(px)} USDT</code>. Position closed.", parse_mode=ParseMode.HTML)
+                await message.reply(
+                    f"Paper SL mark recorded at <code>{_fmt_px(px)} USDT</code>. Tracked paper row updated. No exchange order was sent.",
+                    parse_mode=ParseMode.HTML,
+                )
             except ValueError:
                 await message.reply("⚠️ Invalid price format. Example: <code>/sl 5052000</code>", parse_mode=ParseMode.HTML)
 
@@ -1389,7 +1431,10 @@ class TelegramBridge:
                 except Exception as bus_err:
                     logger.warning(f"[TG_BRIDGE] Failed to publish close ack: {bus_err}")
 
-            await message.reply(f"🚨 <b>Emergency Close Executed</b> for <code>#{html.escape(sig_id)}</code>. Position marked CLOSED.", parse_mode=ParseMode.HTML)
+            await message.reply(
+                f"Paper track <code>#{html.escape(sig_id)}</code> marked CLOSED. No exchange order was sent.\n{MESSAGE_FOOTER}",
+                parse_mode=ParseMode.HTML,
+            )
 
         @self.dp.message(Command("calib"))
         async def cmd_calib(message: Message):
@@ -2122,7 +2167,10 @@ class TelegramBridge:
 
     async def broadcast_tracker_event(self, event: TrackerEvent) -> bool:
         """Broadcast real-time trade updates (TP1, TP2, SL, Breakeven) to Telegram with retry."""
-        if hasattr(self.db, "is_tracker_alert_sent") and await self.db.is_tracker_alert_sent(event.sig_id, event.state):
+        dedup_state = event.state
+        if str(event.state).upper().startswith("TRAIL_SL"):
+            dedup_state = f"TRAIL_SL:{float(event.current_sl):.8f}"
+        if hasattr(self.db, "is_tracker_alert_sent") and await self.db.is_tracker_alert_sent(event.sig_id, dedup_state):
             logger.info("[TG_BRIDGE] Duplicate tracker alert suppressed #%s %s", event.sig_id, event.state)
             return True
 
@@ -2132,7 +2180,7 @@ class TelegramBridge:
             logger.warning("[TG_BRIDGE] Bot not configured. Tracker alert logged to stdout.")
             print(alert_msg)
             if hasattr(self.db, "mark_tracker_alert_sent"):
-                await self.db.mark_tracker_alert_sent(event.sig_id, event.state)
+                await self.db.mark_tracker_alert_sent(event.sig_id, dedup_state)
             return False
 
         sent = await self._send_with_retry(
@@ -2141,7 +2189,7 @@ class TelegramBridge:
             parse_mode=ParseMode.HTML,
         )
         if sent and hasattr(self.db, "mark_tracker_alert_sent"):
-            await self.db.mark_tracker_alert_sent(event.sig_id, event.state)
+            await self.db.mark_tracker_alert_sent(event.sig_id, dedup_state)
         return sent
 
     async def stop(self) -> None:

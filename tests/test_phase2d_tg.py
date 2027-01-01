@@ -221,7 +221,8 @@ def test_format_tracker_alert_lifecycle():
     )
     alert_tp1 = format_tracker_alert(event_tp1)
     assert "PAPER UPDATE" in alert_tp1
-    assert "🎯 <b>TP1 HIT (+1.5R)!</b>" in alert_tp1
+    assert "🎯 <b>TP1 HIT (+1.50R)</b>" in alert_tp1
+    assert "Arun — Crypto Researcher" in alert_tp1
     assert "+2.04%" in alert_tp1
     assert "<code>65,050.00</code>" in alert_tp1
     assert "<code>66,375.00</code>" in alert_tp1
@@ -242,7 +243,7 @@ def test_format_tracker_alert_lifecycle():
         message="TP2 reached",
     )
     alert_tp2 = format_tracker_alert(event_tp2)
-    assert "🚀 <b>TP2 HIT (+3.0R)!</b>" in alert_tp2
+    assert "🚀 <b>TP2 HIT (+3.00R)</b>" in alert_tp2
     assert "<code>67,650.00</code>" in alert_tp2
 
     # BE_HIT alert
@@ -260,7 +261,7 @@ def test_format_tracker_alert_lifecycle():
         message="Breakeven exit",
     )
     alert_be = format_tracker_alert(event_be)
-    assert "🔒 <b>SL MOVED TO BREAKEVEN! (0.0R)</b>" in alert_be
+    assert "🔒 <b>SL MOVED TO BREAKEVEN (0.00R)</b>" in alert_be
 
     # SL_HIT alert
     event_sl = TrackerEvent(
@@ -277,7 +278,9 @@ def test_format_tracker_alert_lifecycle():
         message="Stop loss exit",
     )
     alert_sl = format_tracker_alert(event_sl)
-    assert "🛑 <b>STOP LOSS HIT (-1.0R)!</b>" in alert_sl
+    assert "🛑 <b>SL HIT (-1.00R)</b>" in alert_sl
+    assert "Account protected" not in alert_sl
+    assert "Executed" not in alert_sl
     assert "-1.31%" in alert_sl
 
     # EXPIRED alert
@@ -295,7 +298,7 @@ def test_format_tracker_alert_lifecycle():
         message="TTL expired",
     )
     alert_exp = format_tracker_alert(event_exp)
-    assert "⏱️ <b>SIGNAL EXPIRED (0.0R)</b>" in alert_exp
+    assert "⏱️ <b>SIGNAL EXPIRED (0.00R)</b>" in alert_exp
 
 
 def test_format_tracker_alert_doge_sub_dollar():

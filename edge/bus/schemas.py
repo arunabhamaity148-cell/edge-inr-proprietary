@@ -350,6 +350,7 @@ class TrackerEvent(msgspec.Struct, frozen=True):
     r_multiple: float
     message: str
     ts: int = 0
+    filled_ts: int = 0  # UTC ms when the paper trade left PENDING; 0 if unknown
     version: str = SCHEMA_VERSION
 
 

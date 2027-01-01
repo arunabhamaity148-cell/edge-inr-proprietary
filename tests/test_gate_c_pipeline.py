@@ -113,7 +113,7 @@ async def test_telegram_bridge_tracker_events_subscription_and_broadcast():
 
     assert mock_bot.send_message.called
     sent_text = mock_bot.send_message.call_args[1]["text"]
-    assert "TP1 HIT (+1.5R)!" in sent_text
+    assert "TP1 HIT (+1.50R)" in sent_text
     assert "51,000.00" in sent_text
     assert "50,000.00" in sent_text
 

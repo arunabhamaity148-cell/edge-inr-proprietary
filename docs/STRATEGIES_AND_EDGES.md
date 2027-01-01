@@ -108,85 +108,15 @@ Repo-তে `B-*` pair আর পুরনো path-এ যায় না। ক�
 
 ## Telegram card, example data
 
-নিচের লেখা live formatter চালিয়ে বানানো। দাম আর id উদাহরণ। আসল card-এর সংখ্যা আলাদা হবে।
+নতুন signal card, `ENTRY TRIGGERED`, TP, SL, time-stop, expiry, আর swing trailing-SL-এর হুবহু লেখা [README.md](../README.md)-এ আছে। সেগুলো real formatter চালিয়ে বানানো। দাম EXAMPLE, real signal না।
 
-Signal card, ACK/FILL নেই:
-
-```text
-📡 <b>SIGNAL · AUTO-TRACK</b>
-🟢 LONG · <b>BTC/USDT</b> · <code>🎯 S1-BASIS</code>
-#EX-BTC-001
-Entry <code>65,000.00</code>–<code>65,100.00</code> · mid <code>65,050.00</code>
-SL <code>64,200.00</code> · TP1 <code>66,375.00</code> · TP2 <code>67,650.00</code> · TP3 <code>—</code>
-RR <code>1.6</code> · Conf <code>0.86</code> · ↔️ RANGE · TTL <code>900s</code>
-Paper track at card prices. Not your live fill.
-Manual CoinDCX / Delta India only. No auto-order.
-```
-
-CoinDCX price না থাকলে শেষের আগে এই লাইন যোগ হয়:
+CoinDCX price না থাকলে card-এ এই লাইন যোগ হয়:
 
 ```text
 ⚠️ <b>SKIP THIS TRADE</b> · CoinDCX price missing or unverified
 ```
 
-Zone touch হলে SQLite `PENDING` থেকে `ACTIVE` হয়। কোড এই ধাপে আলাদা Telegram alert পাঠায় না। `/positions` দেখ।
-
-TP1:
-
-```text
-📌 <b>PAPER UPDATE</b> · #EX-BTC-001
-<code>BTC/USDT</code> · 🟢 LONG
-🎯 <b>TP1 HIT (+1.5R)!</b> · <code>+2.04%</code>
-Px <code>66,375.00</code> · entry <code>65,050.00</code> · SL <code>65,050.00</code>
-Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
-```
-
-TP2:
-
-```text
-📌 <b>PAPER UPDATE</b> · #EX-BTC-001
-<code>BTC/USDT</code> · 🟢 LONG
-🚀 <b>TP2 HIT (+3.0R)!</b> · <code>+4.00%</code>
-• <b>Execution:</b> Book remaining <b>50%</b> — Position 100% closed.
-• <b>Current Price:</b> <code>67,650.00</code>
-• <b>Outcome:</b> Full target captured. Trade completely closed in green.
-Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
-```
-
-TP3 / closed:
-
-```text
-📌 <b>PAPER UPDATE</b> · #EX-BTC-001
-<code>BTC/USDT</code> · 🟢 LONG
-✅ <b>TRADE CLOSED (+4.2R)!</b> · <code>+6.07%</code>
-• <b>Exit Price:</b> <code>69,000.00</code>
-• <b>Summary:</b> TP3 HIT (+4.2R). Paper trade closed at card prices.
-Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
-```
-
-SL:
-
-```text
-📌 <b>PAPER UPDATE</b> · #EX-BTC-001
-<code>BTC/USDT</code> · 🟢 LONG
-🛑 <b>STOP LOSS HIT (-1.0R)!</b> · <code>-1.31%</code>
-• <b>Execution:</b> Position closed on risk stop.
-• <b>Exit Price:</b> <code>64,200.00</code>
-• <b>Risk Control:</b> Strict risk cap preserved. Account protected.
-• <b>Next Step:</b> Wait for next validated edge setup.
-Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
-```
-
-TTL শেষ:
-
-```text
-📌 <b>PAPER UPDATE</b> · #EX-BTC-001
-<code>BTC/USDT</code> · 🟢 LONG
-⏱️ <b>SIGNAL EXPIRED (0.0R)</b>
-• <b>Status:</b> Entry limit zone not filled within TTL window.
-• <b>Action:</b> Signal expired / cancelled. No capital deployed.
-Paper PnL at card prices. Approx fee/slippage haircut. Not a live fill.
-```
+Zone touch হলে SQLite `PENDING` থেকে `ACTIVE` হয়, আর Telegram-এ `ENTRY TRIGGERED` paper alert যায়। এটা paper mark, exchange order না।
 
 ## Swing package, paper চালু
 
@@ -307,5 +237,5 @@ Go / No-Go, রিপোর্ট থেকে:
 হাতে `/close EX-BTC-001` দিলে bot এই উত্তর দেয়:
 
 ```text
-🚨 <b>Emergency Close Executed</b> for <code>#EX-BTC-001</code>. Position marked CLOSED.
+Paper track <code>#EX-BTC-001</code> marked CLOSED. No exchange order was sent.
 ```

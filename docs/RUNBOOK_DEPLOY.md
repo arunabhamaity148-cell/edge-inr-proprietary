@@ -97,10 +97,10 @@ amd-micro-1:
 ```bash
 cd /opt/edge && sudo git tag -f pre-pr18 && sudo git pull --ff-only origin main
 sudo systemctl restart edge-strategist
-journalctl -u edge-strategist -n 120 --no-pager | grep -E "Swing flags are on|Bootstrap|E1|E2|V1|V4|V7"
+journalctl -u edge-strategist --since "20 min ago" --no-pager | grep -E "skip telemetry|swing/edges telemetry|S7_SKIP_|E1_SKIP_|E2_SKIP_|V1_|V4_|V7_|Swing flags are on|Bootstrap|\\[V1\\]"
 ```
 
-`Swing flags are on` আর bootstrap শেষ হওয়া দেখা উচিত। E1 skip ৬ ঘণ্টার close-এর পর, প্রায় ১ ঘণ্টার মধ্যে। E2 পরের 08:00 UTC-তে। V1 shadow log `[V1]` দিয়ে আসে, card আটকায় না।
+`Swing flags are on` আর bootstrap শেষ হওয়া দেখা উচিত। `skip telemetry` লাইনে `S1_SKIP_` আর `S7_SKIP_` ওঠে। `swing/edges telemetry` লাইনে `E1_SKIP_`, `E2_SKIP_`, `V4_`, `V7_` ওঠে। E1 skip ৬ ঘণ্টার close-এর পর, প্রায় ১ ঘণ্টার মধ্যে। E2 পরের 08:00 UTC-তে। V1 shadow log `[V1]` দিয়ে আসে, card আটকায় না।
 
 তাড়াতাড়ি বন্ধ করতে দুটো edge flag `false` কর, তারপর শুধু `edge-strategist` restart কর।
 
@@ -108,16 +108,20 @@ amd-micro-2:
 
 ```bash
 cd /opt/edge && sudo git tag -f pre-pr18 && sudo git pull --ff-only origin main
+sudo systemctl restart edge-veto
+sudo systemctl restart edge-tracker
 sudo systemctl restart edge-tg
 ```
 
-`edge-tg` X4 লাইন পড়ে, তাই restart লাগে। `edge-tracker` এই PR-এর flag পড়ে না। PR #17-এর tracker code আগে থেকে চালু থাকলে tracker restart লাগে না।
+`edge-tg` নতুন card আর paper alert লেখে। `edge-tracker` `ENTRY_TRIGGERED` পাঠায়। `TrackerEvent`-এ `filled_ts` যোগ হয়েছে, আর `edge-veto` সেই event decode করে, তাই তিনটেই restart লাগে।
 
 Rollback:
 
 ```bash
 sudo git checkout pre-pr18
 sudo systemctl restart edge-strategist
+sudo systemctl restart edge-veto
+sudo systemctl restart edge-tracker
 sudo systemctl restart edge-tg
 ```
 
