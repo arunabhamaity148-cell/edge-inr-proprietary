@@ -136,6 +136,7 @@ amd-micro-1-এ `edge-strategist` (`trader`) `/var/lib/edge/edge.db` লেখ�
 | Path | কাজ |
 |---|---|
 | `edge/strategist/main.py` | scanner চালায়, candidate পাঠায়, skip telemetry লেখে |
+| `edge/strategist/warmstart.py` | restart-এর পর taker, funding, OI, S7 bucket, Binance basis গরম করে |
 | `edge/strategist/swing_runtime.py` | 1h bar থেকে 6h/1d বানিয়ে E1/E2 চালায় |
 | `edge/strategist/__main__.py` | `python -m edge.strategist` |
 | `edge/strategist/__init__.py` | package marker |
@@ -381,6 +382,7 @@ Production-এ এই মানই আছে। কোনো gate, budget, ব�
 | `sniper_v13.max_daily_signals` | `3` | দিনে সর্বোচ্চ ৩টা signal |
 | `sniper_v13.send_t2_to_telegram` | `false` | T2 journal হয়, Telegram-এ যায় না |
 | `sniper_v13.fire_t1_min_score` | `85.0` | T1 score floor |
+| `warmstart_enabled` | `true` | restart-এর পর scanner state গরম করে। Gate, budget, risk বদলায় না |
 
 Hard gate এখন ১৭টা: `G01`, `G03`, `G04`, `G05`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `G13`, `G14`, `G15`, `G17`, `G18`, `G19`, `G20`।
 
@@ -607,6 +609,14 @@ journalctl -u edge-strategist --since "20 min ago" --no-pager | grep -E "skip te
 - `S7 fail-closed` একবার এসে থেমে গেলে liquidation stream এসেছে। তারপর `S7_SKIP_` দেখতে `skip telemetry` grep কর।
 
 আগে `log_skip_telemetry` শুধু S3/S5/S6 ছাপত। তাই S7 kill-funnel-এ জমা হলেও journal-এ উঠত না।
+
+Restart-এর পর scanner ঠান্ডা থাকলে:
+
+```bash
+journalctl -u edge-strategist --since "10 min ago" --no-pager | grep -E "WARMSTART|S7 state"
+```
+
+`[WARMSTART] taker=.. funding=.. oi=.. s7_buckets=.. (gap=..s) basis=..` দেখা উচিত। `s7_buckets=0` আর `S7 state stale` বা `corrupt` থাকলে bucket ঠান্ডা শুরু হয়েছে, service crash করেনি। CoinDCX basis warm হয় না: verified public history endpoint দিয়ে CoinDCX mid backfill করা যায়নি। `warmstart_enabled: false` করলে এই গরম বন্ধ।
 
 Tracker আর Telegram, amd-micro-2:
 
