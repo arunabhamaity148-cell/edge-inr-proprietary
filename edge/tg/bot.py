@@ -252,6 +252,8 @@ def format_tracker_alert(event: TrackerEvent) -> str:
     unproven = ""
     if str(event.sig_id).upper().startswith("S7"):
         unproven = "\n🧪 UNPROVEN · no backtest"
+    elif str(event.sig_id).upper().startswith(("E1", "E2")):
+        unproven = "\n🧪 PAPER · swing"
     return f"{header}\n{body}{unproven}{footer}"
 
 
@@ -783,7 +785,13 @@ class TelegramBridge:
                     px_txt = "n/a"
                     stale = True
                 stale_txt = " · STALE" if stale else ""
-                unproven = "\n  🧪 UNPROVEN · no backtest" if "S7" in str(pos.get("strat_id", "")).upper() else ""
+                strat_u = str(pos.get("strat_id", "")).upper()
+                if "S7" in strat_u:
+                    unproven = "\n  🧪 UNPROVEN · no backtest"
+                elif strat_u.startswith(("E1", "E2")):
+                    unproven = "\n  🧪 PAPER · swing"
+                else:
+                    unproven = ""
 
                 lines.append(
                     f"• {dir_emoji} <b>#{sig_id}</b> | <b>{pair}</b> {direction} (<code>{strat}</code>)\n"

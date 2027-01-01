@@ -622,6 +622,31 @@ class TradeTracker:
                                 )
                         self._active_trades.pop(sig_id, None)
 
+                elif trade.get("swing_time_exit"):
+                    trade["swing_time_exit"] = False
+                    cur_r = TradeStateMachine.calculate_r_multiple(direction, entry_px, initial_sl, current_price)
+                    await self.db.update_signal_state(sig_id, "CLOSED", sl=current_sl)
+                    time_evt = TrackerEvent(
+                        sig_id=sig_id,
+                        state="CLOSED",
+                        symbol=str(symbol),
+                        dir=str(direction),
+                        current_price=current_price,
+                        entry_price=entry_px,
+                        current_sl=current_sl,
+                        tp1=tp1,
+                        tp2=tp2,
+                        r_multiple=cur_r,
+                        message="Swing max-hold reached. Paper trade closed at card prices.",
+                        ts=now_ms,
+                    )
+                    events.append(time_evt)
+                    if self.nats is not None:
+                        try:
+                            await self.nats.publish(SUBJECT_TRACKER_EVENT, time_evt)
+                        except Exception as nats_err:
+                            logger.warning("failed_to_publish_swing_time_exit", error=str(nats_err))
+                    self._active_trades.pop(sig_id, None)
                 else:
                     # v1.3 4-Hour Dead-Trade Time-Stop Advisory
                     cur_r = TradeStateMachine.calculate_r_multiple(direction, entry_px, initial_sl, current_price)
@@ -630,8 +655,17 @@ class TradeTracker:
                     trade["max_r_seen"] = max_r
                     open_ts_ms = int(trade.get("filled_ts_ms") or trade.get("ts_utc") or now_ms)
                     age_hours = max(0.0, (now_ms - open_ts_ms) / 3_600_000.0)
+                    strat_u = str(trade.get("strat_id") or trade.get("strat") or "").upper()
+                    swing_hold = strat_u.startswith("E1") or strat_u.startswith("E2")
+                    if swing_hold:
+                        max_hold_h = 336.0
+                        if strat_u.startswith("E1") and str(trade.get("dir") or "").upper() == "SHORT":
+                            max_hold_h = 240.0
+                        if age_hours >= max_hold_h:
+                            trade["swing_time_exit"] = True
                     if (
                         cur_state == TradeState.ACTIVE.value
+                        and not swing_hold
                         and not trade.get("time_stop_alerted")
                         and age_hours >= self.time_stop_hours
                         and max_r < self.time_stop_max_r
@@ -674,6 +708,70 @@ class TradeTracker:
                 logger.error("error_evaluating_trade", sig_id=sig_id, exc_info=True)
 
         return events
+
+    async def apply_swing_manage(self, payload: dict[str, Any]) -> None:
+        """Apply a strategist swing SL update or exit. Telegram only on a >= 0.25R SL improvement."""
+        sig_id = str(payload.get("sig_id") or "")
+        trade = self._active_trades.get(sig_id)
+        if not trade:
+            return
+        action = str(payload.get("action") or "")
+        now_ms = int(time.time() * 1000)
+        entry_px = float(trade.get("entry_price") or 0.0)
+        initial_sl = float(trade.get("initial_sl") or trade.get("sl") or 0.0)
+        current_sl = float(trade.get("current_sl") or trade.get("sl") or 0.0)
+        risk = abs(entry_px - initial_sl)
+        direction = str(trade.get("dir") or "LONG")
+        if action == "SL":
+            new_sl = float(payload.get("sl") or 0.0)
+            if new_sl <= 0.0 or risk <= 0.0:
+                return
+            improved = (new_sl - current_sl) if direction.upper() == "LONG" else (current_sl - new_sl)
+            if improved < 0.25 * risk:
+                return
+            trade["current_sl"] = new_sl
+            trade["sl"] = new_sl
+            await self.db.update_signal_state(sig_id, str(trade.get("state") or "ACTIVE"), sl=new_sl)
+            evt = TrackerEvent(
+                sig_id=sig_id,
+                state=str(trade.get("state") or "ACTIVE"),
+                symbol=str(trade.get("pair") or trade.get("symbol") or ""),
+                dir=direction,
+                current_price=float(trade.get("entry_price") or 0.0),
+                entry_price=entry_px,
+                current_sl=new_sl,
+                tp1=float(trade.get("tp1") or 0.0),
+                tp2=float(trade.get("tp2") or 0.0),
+                r_multiple=0.0,
+                message=f"Swing SL updated ({payload.get('reason') or 'SL'}).",
+                ts=now_ms,
+            )
+            if self.alert_callback is not None:
+                await self.alert_callback(evt)
+            if self.nats is not None:
+                await self.nats.publish(SUBJECT_TRACKER_EVENT, evt)
+            return
+        if action == "CLOSE":
+            await self.db.update_signal_state(sig_id, "CLOSED", sl=current_sl)
+            self._active_trades.pop(sig_id, None)
+            evt = TrackerEvent(
+                sig_id=sig_id,
+                state="CLOSED",
+                symbol=str(trade.get("pair") or trade.get("symbol") or ""),
+                dir=direction,
+                current_price=entry_px,
+                entry_price=entry_px,
+                current_sl=current_sl,
+                tp1=float(trade.get("tp1") or 0.0),
+                tp2=float(trade.get("tp2") or 0.0),
+                r_multiple=0.0,
+                message=f"Swing exit ({payload.get('reason') or 'CLOSE'}).",
+                ts=now_ms,
+            )
+            if self.alert_callback is not None:
+                await self.alert_callback(evt)
+            if self.nats is not None:
+                await self.nats.publish(SUBJECT_TRACKER_EVENT, evt)
 
     async def run(self) -> None:
         """Continuous polling loop for trade monitoring with live NATS tick stream subscription."""
